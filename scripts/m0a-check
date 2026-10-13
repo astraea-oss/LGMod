@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ ! -r /dev/fuse || ! -w /dev/fuse ]]; then
+  echo "error: /dev/fuse is not readable and writable by this user" >&2
+  exit 1
+fi
+
+if ! command -v fusermount3 >/dev/null 2>&1; then
+  echo "error: fusermount3 is required" >&2
+  exit 1
+fi
+
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo test -p lgm-m0a-fuse --lib \
+  live_overmount_preserves_base_and_captures_writes -- --ignored --nocapture
+cargo test -p lgm-m0a-fuse --test recovery -- --ignored --nocapture
+
+echo "M0a local fixture checks passed. Real Steam/CP77 evidence is still required."

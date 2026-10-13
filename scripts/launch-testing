@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+app_binary="$repo_root/target/debug/lgmod-desktop"
+log_dir="${XDG_STATE_HOME:-/home/tera/.local/state}/lgmod"
+mkdir -p "$log_dir"
+chmod 700 "$log_dir"
+
+focus_existing() {
+  if command -v hyprctl >/dev/null 2>&1; then
+    hyprctl dispatch focuswindow 'title:^(LGMod)$' >/dev/null 2>&1 || true
+  fi
+}
+
+# Compare the executable, not a substring of a shell command or an unrelated app.
+for process_exe in /proc/[0-9]*/exe; do
+  executable="$(readlink "$process_exe" 2>/dev/null || true)"
+  if [[ "$executable" == "$app_binary" || "$executable" == "$app_binary (deleted)" ]]; then
+    focus_existing
+    exit 0
+  fi
+done
+
+exec 9>"$log_dir/testing-launch.lock"
+if ! flock -n 9; then
+  focus_existing
+  notify-send LGMod "The testing build is already starting." 2>/dev/null || true
+  exit 0
+fi
+
+# GUI sessions may not inherit the Rust toolchain path from an interactive shell.
+export PATH="/home/tera/.cargo/bin:$PATH"
+umask 077
+if "$repo_root/scripts/dev-desktop" >"$log_dir/testing-launch.log" 2>&1; then
+  exit 0
+else
+  notify-send LGMod "Startup failed. See $log_dir/testing-launch.log" 2>/dev/null || true
+  exit 1
+fi

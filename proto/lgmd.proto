@@ -1,0 +1,316 @@
+syntax = "proto3";
+
+package lgmod.daemon.v1;
+
+service Lgmd {
+  rpc Ping(PingRequest) returns (PingReply);
+  rpc GetStatus(StatusRequest) returns (StatusReply);
+  rpc ListGames(ListGamesRequest) returns (ListGamesReply);
+  rpc PreviewArchive(PreviewArchiveRequest) returns (ArchivePreviewReply);
+  rpc ImportArchive(ImportArchiveRequest) returns (ImportArchiveReply);
+  rpc StartImport(ImportArchiveRequest) returns (Operation);
+  rpc ListMods(ListModsRequest) returns (ListModsReply);
+  rpc GetMod(GetModRequest) returns (GetModReply);
+  rpc RenameMod(RenameModRequest) returns (Mod);
+  rpc RemoveMod(RemoveModRequest) returns (Mod);
+  rpc SetModEnabled(SetModEnabledRequest) returns (SetModEnabledReply);
+  rpc ListConflicts(ListConflictsRequest) returns (ListConflictsReply);
+  rpc SetConflictWinner(SetConflictWinnerRequest) returns (SetConflictWinnerReply);
+  rpc Prepare(PrepareRequest) returns (PrepareReply);
+  rpc GetPreparationStatus(PreparationStatusRequest) returns (PreparationStatusReply);
+  rpc VerifyGeneration(VerifyGenerationRequest) returns (VerifyGenerationReply);
+  rpc StartPrepare(StartPrepareRequest) returns (Operation);
+  rpc GetOperation(GetOperationRequest) returns (Operation);
+  rpc WatchOperation(GetOperationRequest) returns (stream Operation);
+  rpc CancelOperation(CancelOperationRequest) returns (Operation);
+  rpc GetActiveSession(SessionRequest) returns (Session);
+  rpc Activate(ActivateRequest) returns (Session);
+  rpc Deactivate(DeactivateRequest) returns (Session);
+  rpc Launch(ActivateRequest) returns (Session);
+  rpc ClaimLaunch(ClaimLaunchRequest) returns (LaunchTicket);
+  rpc CompleteRedmodBuild(CompleteRedmodBuildRequest) returns (LaunchTicket);
+  rpc GetSettingsStatus(SessionRequest) returns (SettingsStatus);
+  rpc ResetSettings(ResetSettingsRequest) returns (SettingsStatus);
+}
+message ResetSettingsRequest { string game_app_id = 1; string owner = 2; }
+message SettingsStatus { repeated SettingsDecision decisions = 1; }
+message SettingsDecision { string owner = 1; string name = 2; string state = 3; string reason = 4; }
+
+message LaunchTicket {
+  string session_id = 1;
+  string token = 2;
+  string registration_path = 3;
+  string visibility_probe = 4;
+  string proton_log_dir = 5;
+  bool redmod_build = 6;
+  string redmod_tool = 7;
+  string game_root = 8;
+  repeated string redmod_order = 9;
+  bool modded = 10;
+}
+message ClaimLaunchRequest { string game_app_id = 1; string runtime_identity = 2; }
+message CompleteRedmodBuildRequest { string session_id = 1; string token = 2; int32 exit_code = 3; }
+
+message PingRequest {
+  uint32 client_api_version = 1;
+  string client_name = 2;
+}
+
+message PingReply {
+  uint32 api_version = 1;
+  string daemon_version = 2;
+  bool compatible = 3;
+}
+
+message StatusRequest {}
+
+message StatusReply {
+  string state = 1;
+  string socket_path = 2;
+  string database_path = 3;
+  uint64 started_unix_seconds = 4;
+}
+
+message ListGamesRequest {
+  bool refresh = 1;
+}
+
+message ListGamesReply {
+  repeated Game games = 1;
+}
+
+message Game {
+  string app_id = 1;
+  string name = 2;
+  string platform = 3;
+  string install_path = 4;
+  string build_id = 5;
+  string runtime = 6;
+  string state = 7;
+}
+
+message PreviewArchiveRequest {
+  string path = 1;
+}
+
+message ArchivePreviewReply {
+  string archive_path = 1;
+  string suggested_name = 2;
+  string format = 3;
+  string sha256 = 4;
+  uint64 archive_size = 5;
+  uint64 unpacked_size = 6;
+  uint32 entry_count = 7;
+  uint32 recognized_count = 8;
+  repeated ArchiveFile files = 9;
+  repeated string warnings = 10;
+  bool can_import = 11;
+}
+
+message ArchiveFile {
+  string source_path = 1;
+  string destination = 2;
+  string kind = 3;
+  uint64 size = 4;
+  bool recognized = 5;
+}
+
+message ImportArchiveRequest {
+  string path = 1;
+  string expected_sha256 = 2;
+  string name = 3;
+  string game_app_id = 4;
+}
+
+message ImportArchiveReply {
+  Mod mod = 1;
+}
+
+message ListModsRequest {
+  string game_app_id = 1;
+}
+
+message ListModsReply {
+  repeated Mod mods = 1;
+}
+
+message GetModRequest {
+  string mod_id = 1;
+}
+
+message ModFile {
+  string source_path = 1;
+  string destination = 2;
+  string kind = 3;
+  string content_sha256 = 4;
+  uint64 size = 5;
+}
+
+message GetModReply {
+  Mod mod = 1;
+  repeated ModFile files = 2;
+  ImportSource source = 3;
+}
+
+message ImportSource {
+  string kind = 1;
+  string original_path = 2;
+  string original_filename = 3;
+  uint64 archive_size = 4;
+  uint64 imported_at = 5;
+}
+
+message SessionRequest {
+  string game_app_id = 1;
+}
+
+message ActivateRequest {
+  string game_app_id = 1;
+  bool diagnostic_logging = 2;
+}
+
+message DeactivateRequest {
+  string session_id = 1;
+}
+
+message Session {
+  string id = 1;
+  string game_app_id = 2;
+  string generation_id = 3;
+  string state = 4;
+  string mount_root = 5;
+  uint32 worker_pid = 6;
+  string error = 7;
+  bool present = 8;
+  string output_root = 9;
+  string launch_state = 10;
+  string launch_options = 11;
+  string report_json = 12;
+  string report_path = 13;
+}
+
+message RenameModRequest {
+  string mod_id = 1;
+  string name = 2;
+}
+
+message RemoveModRequest {
+  string mod_id = 1;
+}
+
+message Mod {
+  string id = 1;
+  string name = 2;
+  bool enabled = 3;
+  string version_id = 4;
+  string archive_hash = 5;
+  uint32 file_count = 6;
+}
+
+message SetModEnabledRequest {
+  string mod_id = 1;
+  bool enabled = 2;
+}
+
+message SetModEnabledReply {
+  Mod mod = 1;
+}
+
+message ListConflictsRequest {
+  string game_app_id = 1;
+}
+
+message ConflictProvider {
+  string mod_id = 1;
+  string mod_name = 2;
+}
+
+message Conflict {
+  string destination = 1;
+  string winner_mod_id = 2;
+  repeated ConflictProvider providers = 3;
+}
+
+message ListConflictsReply {
+  repeated Conflict conflicts = 1;
+}
+
+message SetConflictWinnerRequest {
+  string game_app_id = 1;
+  string destination = 2;
+  string winner_mod_id = 3;
+}
+
+message SetConflictWinnerReply {
+  Conflict conflict = 1;
+}
+
+message PrepareRequest {
+  string game_app_id = 1;
+}
+
+message PrepareReply {
+  string generation_id = 1;
+  string baseline_id = 2;
+  string baseline_identity_sha256 = 3;
+  string game_build_id = 4;
+  uint64 baseline_file_count = 5;
+  uint64 baseline_total_size = 6;
+  uint32 entry_count = 7;
+  string manifest_path = 8;
+  bool baseline_created = 9;
+}
+
+message PreparationStatusRequest {
+  string game_app_id = 1;
+}
+
+message PreparationStatusReply {
+  bool prepared = 1;
+  string generation_id = 2;
+  string baseline_id = 3;
+  string baseline_identity_sha256 = 4;
+  string game_build_id = 5;
+  uint64 baseline_file_count = 6;
+  uint64 baseline_total_size = 7;
+  uint32 entry_count = 8;
+  string state = 9;
+}
+
+message VerifyGenerationRequest {
+  string game_app_id = 1;
+  string generation_id = 2;
+}
+
+message VerifyGenerationReply {
+  bool valid = 1;
+  string generation_id = 2;
+  uint32 entry_count = 3;
+  repeated string checks = 4;
+  string error = 5;
+}
+
+message StartPrepareRequest {
+  string game_app_id = 1;
+  repeated string redmod_order = 2;
+}
+
+message GetOperationRequest {
+  string operation_id = 1;
+}
+
+message CancelOperationRequest {
+  string operation_id = 1;
+}
+
+message Operation {
+  string id = 1;
+  string kind = 2;
+  string state = 3;
+  uint64 completed_units = 4;
+  uint64 total_units = 5;
+  string message = 6;
+  string error = 7;
+  string result_id = 8;
+  bool cancel_requested = 9;
+}

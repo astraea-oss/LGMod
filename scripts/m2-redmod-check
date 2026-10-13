@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+if [[ ! -r /dev/fuse || ! -w /dev/fuse ]] || ! command -v fusermount3 >/dev/null 2>&1; then
+  echo "REDmod live fixtures require usable /dev/fuse and fusermount3." >&2
+  exit 1
+fi
+# Only temporary fixtures: no Steam/game launch, prefix change or real-game scan.
+cargo test -p lgm-core redmod
+cargo build -p lgmfs
+cargo test -p lgmd redmod_build_to_gameplay -- --ignored --nocapture
+echo "REDmod fixture checks passed. Real tool deployment and gameplay still require a controlled test."

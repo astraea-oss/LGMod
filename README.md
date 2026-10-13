@@ -1,2 +1,67 @@
 # LGMod
-A Linux First modding app: "beam mods into your games"
+
+A Linux-first game modding app: "beam mods into your games"
+
+The M0a filesystem feasibility checks pass locally, and the M0b production
+skeleton now includes the `lgmd` daemon, `lgm` CLI, SQLite state store, gRPC over
+a private Unix socket, and a Tauri/React desktop app.
+
+## Run the desktop app
+
+From the repository root:
+
+```sh
+./scripts/dev-desktop
+```
+
+The launcher installs frontend dependencies on the first run, builds `lgmd`,
+and opens LGMod. The desktop app starts and connects to the daemon
+automatically. Close the window or press `Ctrl+C` in the terminal to stop the
+development app.
+
+RAR decoding uses system libarchive (including its development headers when
+building): `libarchive` on Arch, or `libarchive-dev` on Debian/Ubuntu. No external
+`unrar` command is needed.
+
+The Library now performs real Steam discovery. Select **Add a mod** to inspect
+and import a `.zip`, `.7z` or `.rar` Cyberpunk mod: LGMod shows the mapped destinations
+before importing, then stores the payload under its private data directory. It
+does not copy imported files into the game installation. Imported mods can be
+enabled or disabled from the Library, and overlapping destinations expose an
+explicit persisted winner choice. Imports are durable daemon operations with
+byte progress, cancellation, reconnect support, and recorded source provenance.
+
+**Prepare mods** performs a complete local integrity inventory on first use,
+then writes an immutable, build-bound projection manifest. This can read the
+entire game installation and does not claim that the observed files are
+pristine Steam originals.
+
+See [`docs/m0a/README.md`](docs/m0a/README.md) for the FUSE feasibility checks
+and their real-game evidence boundary. The remaining milestones are tracked in
+[`PLAN.md`](PLAN.md).
+
+The current M1 smoke test and supported archive layouts are documented in
+[`docs/m1/README.md`](docs/m1/README.md).
+
+M2 gameplay and read-only activation/deactivation tests are documented in
+[`docs/m2/README.md`](docs/m2/README.md).
+The tested nine-mod loadout now has positive startup evidence for CET, RED4ext,
+ArchiveXL, TweakXL, Codeware, Mod Settings and redscript, zero reported filesystem
+failures, and clean unmount. The user confirmed CET layout persistence across
+launches and working Virtual Atelier in-game. This validates that loadout, not
+every mod or a complete M2 release. See the
+[reliability checkpoint](docs/m2/reliability-2026-10-13.md) and
+[M2 usability plan](docs/m2/usability-plan.md) for remaining gates.
+
+Interrupted sessions with no projection and no running game are recovered
+automatically; uncertain output is retained without publishing settings.
+Existing/foreign mounts and running games still require identity-safe recovery.
+Settings replay across daemon restart and unrelated loadout changes is covered
+by isolated integration fixtures; the expanded real-game recovery test remains.
+
+REDmod now has a two-phase build-to-gameplay path with private captured output,
+runtime/input-bound artifact caching and retained deployment diagnostics.
+Fixture verification passes; real REDmod tool/mod acceptance is still pending.
+`target/debug/lgm redmod-status` checks the DLC tool without executing it.
+See [REDmod testing and boundaries](docs/m2/redmod.md). Ordinary archive/framework
+mods continue using their existing launch path without deployment.

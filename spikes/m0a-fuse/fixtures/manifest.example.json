@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "session_id": "replace-with-unique-session-id",
+  "mount_token": "replace-with-random-token",
+  "base_root": "/absolute/path/to/fixture/game",
+  "mod_root": "/absolute/path/to/fixture/mod-store",
+  "output_root": "/absolute/path/to/fixture/session-output",
+  "entries": [
+    {
+      "destination": "archive/pc/content/replaced.archive",
+      "kind": "mod",
+      "source": "payload/replacement.archive"
+    },
+    {
+      "destination": "archive/pc/content/hidden.archive",
+      "kind": "whiteout"
+    }
+  ],
+  "writable_roots": [
+    "r6/cache"
+  ]
+}

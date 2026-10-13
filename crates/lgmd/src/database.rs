@@ -1,0 +1,1495 @@
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail};
+use lgm_core::projection::{ModCandidate, ProjectionGeneration, ProjectionGenerationEntry};
+use lgm_core::{archive::ExtractedArchive, steam::GameInstallation};
+use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
+
+const MIGRATIONS: &[(i64, &str)] = &[
+    (2, include_str!("../migrations/0002_games.sql")),
+    (3, include_str!("../migrations/0003_mod_registry.sql")),
+    (4, include_str!("../migrations/0004_conflict_choices.sql")),
+    (
+        5,
+        include_str!("../migrations/0005_baselines_generations.sql"),
+    ),
+    (6, include_str!("../migrations/0006_operations.sql")),
+    (7, include_str!("../migrations/0007_mod_lifecycle.sql")),
+    (8, include_str!("../migrations/0008_import_sources.sql")),
+    (9, include_str!("../migrations/0009_sessions.sql")),
+    (10, include_str!("../migrations/0010_launches.sql")),
+    (11, include_str!("../migrations/0011_settings_resets.sql")),
+];
+
+#[derive(Clone, Debug)]
+pub struct StoredGame {
+    pub app_id: String,
+    pub name: String,
+    pub platform: String,
+    pub install_path: String,
+    pub build_id: String,
+    pub runtime: String,
+    pub state: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoredMod {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub version_id: String,
+    pub archive_hash: String,
+    pub file_count: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoredModFile {
+    pub source_path: String,
+    pub destination: String,
+    pub kind: String,
+    pub content_hash: String,
+    pub size: u64,
+}
+
+pub struct StoredModDetails {
+    pub r#mod: StoredMod,
+    pub files: Vec<StoredModFile>,
+    pub source: Option<StoredImportSource>,
+}
+
+pub struct StoredImportSource {
+    pub kind: String,
+    pub original_path: String,
+    pub original_filename: String,
+    pub archive_size: u64,
+    pub imported_at: u64,
+}
+
+pub struct ManualImportSource<'a> {
+    pub path: &'a Path,
+    pub archive_size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredConflictProvider {
+    pub mod_id: String,
+    pub mod_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredConflict {
+    pub destination: String,
+    pub winner_mod_id: String,
+    pub providers: Vec<StoredConflictProvider>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoredBaseline {
+    pub id: String,
+    pub build_id: String,
+    pub install_path: String,
+    pub identity_hash: String,
+    pub manifest_path: String,
+    pub file_count: u64,
+    pub total_size: u64,
+}
+
+pub struct PreparationInput {
+    pub game: StoredGame,
+    pub candidates: Vec<ModCandidate>,
+    pub choices: HashMap<String, String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoredPreparation {
+    pub generation_id: String,
+    pub baseline_id: String,
+    pub baseline_identity_hash: String,
+    pub game_build_id: String,
+    pub baseline_file_count: u64,
+    pub baseline_total_size: u64,
+    pub entry_count: u32,
+    pub state: String,
+}
+
+pub struct StoredGeneration {
+    pub id: String,
+    pub game_app_id: String,
+    pub state: String,
+    pub manifest_hash: String,
+    pub manifest_path: String,
+    pub baseline: StoredBaseline,
+    pub entries: Vec<ProjectionGenerationEntry>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoredOperation {
+    pub id: String,
+    pub kind: String,
+    pub state: String,
+    pub completed_units: u64,
+    pub total_units: u64,
+    pub message: String,
+    pub error: Option<String>,
+    pub result_id: Option<String>,
+    pub cancel_requested: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoredSession {
+    pub id: String,
+    pub game_app_id: String,
+    pub generation_id: String,
+    pub state: String,
+    pub mount_token: String,
+    pub mount_root: String,
+    pub output_root: String,
+    pub worker_pid: Option<u32>,
+    pub error: Option<String>,
+}
+
+pub struct Database {
+    connection: Mutex<Connection>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut connection =
+            Connection::open(path).with_context(|| format!("open database {}", path.display()))?;
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        connection.pragma_update(None, "foreign_keys", "ON")?;
+        apply_migrations(&mut connection)?;
+        repair_legacy_generation_hashes(&mut connection)?;
+        connection.execute(
+            "UPDATE operations SET state = 'failed',
+                    message = 'Daemon stopped before the operation completed',
+                    error = 'Daemon stopped before the operation completed', updated_at = ?1
+             WHERE state IN ('queued', 'running')",
+            [unix_seconds()?],
+        )?;
+        // Only startup may abandon setup; do not race a live activation.
+        connection.execute(
+            "UPDATE sessions SET state = 'recovery_required',
+                error = 'Daemon restarted during projection setup; captured output is retained',
+                updated_at = ?1 WHERE state = 'preparing'",
+            [unix_seconds()?],
+        )?;
+        Ok(Self {
+            connection: Mutex::new(connection),
+        })
+    }
+
+    pub fn store_discovery(&self, game: Option<&GameInstallation>) -> Result<()> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let now = unix_seconds()?;
+        if let Some(game) = game {
+            transaction.execute(
+                "INSERT INTO games (
+                    app_id, name, platform, install_path, build_id, runtime,
+                    state, discovered_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+                 ON CONFLICT(app_id) DO UPDATE SET
+                    name = excluded.name,
+                    platform = excluded.platform,
+                    install_path = excluded.install_path,
+                    build_id = excluded.build_id,
+                    runtime = excluded.runtime,
+                    state = excluded.state,
+                    updated_at = excluded.updated_at",
+                params![
+                    game.app_id,
+                    game.name,
+                    game.platform,
+                    game.install_path.to_string_lossy(),
+                    game.build_id,
+                    game.runtime,
+                    game.state.as_str(),
+                    now,
+                ],
+            )?;
+        } else {
+            transaction.execute(
+                "UPDATE games SET state = 'missing', updated_at = ?1 WHERE app_id = '1091500'",
+                [now],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn list_games(&self) -> Result<Vec<StoredGame>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT app_id, name, platform, install_path, build_id,
+                    COALESCE(runtime, ''), state
+             FROM games
+             ORDER BY name COLLATE NOCASE",
+        )?;
+        let games = statement
+            .query_map([], |row| {
+                Ok(StoredGame {
+                    app_id: row.get(0)?,
+                    name: row.get(1)?,
+                    platform: row.get(2)?,
+                    install_path: row.get(3)?,
+                    build_id: row.get(4)?,
+                    runtime: row.get(5)?,
+                    state: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(games)
+    }
+
+    pub fn register_import(
+        &self,
+        mod_id: &str,
+        version_id: &str,
+        name: &str,
+        store_path: &Path,
+        source: ManualImportSource<'_>,
+        extracted: &ExtractedArchive,
+    ) -> Result<()> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let now = unix_seconds()?;
+        transaction.execute(
+            "INSERT INTO mods(id, game_app_id, name, enabled, created_at, updated_at)
+             VALUES (?1, '1091500', ?2, 1, ?3, ?3)",
+            params![mod_id, name, now],
+        )?;
+        transaction.execute(
+            "INSERT INTO mod_versions(
+                id, mod_id, content_hash, archive_hash, archive_format, store_path, imported_at
+             ) VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6)",
+            params![
+                version_id,
+                mod_id,
+                extracted.sha256,
+                extracted.format,
+                store_path.to_string_lossy(),
+                now,
+            ],
+        )?;
+        transaction.execute(
+            "INSERT INTO import_sources(
+                version_id, source_kind, original_path, original_filename, archive_size, imported_at
+             ) VALUES (?1, 'manual', ?2, ?3, ?4, ?5)",
+            params![
+                version_id,
+                source.path.to_string_lossy(),
+                source
+                    .path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("archive"),
+                source.archive_size,
+                now,
+            ],
+        )?;
+        let mut insert = transaction.prepare(
+            "INSERT INTO files(
+                version_id, source_path, destination_path, kind, content_hash, size
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for file in &extracted.files {
+            insert.execute(params![
+                version_id,
+                file.source_path,
+                file.destination,
+                file.kind,
+                file.sha256,
+                file.size,
+            ])?;
+        }
+        drop(insert);
+        transaction.execute(
+            "UPDATE projection_generations SET state = 'retired'
+             WHERE game_app_id = '1091500' AND state = 'prepared'",
+            [],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn list_mods(&self, app_id: &str) -> Result<Vec<StoredMod>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT m.id, m.name, m.enabled, v.id, v.archive_hash, COUNT(f.destination_path)
+             FROM mods m
+             JOIN mod_versions v ON v.mod_id = m.id
+             LEFT JOIN files f ON f.version_id = v.id
+             WHERE m.game_app_id = ?1 AND m.deleted_at IS NULL
+             GROUP BY m.id, v.id
+             ORDER BY m.created_at ASC, m.rowid ASC",
+        )?;
+        Ok(statement
+            .query_map([app_id], |row| {
+                Ok(StoredMod {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    enabled: row.get(2)?,
+                    version_id: row.get(3)?,
+                    archive_hash: row.get(4)?,
+                    file_count: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn get_mod(&self, mod_id: &str) -> Result<Option<StoredModDetails>> {
+        let connection = self.lock()?;
+        let stored = connection
+            .query_row(
+                "SELECT m.id, m.name, m.enabled, v.id, v.archive_hash,
+                        COUNT(f.destination_path)
+                 FROM mods m
+                 JOIN mod_versions v ON v.mod_id = m.id
+                 LEFT JOIN files f ON f.version_id = v.id
+                 WHERE m.id = ?1 AND m.deleted_at IS NULL GROUP BY m.id, v.id",
+                [mod_id],
+                |row| {
+                    Ok(StoredMod {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        enabled: row.get(2)?,
+                        version_id: row.get(3)?,
+                        archive_hash: row.get(4)?,
+                        file_count: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(stored) = stored else {
+            return Ok(None);
+        };
+        let mut statement = connection.prepare(
+            "SELECT source_path, destination_path, kind, content_hash, size
+             FROM files WHERE version_id = ?1 ORDER BY lower(destination_path)",
+        )?;
+        let files = statement
+            .query_map([&stored.version_id], |row| {
+                Ok(StoredModFile {
+                    source_path: row.get(0)?,
+                    destination: row.get(1)?,
+                    kind: row.get(2)?,
+                    content_hash: row.get(3)?,
+                    size: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let source = connection
+            .query_row(
+                "SELECT source_kind, original_path, original_filename, archive_size, imported_at
+                 FROM import_sources WHERE version_id = ?1",
+                [&stored.version_id],
+                |row| {
+                    Ok(StoredImportSource {
+                        kind: row.get(0)?,
+                        original_path: row.get(1)?,
+                        original_filename: row.get(2)?,
+                        archive_size: row.get(3)?,
+                        imported_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(Some(StoredModDetails {
+            r#mod: stored,
+            files,
+            source,
+        }))
+    }
+
+    pub fn rename_mod(&self, mod_id: &str, name: &str) -> Result<StoredMod> {
+        let changed = self.lock()?.execute(
+            "UPDATE mods SET name = ?2, updated_at = ?3
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![mod_id, name, unix_seconds()?],
+        )?;
+        if changed == 0 {
+            bail!("mod does not exist");
+        }
+        self.lock()?.execute(
+            "UPDATE projection_generations SET state = 'retired'
+             WHERE game_app_id = (SELECT game_app_id FROM mods WHERE id = ?1)
+               AND state = 'prepared'",
+            [mod_id],
+        )?;
+        Ok(self
+            .get_mod(mod_id)?
+            .context("renamed mod is missing")?
+            .r#mod)
+    }
+
+    pub fn remove_mod(&self, mod_id: &str) -> Result<StoredMod> {
+        let mut stored = self.get_mod(mod_id)?.context("mod does not exist")?.r#mod;
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let changed = transaction.execute(
+            "UPDATE mods SET enabled = 0, deleted_at = ?2, updated_at = ?2
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![mod_id, unix_seconds()?],
+        )?;
+        if changed == 0 {
+            bail!("mod does not exist");
+        }
+        transaction.execute(
+            "UPDATE projection_generations SET state = 'retired'
+             WHERE game_app_id = (SELECT game_app_id FROM mods WHERE id = ?1)
+               AND state = 'prepared'",
+            [mod_id],
+        )?;
+        transaction.commit()?;
+        stored.enabled = false;
+        Ok(stored)
+    }
+
+    pub fn set_mod_enabled(&self, mod_id: &str, enabled: bool) -> Result<StoredMod> {
+        let connection = self.lock()?;
+        let changed = connection.execute(
+            "UPDATE mods SET enabled = ?2, updated_at = ?3
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![mod_id, enabled, unix_seconds()?],
+        )?;
+        if changed == 0 {
+            bail!("mod does not exist");
+        }
+        connection.execute(
+            "UPDATE projection_generations SET state = 'retired'
+             WHERE game_app_id = (SELECT game_app_id FROM mods WHERE id = ?1)
+               AND state = 'prepared'",
+            [mod_id],
+        )?;
+        connection
+            .query_row(
+                "SELECT m.id, m.name, m.enabled, v.id, v.archive_hash,
+                        COUNT(f.destination_path)
+                 FROM mods m
+                 JOIN mod_versions v ON v.mod_id = m.id
+                 LEFT JOIN files f ON f.version_id = v.id
+                 WHERE m.id = ?1
+                 GROUP BY m.id, v.id",
+                [mod_id],
+                |row| {
+                    Ok(StoredMod {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        enabled: row.get(2)?,
+                        version_id: row.get(3)?,
+                        archive_hash: row.get(4)?,
+                        file_count: row.get(5)?,
+                    })
+                },
+            )
+            .context("read updated mod")
+    }
+
+    pub fn list_conflicts(&self, app_id: &str) -> Result<Vec<StoredConflict>> {
+        let connection = self.lock()?;
+        list_conflicts_with_connection(&connection, app_id)
+    }
+
+    pub fn set_conflict_winner(
+        &self,
+        app_id: &str,
+        destination: &str,
+        winner_mod_id: &str,
+    ) -> Result<StoredConflict> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let key = destination.to_lowercase();
+        let conflicts = list_conflicts_with_connection(&transaction, app_id)?;
+        let conflict = conflicts
+            .into_iter()
+            .find(|item| item.destination.to_lowercase() == key)
+            .context("destination is not currently in conflict")?;
+        if !conflict
+            .providers
+            .iter()
+            .any(|provider| provider.mod_id == winner_mod_id)
+        {
+            bail!("selected mod does not provide this destination");
+        }
+        transaction.execute(
+            "INSERT INTO conflict_choices(game_app_id, destination_key, winner_mod_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(game_app_id, destination_key) DO UPDATE SET
+                winner_mod_id = excluded.winner_mod_id,
+                updated_at = excluded.updated_at",
+            params![app_id, key, winner_mod_id, unix_seconds()?],
+        )?;
+        transaction.execute(
+            "UPDATE projection_generations SET state = 'retired'
+             WHERE game_app_id = ?1 AND state = 'prepared'",
+            [app_id],
+        )?;
+        transaction.commit()?;
+        Ok(StoredConflict {
+            winner_mod_id: winner_mod_id.to_owned(),
+            ..conflict
+        })
+    }
+
+    pub fn preparation_input(&self, app_id: &str) -> Result<PreparationInput> {
+        let connection = self.lock()?;
+        let game = connection
+            .query_row(
+                "SELECT app_id, name, platform, install_path, build_id,
+                        COALESCE(runtime, ''), state
+                 FROM games WHERE app_id = ?1",
+                [app_id],
+                |row| {
+                    Ok(StoredGame {
+                        app_id: row.get(0)?,
+                        name: row.get(1)?,
+                        platform: row.get(2)?,
+                        install_path: row.get(3)?,
+                        build_id: row.get(4)?,
+                        runtime: row.get(5)?,
+                        state: row.get(6)?,
+                    })
+                },
+            )
+            .context("game is not registered")?;
+        if game.state != "found" {
+            bail!("game installation is not available");
+        }
+        let mut statement = connection.prepare(
+            "SELECT f.destination_path, v.store_path, m.id, m.name,
+                    f.content_hash, f.size
+             FROM mods m
+             JOIN mod_versions v ON v.mod_id = m.id
+             JOIN files f ON f.version_id = v.id
+             WHERE m.game_app_id = ?1 AND m.enabled = 1 AND m.deleted_at IS NULL
+             ORDER BY m.created_at ASC, m.rowid ASC, lower(f.destination_path)",
+        )?;
+        let candidates = statement
+            .query_map([app_id], |row| {
+                let destination: String = row.get(0)?;
+                let store_path: String = row.get(1)?;
+                Ok(ModCandidate {
+                    source: Path::new(&store_path).join(&destination),
+                    destination,
+                    mod_id: row.get(2)?,
+                    mod_name: row.get(3)?,
+                    content_hash: row.get(4)?,
+                    size: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut choices_statement = connection.prepare(
+            "SELECT destination_key, winner_mod_id
+             FROM conflict_choices WHERE game_app_id = ?1",
+        )?;
+        let choices = choices_statement
+            .query_map([app_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        Ok(PreparationInput {
+            game,
+            candidates,
+            choices,
+        })
+    }
+
+    pub fn latest_baseline(&self, app_id: &str) -> Result<Option<StoredBaseline>> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT id, build_id, install_path, identity_hash, manifest_path,
+                        file_count, total_size
+                 FROM observed_baselines WHERE game_app_id = ?1
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                [app_id],
+                |row| {
+                    Ok(StoredBaseline {
+                        id: row.get(0)?,
+                        build_id: row.get(1)?,
+                        install_path: row.get(2)?,
+                        identity_hash: row.get(3)?,
+                        manifest_path: row.get(4)?,
+                        file_count: row.get(5)?,
+                        total_size: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .context("read latest baseline")
+    }
+
+    pub fn register_baseline(&self, app_id: &str, baseline: &StoredBaseline) -> Result<()> {
+        self.lock()?.execute(
+            "INSERT INTO observed_baselines(
+                id, game_app_id, build_id, install_path, identity_hash,
+                manifest_path, file_count, total_size, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                baseline.id,
+                app_id,
+                baseline.build_id,
+                baseline.install_path,
+                baseline.identity_hash,
+                baseline.manifest_path,
+                baseline.file_count,
+                baseline.total_size,
+                unix_seconds()?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn register_generation(
+        &self,
+        generation: &ProjectionGeneration,
+        manifest_hash: &str,
+        manifest_path: &Path,
+    ) -> Result<()> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "UPDATE projection_generations SET state = 'retired'
+             WHERE game_app_id = ?1 AND state = 'prepared'",
+            [&generation.game_app_id],
+        )?;
+        transaction.execute(
+            "INSERT INTO projection_generations(
+                id, game_app_id, baseline_id, manifest_hash, manifest_path,
+                entry_count, state, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'prepared', ?7)",
+            params![
+                generation.id,
+                generation.game_app_id,
+                generation.baseline_id,
+                manifest_hash,
+                manifest_path.to_string_lossy(),
+                generation.entries.len() as u64,
+                unix_seconds()?,
+            ],
+        )?;
+        let mut insert = transaction.prepare(
+            "INSERT INTO projection_entries(
+                generation_id, destination_path, source_path, mod_id, content_hash, size
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for entry in &generation.entries {
+            insert.execute(params![
+                generation.id,
+                entry.destination,
+                entry.source.to_string_lossy(),
+                entry.mod_id,
+                entry.content_sha256,
+                entry.size,
+            ])?;
+        }
+        drop(insert);
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn latest_preparation(&self, app_id: &str) -> Result<Option<StoredPreparation>> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT g.id, b.id, b.identity_hash, b.build_id, b.file_count,
+                        b.total_size, g.entry_count, g.state
+                 FROM projection_generations g
+                 JOIN observed_baselines b ON b.id = g.baseline_id
+                 WHERE g.game_app_id = ?1
+                 ORDER BY g.created_at DESC, g.rowid DESC LIMIT 1",
+                [app_id],
+                |row| {
+                    Ok(StoredPreparation {
+                        generation_id: row.get(0)?,
+                        baseline_id: row.get(1)?,
+                        baseline_identity_hash: row.get(2)?,
+                        game_build_id: row.get(3)?,
+                        baseline_file_count: row.get(4)?,
+                        baseline_total_size: row.get(5)?,
+                        entry_count: row.get(6)?,
+                        state: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .context("read latest preparation")
+    }
+
+    pub fn generation(&self, generation_id: &str) -> Result<Option<StoredGeneration>> {
+        let connection = self.lock()?;
+        let stored = connection
+            .query_row(
+                "SELECT g.id, g.game_app_id, g.state, g.manifest_hash, g.manifest_path,
+                        b.id, b.build_id, b.install_path, b.identity_hash,
+                        b.manifest_path, b.file_count, b.total_size
+                 FROM projection_generations g
+                 JOIN observed_baselines b ON b.id = g.baseline_id
+                 WHERE g.id = ?1",
+                [generation_id],
+                |row| {
+                    Ok(StoredGeneration {
+                        id: row.get(0)?,
+                        game_app_id: row.get(1)?,
+                        state: row.get(2)?,
+                        manifest_hash: row.get(3)?,
+                        manifest_path: row.get(4)?,
+                        baseline: StoredBaseline {
+                            id: row.get(5)?,
+                            build_id: row.get(6)?,
+                            install_path: row.get(7)?,
+                            identity_hash: row.get(8)?,
+                            manifest_path: row.get(9)?,
+                            file_count: row.get(10)?,
+                            total_size: row.get(11)?,
+                        },
+                        entries: Vec::new(),
+                    })
+                },
+            )
+            .optional()?;
+        let Some(mut stored) = stored else {
+            return Ok(None);
+        };
+        let mut statement = connection.prepare(
+            "SELECT e.destination_path, e.source_path, e.mod_id, m.name,
+                    e.content_hash, e.size
+             FROM projection_entries e
+             JOIN mods m ON m.id = e.mod_id
+             WHERE e.generation_id = ?1
+             ORDER BY lower(e.destination_path)",
+        )?;
+        stored.entries = statement
+            .query_map([generation_id], |row| {
+                Ok(ProjectionGenerationEntry {
+                    destination: row.get(0)?,
+                    source: PathBuf::from(row.get::<_, String>(1)?),
+                    mod_id: row.get(2)?,
+                    mod_name: row.get(3)?,
+                    content_sha256: row.get(4)?,
+                    size: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Some(stored))
+    }
+
+    pub fn create_operation(&self, id: &str, kind: &str, app_id: &str) -> Result<StoredOperation> {
+        let now = unix_seconds()?;
+        self.lock()?.execute(
+            "INSERT INTO operations(id, kind, game_app_id, state, message, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'queued', 'Waiting to start', ?4, ?4)",
+            params![id, kind, app_id, now],
+        )?;
+        self.get_operation(id)?
+            .context("created operation is missing")
+    }
+
+    pub fn update_operation_progress(
+        &self,
+        id: &str,
+        completed: u64,
+        total: u64,
+        message: &str,
+    ) -> Result<()> {
+        self.lock()?.execute(
+            "UPDATE operations SET state = 'running', completed_units = ?2,
+                    total_units = ?3, message = ?4, updated_at = ?5
+             WHERE id = ?1 AND state IN ('queued', 'running')",
+            params![id, completed, total, message, unix_seconds()?],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_operation(&self, id: &str, result_id: &str) -> Result<()> {
+        self.lock()?.execute(
+            "UPDATE operations SET state = 'succeeded', completed_units = total_units,
+                    message = CASE kind
+                        WHEN 'import' THEN 'Import complete'
+                        ELSE 'Preparation complete'
+                    END,
+                    result_id = ?2, updated_at = ?3
+             WHERE id = ?1",
+            params![id, result_id, unix_seconds()?],
+        )?;
+        Ok(())
+    }
+
+    pub fn fail_operation(&self, id: &str, error: &str, cancelled: bool) -> Result<()> {
+        self.lock()?.execute(
+            "UPDATE operations SET state = ?2, message = ?3, error = ?3, updated_at = ?4
+             WHERE id = ?1",
+            params![
+                id,
+                if cancelled { "cancelled" } else { "failed" },
+                error,
+                unix_seconds()?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn request_operation_cancel(&self, id: &str) -> Result<StoredOperation> {
+        let changed = self.lock()?.execute(
+            "UPDATE operations SET cancel_requested = 1,
+                    message = 'Cancellation requested', updated_at = ?2
+             WHERE id = ?1 AND state IN ('queued', 'running')",
+            params![id, unix_seconds()?],
+        )?;
+        if changed == 0 {
+            bail!("operation is not active");
+        }
+        self.get_operation(id)?.context("operation is missing")
+    }
+
+    pub fn operation_cancel_requested(&self, id: &str) -> Result<bool> {
+        self.lock()?
+            .query_row(
+                "SELECT cancel_requested FROM operations WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .context("operation is missing")
+    }
+
+    pub fn create_session(
+        &self,
+        id: &str,
+        game_app_id: &str,
+        generation_id: &str,
+        mount_token: &str,
+        mount_root: &Path,
+        output_root: &Path,
+    ) -> Result<StoredSession> {
+        let now = unix_seconds()?;
+        self.lock()?.execute(
+            "INSERT INTO sessions(
+                id, game_app_id, generation_id, state, mount_token, mount_root,
+                output_root, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, 'preparing', ?4, ?5, ?6, ?7, ?7)",
+            params![
+                id,
+                game_app_id,
+                generation_id,
+                mount_token,
+                mount_root.to_string_lossy(),
+                output_root.to_string_lossy(),
+                now,
+            ],
+        )?;
+        self.session(id)?.context("created session is missing")
+    }
+
+    pub fn set_session_worker(&self, id: &str, worker_pid: u32) -> Result<()> {
+        self.lock()?.execute(
+            "UPDATE sessions SET worker_pid = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, worker_pid, unix_seconds()?],
+        )?;
+        Ok(())
+    }
+
+    pub fn begin_redmod_transition(&self, id: &str) -> Result<()> {
+        let changed = self.lock()?.execute("UPDATE sessions SET state='preparing',updated_at=?2 WHERE id=?1 AND state='mounted' AND error IS NULL", params![id, unix_seconds()?])?;
+        if changed != 1 {
+            bail!("REDmod session is not eligible for transition");
+        }
+        Ok(())
+    }
+
+    pub fn set_redmod_generation(&self, id: &str, generation: &str, output: &Path) -> Result<()> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        transaction.execute("UPDATE projection_generations SET state='retired' WHERE id=(SELECT generation_id FROM sessions WHERE id=?1) AND state='active'", [id])?;
+        let changed = transaction.execute("UPDATE sessions SET generation_id=?2,output_root=?3,worker_pid=NULL WHERE id=?1 AND state='preparing'", params![id,generation,output.to_string_lossy()])?;
+        if changed != 1 {
+            bail!("REDmod transition state changed");
+        }
+        transaction.execute(
+            "UPDATE session_launches SET requested_at=?2 WHERE session_id=?1",
+            params![id, unix_seconds()?],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn mark_session_mounted(&self, id: &str) -> Result<StoredSession> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "UPDATE sessions SET state = 'mounted', error = NULL, updated_at = ?2
+             WHERE id = ?1 AND state = 'preparing'",
+            params![id, unix_seconds()?],
+        )?;
+        transaction.execute(
+            "UPDATE projection_generations SET state = 'active'
+             WHERE id = (SELECT generation_id FROM sessions WHERE id = ?1)",
+            [id],
+        )?;
+        transaction.commit()?;
+        drop(connection);
+        self.session(id)?.context("mounted session is missing")
+    }
+
+    pub fn mark_session_recovery_required(&self, id: &str, error: &str) -> Result<()> {
+        self.lock()?.execute(
+            "UPDATE sessions SET state = 'recovery_required', error = ?2, updated_at = ?3
+             WHERE id = ?1",
+            params![id, error, unix_seconds()?],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_session_failed(&self, id: &str, error: &str) -> Result<()> {
+        self.lock()?.execute(
+            "UPDATE sessions SET state = 'unmounted', error = ?2, updated_at = ?3
+             WHERE id = ?1",
+            params![id, error, unix_seconds()?],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_session_draining(&self, id: &str) -> Result<()> {
+        self.lock()?.execute(
+            "UPDATE sessions SET state = 'draining', updated_at = ?2 WHERE id = ?1",
+            params![id, unix_seconds()?],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_session_unmounted(&self, id: &str) -> Result<StoredSession> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "UPDATE projection_generations SET state = 'prepared'
+             WHERE id = (SELECT generation_id FROM sessions WHERE id = ?1)
+               AND state = 'active'",
+            [id],
+        )?;
+        transaction.execute(
+            "UPDATE sessions SET state = 'unmounted', updated_at = ?2 WHERE id = ?1",
+            params![id, unix_seconds()?],
+        )?;
+        transaction.commit()?;
+        drop(connection);
+        self.session(id)?.context("unmounted session is missing")
+    }
+
+    pub fn active_session(&self, game_app_id: &str) -> Result<Option<StoredSession>> {
+        self.lock()?
+            .query_row(
+                "SELECT id, game_app_id, generation_id, state, mount_token, mount_root,
+                        output_root, worker_pid, error
+                 FROM sessions WHERE game_app_id = ?1
+                   AND state IN ('preparing', 'mounted', 'draining', 'recovery_required')
+                 ORDER BY created_at DESC LIMIT 1",
+                [game_app_id],
+                stored_session_from_row,
+            )
+            .optional()
+            .context("read active session")
+    }
+
+    pub fn session(&self, id: &str) -> Result<Option<StoredSession>> {
+        self.lock()?
+            .query_row(
+                "SELECT id, game_app_id, generation_id, state, mount_token, mount_root,
+                        output_root, worker_pid, error FROM sessions WHERE id = ?1",
+                [id],
+                stored_session_from_row,
+            )
+            .optional()
+            .context("read session")
+    }
+
+    pub fn request_launch(&self, session_id: &str, token: &str) -> Result<()> {
+        self.lock()?.execute(
+            "INSERT INTO session_launches(session_id, token, state, requested_at)
+             VALUES (?1, ?2, 'requested', ?3)",
+            params![session_id, token, unix_seconds()?],
+        )?;
+        Ok(())
+    }
+
+    pub fn retained_outputs(&self, game_app_id: &str) -> Result<Vec<(String, String, i64)>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare("SELECT id, output_root, rowid FROM sessions WHERE game_app_id = ?1 AND state = 'unmounted' ORDER BY rowid DESC")?;
+        Ok(statement
+            .query_map([game_app_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn latest_session(&self, game_app_id: &str) -> Result<Option<StoredSession>> {
+        let connection = self.lock()?;
+        connection.query_row("SELECT id, game_app_id, generation_id, state, mount_token, mount_root, output_root, worker_pid, error FROM sessions WHERE game_app_id = ?1 ORDER BY rowid DESC LIMIT 1", [game_app_id], stored_session_from_row).optional().context("read last session")
+    }
+
+    pub fn settings_resets(&self, app_id: &str) -> Result<HashMap<String, i64>> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare("SELECT owner, session_floor FROM settings_resets WHERE game_app_id = ?1")?;
+        Ok(statement
+            .query_map([app_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?)
+    }
+
+    pub fn reset_settings(&self, app_id: &str, owner: &str) -> Result<()> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let active: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE game_app_id = ?1 AND state != 'unmounted')",
+            [app_id],
+            |row| row.get(0),
+        )?;
+        if active {
+            bail!("deactivate before resetting settings");
+        }
+        transaction.execute("INSERT INTO settings_resets(game_app_id, owner, session_floor) VALUES (?1, ?2, (SELECT COALESCE(MAX(rowid), 0) FROM sessions)) ON CONFLICT(game_app_id, owner) DO UPDATE SET session_floor = excluded.session_floor", params![app_id, owner])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn claim_launch(&self, session_id: &str) -> Result<String> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let token: String = transaction
+            .query_row(
+                "SELECT token FROM session_launches WHERE session_id = ?1 AND state = 'requested'",
+                [session_id],
+                |row| row.get(0),
+            )
+            .context("no pending LGMod launch; start the game with Play modded")?;
+        transaction.execute(
+            "UPDATE session_launches SET state = 'claimed' WHERE session_id = ?1",
+            [session_id],
+        )?;
+        transaction.commit()?;
+        Ok(token)
+    }
+
+    pub fn launch_record(&self, session_id: &str) -> Result<Option<(String, String, u64)>> {
+        self.lock()?
+            .query_row(
+                "SELECT token, state, requested_at FROM session_launches WHERE session_id = ?1",
+                [session_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .context("read launch record")
+    }
+
+    pub fn set_launch_state(&self, session_id: &str, state: &str) -> Result<()> {
+        self.lock()?.execute(
+            "UPDATE session_launches SET state = ?2 WHERE session_id = ?1",
+            params![session_id, state],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_operation(&self, id: &str) -> Result<Option<StoredOperation>> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT id, kind, state, completed_units, total_units, message,
+                        error, result_id, cancel_requested
+                 FROM operations WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(StoredOperation {
+                        id: row.get(0)?,
+                        kind: row.get(1)?,
+                        state: row.get(2)?,
+                        completed_units: row.get(3)?,
+                        total_units: row.get(4)?,
+                        message: row.get(5)?,
+                        error: row.get(6)?,
+                        result_id: row.get(7)?,
+                        cancel_requested: row.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .context("read operation")
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("database lock is poisoned"))
+    }
+}
+
+fn stored_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSession> {
+    Ok(StoredSession {
+        id: row.get(0)?,
+        game_app_id: row.get(1)?,
+        generation_id: row.get(2)?,
+        state: row.get(3)?,
+        mount_token: row.get(4)?,
+        mount_root: row.get(5)?,
+        output_root: row.get(6)?,
+        worker_pid: row.get(7)?,
+        error: row.get(8)?,
+    })
+}
+
+fn repair_legacy_generation_hashes(connection: &mut Connection) -> Result<()> {
+    let candidates = {
+        let mut statement = connection
+            .prepare("SELECT id, manifest_path, manifest_hash FROM projection_generations")?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let transaction = connection.transaction()?;
+    for (id, path, recorded) in candidates {
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.last() != Some(&b'\n') {
+            continue;
+        }
+        let legacy_hash = format!("{:x}", Sha256::digest(&bytes[..bytes.len() - 1]));
+        if legacy_hash != recorded {
+            continue;
+        }
+        let complete_hash = format!("{:x}", Sha256::digest(&bytes));
+        transaction.execute(
+            "UPDATE projection_generations SET manifest_hash = ?2 WHERE id = ?1",
+            params![id, complete_hash],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+fn list_conflicts_with_connection(
+    connection: &Connection,
+    app_id: &str,
+) -> Result<Vec<StoredConflict>> {
+    let mut destinations = connection.prepare(
+        "SELECT MIN(f.destination_path), lower(f.destination_path)
+         FROM files f
+         JOIN mod_versions v ON v.id = f.version_id
+         JOIN mods m ON m.id = v.mod_id
+         WHERE m.game_app_id = ?1 AND m.enabled = 1 AND m.deleted_at IS NULL
+         GROUP BY lower(f.destination_path)
+         HAVING COUNT(DISTINCT m.id) > 1
+         ORDER BY lower(f.destination_path)",
+    )?;
+    let destinations = destinations
+        .query_map([app_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut conflicts = Vec::with_capacity(destinations.len());
+    for (destination, key) in destinations {
+        let mut providers = connection.prepare(
+            "SELECT DISTINCT m.id, m.name, m.created_at, m.rowid
+             FROM files f
+             JOIN mod_versions v ON v.id = f.version_id
+             JOIN mods m ON m.id = v.mod_id
+             WHERE m.game_app_id = ?1 AND m.enabled = 1 AND m.deleted_at IS NULL
+               AND lower(f.destination_path) = ?2
+             ORDER BY m.created_at ASC, m.rowid ASC",
+        )?;
+        let providers = providers
+            .query_map(params![app_id, key], |row| {
+                Ok(StoredConflictProvider {
+                    mod_id: row.get(0)?,
+                    mod_name: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let selected: Option<String> = connection
+            .query_row(
+                "SELECT winner_mod_id FROM conflict_choices
+                 WHERE game_app_id = ?1 AND destination_key = ?2",
+                params![app_id, key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let winner_mod_id = selected
+            .filter(|id| providers.iter().any(|provider| provider.mod_id == *id))
+            .or_else(|| providers.last().map(|provider| provider.mod_id.clone()))
+            .context("conflict has no providers")?;
+        conflicts.push(StoredConflict {
+            destination,
+            winner_mod_id,
+            providers,
+        });
+    }
+    Ok(conflicts)
+}
+
+fn apply_migrations(connection: &mut Connection) -> Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+         );
+         INSERT OR IGNORE INTO schema_migrations(version) VALUES (1);",
+    )?;
+    for (version, sql) in MIGRATIONS {
+        let applied = connection
+            .query_row(
+                "SELECT 1 FROM schema_migrations WHERE version = ?1",
+                [version],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if applied {
+            continue;
+        }
+        let transaction = connection.transaction()?;
+        transaction.execute_batch(sql)?;
+        transaction.execute(
+            "INSERT INTO schema_migrations(version) VALUES (?1)",
+            [version],
+        )?;
+        transaction.commit()?;
+    }
+    Ok(())
+}
+
+fn unix_seconds() -> Result<i64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lgm_core::archive::ExtractedFile;
+    use lgm_core::steam::GameState;
+    use tempfile::TempDir;
+
+    #[test]
+    fn discovery_is_persisted_and_can_become_missing() {
+        let temp = TempDir::new().unwrap();
+        let database = Database::open(&temp.path().join("lgmd.db")).unwrap();
+        let game = GameInstallation {
+            app_id: "1091500".into(),
+            name: "Cyberpunk 2077".into(),
+            platform: "steam".into(),
+            install_path: "/games/Cyberpunk 2077".into(),
+            build_id: "42".into(),
+            runtime: Some("Proton Test".into()),
+            state: GameState::Found,
+        };
+        database.store_discovery(Some(&game)).unwrap();
+        assert_eq!(database.list_games().unwrap()[0].state, "found");
+        database.store_discovery(None).unwrap();
+        assert_eq!(database.list_games().unwrap()[0].state, "missing");
+    }
+
+    #[test]
+    fn mods_remain_in_stable_installation_order() {
+        let temp = TempDir::new().unwrap();
+        let database = Database::open(&temp.path().join("lgmd.db")).unwrap();
+        let game = GameInstallation {
+            app_id: "1091500".into(),
+            name: "Cyberpunk 2077".into(),
+            platform: "steam".into(),
+            install_path: "/games/Cyberpunk 2077".into(),
+            build_id: "42".into(),
+            runtime: Some("Proton Test".into()),
+            state: GameState::Found,
+        };
+        database.store_discovery(Some(&game)).unwrap();
+        let extracted = ExtractedArchive {
+            sha256: "a".repeat(64),
+            format: "zip".into(),
+            files: Vec::new(),
+        };
+        database
+            .register_import(
+                "first",
+                "first-version",
+                "First",
+                Path::new("/store/first"),
+                ManualImportSource {
+                    path: Path::new("/downloads/first.zip"),
+                    archive_size: 10,
+                },
+                &extracted,
+            )
+            .unwrap();
+        database
+            .register_import(
+                "second",
+                "second-version",
+                "Second",
+                Path::new("/store/second"),
+                ManualImportSource {
+                    path: Path::new("/downloads/second.zip"),
+                    archive_size: 20,
+                },
+                &extracted,
+            )
+            .unwrap();
+
+        let mods = database.list_mods("1091500").unwrap();
+        assert_eq!(
+            mods.iter()
+                .map(|item| item.name.as_str())
+                .collect::<Vec<_>>(),
+            ["First", "Second"]
+        );
+        assert_eq!(
+            database.rename_mod("first", "Renamed").unwrap().name,
+            "Renamed"
+        );
+        database.remove_mod("second").unwrap();
+        let remaining = database.list_mods("1091500").unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].name, "Renamed");
+        assert!(database.get_mod("second").unwrap().is_none());
+    }
+
+    #[test]
+    fn enabled_mod_conflicts_have_a_persisted_winner() {
+        let temp = TempDir::new().unwrap();
+        let database = Database::open(&temp.path().join("lgmd.db")).unwrap();
+        let game = GameInstallation {
+            app_id: "1091500".into(),
+            name: "Cyberpunk 2077".into(),
+            platform: "steam".into(),
+            install_path: "/games/Cyberpunk 2077".into(),
+            build_id: "42".into(),
+            runtime: Some("Proton Test".into()),
+            state: GameState::Found,
+        };
+        database.store_discovery(Some(&game)).unwrap();
+        for (id, name, hash) in [("first", "First", "a"), ("second", "Second", "b")] {
+            let extracted = ExtractedArchive {
+                sha256: hash.repeat(64),
+                format: "zip".into(),
+                files: vec![ExtractedFile {
+                    source_path: "shared.archive".into(),
+                    destination: "archive/pc/mod/Shared.archive".into(),
+                    kind: "archive".into(),
+                    size: 1,
+                    sha256: hash.repeat(64),
+                }],
+            };
+            database
+                .register_import(
+                    id,
+                    &format!("{id}-version"),
+                    name,
+                    Path::new("/store/mod"),
+                    ManualImportSource {
+                        path: Path::new("/downloads/mod.zip"),
+                        archive_size: 10,
+                    },
+                    &extracted,
+                )
+                .unwrap();
+        }
+
+        let conflict = database.list_conflicts("1091500").unwrap().remove(0);
+        assert_eq!(conflict.winner_mod_id, "second");
+        assert_eq!(conflict.providers.len(), 2);
+        database
+            .set_conflict_winner("1091500", "ARCHIVE/PC/MOD/SHARED.ARCHIVE", "first")
+            .unwrap();
+        assert_eq!(
+            database.list_conflicts("1091500").unwrap()[0].winner_mod_id,
+            "first"
+        );
+        database.set_mod_enabled("second", false).unwrap();
+        assert!(database.list_conflicts("1091500").unwrap().is_empty());
+    }
+
+    #[test]
+    fn settings_reset_is_durable_scoped_and_keeps_prior_files() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("lgmd.db");
+        let retained = temp.path().join("old-settings.json");
+        std::fs::write(&retained, b"retained settings").unwrap();
+        let database = Database::open(&path).unwrap();
+        database
+            .store_discovery(Some(&GameInstallation {
+                app_id: "1091500".into(),
+                name: "Cyberpunk 2077".into(),
+                platform: "steam".into(),
+                install_path: "/games/Cyberpunk 2077".into(),
+                build_id: "42".into(),
+                runtime: None,
+                state: GameState::Found,
+            }))
+            .unwrap();
+        database.reset_settings("1091500", "cet-owner").unwrap();
+        drop(database);
+        let reopened = Database::open(&path).unwrap();
+        assert_eq!(reopened.settings_resets("1091500").unwrap()["cet-owner"], 0);
+        assert!(reopened.settings_resets("another-game").unwrap().is_empty());
+        assert_eq!(std::fs::read(retained).unwrap(), b"retained settings");
+    }
+
+    #[test]
+    fn operations_are_durable_exclusive_and_recovered_after_restart() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("lgmd.db");
+        let database = Database::open(&path).unwrap();
+        let game = GameInstallation {
+            app_id: "1091500".into(),
+            name: "Cyberpunk 2077".into(),
+            platform: "steam".into(),
+            install_path: "/games/Cyberpunk 2077".into(),
+            build_id: "42".into(),
+            runtime: Some("Proton Test".into()),
+            state: GameState::Found,
+        };
+        database.store_discovery(Some(&game)).unwrap();
+        database
+            .create_operation("operation", "prepare", "1091500")
+            .unwrap();
+        assert!(
+            database
+                .create_operation("other", "prepare", "1091500")
+                .is_err()
+        );
+        database
+            .update_operation_progress("operation", 5, 10, "Checking fixture")
+            .unwrap();
+        assert_eq!(
+            database
+                .get_operation("operation")
+                .unwrap()
+                .unwrap()
+                .completed_units,
+            5
+        );
+        drop(database);
+
+        let reopened = Database::open(&path).unwrap();
+        let recovered = reopened.get_operation("operation").unwrap().unwrap();
+        assert_eq!(recovered.state, "failed");
+        assert!(recovered.error.unwrap().contains("Daemon stopped"));
+        reopened
+            .create_operation("replacement", "prepare", "1091500")
+            .unwrap();
+        assert!(
+            reopened
+                .request_operation_cancel("replacement")
+                .unwrap()
+                .cancel_requested
+        );
+    }
+}

@@ -1,0 +1,3112 @@
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{BufReader, BufWriter, Write},
+    os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    pin::Pin,
+    process::{Command as ProcessCommand, Stdio},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail};
+use fs2::FileExt;
+use lgm_core::paths::AppPaths;
+use lgm_proto::{
+    API_VERSION,
+    daemon::{
+        ActivateRequest, ArchiveFile, ArchivePreviewReply, CancelOperationRequest,
+        ClaimLaunchRequest, CompleteRedmodBuildRequest, Conflict, ConflictProvider,
+        DeactivateRequest, Game, GetModReply, GetModRequest, GetOperationRequest,
+        ImportArchiveReply, ImportArchiveRequest, ImportSource, LaunchTicket, ListConflictsReply,
+        ListConflictsRequest, ListGamesReply, ListGamesRequest, ListModsReply, ListModsRequest,
+        Mod, ModFile, Operation, PingReply, PingRequest, PreparationStatusReply,
+        PreparationStatusRequest, PrepareReply, PrepareRequest, PreviewArchiveRequest,
+        RemoveModRequest, RenameModRequest, ResetSettingsRequest, Session, SessionRequest,
+        SetConflictWinnerReply, SetConflictWinnerRequest, SetModEnabledReply, SetModEnabledRequest,
+        SettingsDecision, SettingsStatus, StartPrepareRequest, StatusReply, StatusRequest,
+        VerifyGenerationReply, VerifyGenerationRequest,
+        lgmd_server::{Lgmd, LgmdServer},
+    },
+};
+use tokio::net::{UnixListener, UnixStream};
+use tokio_stream::Stream;
+use tokio_stream::wrappers::UnixListenerStream;
+use tonic::{Request, Response, Status, transport::Server};
+
+mod database;
+
+use database::Database;
+use uuid::Uuid;
+
+#[derive(Clone)]
+struct DaemonService {
+    paths: Arc<AppPaths>,
+    database: Arc<Database>,
+    started_unix_seconds: u64,
+}
+
+#[tonic::async_trait]
+impl Lgmd for DaemonService {
+    type WatchOperationStream =
+        Pin<Box<dyn Stream<Item = Result<Operation, Status>> + Send + 'static>>;
+
+    async fn ping(&self, request: Request<PingRequest>) -> Result<Response<PingReply>, Status> {
+        let request = request.into_inner();
+        Ok(Response::new(PingReply {
+            api_version: API_VERSION,
+            daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+            compatible: request.client_api_version == API_VERSION,
+        }))
+    }
+
+    async fn get_status(
+        &self,
+        _request: Request<StatusRequest>,
+    ) -> Result<Response<StatusReply>, Status> {
+        Ok(Response::new(StatusReply {
+            state: "ready".to_owned(),
+            socket_path: self.paths.socket.display().to_string(),
+            database_path: self.paths.database.display().to_string(),
+            started_unix_seconds: self.started_unix_seconds,
+        }))
+    }
+
+    async fn list_games(
+        &self,
+        request: Request<ListGamesRequest>,
+    ) -> Result<Response<ListGamesReply>, Status> {
+        if request.into_inner().refresh {
+            let discovered = tokio::task::spawn_blocking(lgm_core::steam::discover_cyberpunk)
+                .await
+                .map_err(|error| Status::internal(format!("game discovery task failed: {error}")))?
+                .map_err(|error| Status::internal(format!("game discovery failed: {error}")))?;
+            self.database
+                .store_discovery(discovered.as_ref())
+                .map_err(|error| Status::internal(format!("store game discovery: {error}")))?;
+        }
+        let games = self
+            .database
+            .list_games()
+            .map_err(|error| Status::internal(format!("list games: {error}")))?
+            .into_iter()
+            .map(|game| Game {
+                app_id: game.app_id,
+                name: game.name,
+                platform: game.platform,
+                install_path: game.install_path,
+                build_id: game.build_id,
+                runtime: game.runtime,
+                state: game.state,
+            })
+            .collect();
+        Ok(Response::new(ListGamesReply { games }))
+    }
+
+    async fn preview_archive(
+        &self,
+        request: Request<PreviewArchiveRequest>,
+    ) -> Result<Response<ArchivePreviewReply>, Status> {
+        let path = PathBuf::from(request.into_inner().path);
+        let preview =
+            tokio::task::spawn_blocking(move || lgm_core::archive::preview_archive(&path))
+                .await
+                .map_err(|error| Status::internal(format!("archive preview task failed: {error}")))?
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let files = preview
+            .files
+            .into_iter()
+            .map(|file| ArchiveFile {
+                source_path: file.source_path,
+                recognized: file.destination.is_some(),
+                destination: file.destination.unwrap_or_default(),
+                kind: file.kind,
+                size: file.size,
+            })
+            .collect();
+        Ok(Response::new(ArchivePreviewReply {
+            archive_path: preview.archive_path.display().to_string(),
+            suggested_name: preview.suggested_name,
+            format: preview.format,
+            sha256: preview.sha256,
+            archive_size: preview.archive_size,
+            unpacked_size: preview.unpacked_size,
+            entry_count: preview.entry_count as u32,
+            recognized_count: preview.recognized_count as u32,
+            files,
+            warnings: preview.warnings,
+            can_import: preview.can_import,
+        }))
+    }
+
+    async fn import_archive(
+        &self,
+        request: Request<ImportArchiveRequest>,
+    ) -> Result<Response<ImportArchiveReply>, Status> {
+        let request = request.into_inner();
+        if request.game_app_id != lgm_core::steam::CYBERPUNK_APP_ID {
+            return Err(Status::invalid_argument("unsupported game"));
+        }
+        let name = validate_mod_name(&request.name).map_err(Status::invalid_argument)?;
+        let paths = self.paths.clone();
+        let database = self.database.clone();
+        let stored = tokio::task::spawn_blocking(move || {
+            import_archive_inner(
+                &paths,
+                &database,
+                &PathBuf::from(request.path),
+                &request.expected_sha256,
+                &name,
+            )
+        })
+        .await
+        .map_err(|error| Status::internal(format!("archive import task failed: {error}")))?
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        Ok(Response::new(ImportArchiveReply {
+            r#mod: Some(stored_mod_message(stored)),
+        }))
+    }
+
+    async fn start_import(
+        &self,
+        request: Request<ImportArchiveRequest>,
+    ) -> Result<Response<Operation>, Status> {
+        let request = request.into_inner();
+        if request.game_app_id != lgm_core::steam::CYBERPUNK_APP_ID {
+            return Err(Status::invalid_argument("unsupported game"));
+        }
+        let name = validate_mod_name(&request.name).map_err(Status::invalid_argument)?;
+        let operation_id = Uuid::new_v4().to_string();
+        let operation = self
+            .database
+            .create_operation(&operation_id, "import", &request.game_app_id)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        let paths = self.paths.clone();
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = import_archive_inner_with_progress(
+                &paths,
+                &database,
+                &PathBuf::from(request.path),
+                &request.expected_sha256,
+                &name,
+                |completed, total, message| {
+                    if database.operation_cancel_requested(&operation_id)? {
+                        bail!("operation cancelled");
+                    }
+                    database.update_operation_progress(&operation_id, completed, total, message)
+                },
+            );
+            match result {
+                Ok(imported) => {
+                    let _ = database.finish_operation(&operation_id, &imported.id);
+                }
+                Err(error) => {
+                    let cancelled = database
+                        .operation_cancel_requested(&operation_id)
+                        .unwrap_or(false);
+                    let _ = database.fail_operation(&operation_id, &error.to_string(), cancelled);
+                }
+            }
+        });
+        Ok(Response::new(stored_operation_message(operation)))
+    }
+
+    async fn list_mods(
+        &self,
+        request: Request<ListModsRequest>,
+    ) -> Result<Response<ListModsReply>, Status> {
+        let mods = self
+            .database
+            .list_mods(&request.into_inner().game_app_id)
+            .map_err(|error| Status::internal(format!("list mods: {error}")))?
+            .into_iter()
+            .map(stored_mod_message)
+            .collect();
+        Ok(Response::new(ListModsReply { mods }))
+    }
+
+    async fn get_mod(
+        &self,
+        request: Request<GetModRequest>,
+    ) -> Result<Response<GetModReply>, Status> {
+        let details = self
+            .database
+            .get_mod(&request.into_inner().mod_id)
+            .map_err(|error| Status::internal(format!("read mod: {error}")))?
+            .ok_or_else(|| Status::not_found("mod does not exist"))?;
+        Ok(Response::new(GetModReply {
+            r#mod: Some(stored_mod_message(details.r#mod)),
+            files: details
+                .files
+                .into_iter()
+                .map(|file| ModFile {
+                    source_path: file.source_path,
+                    destination: file.destination,
+                    kind: file.kind,
+                    content_sha256: file.content_hash,
+                    size: file.size,
+                })
+                .collect(),
+            source: details.source.map(|source| ImportSource {
+                kind: source.kind,
+                original_path: source.original_path,
+                original_filename: source.original_filename,
+                archive_size: source.archive_size,
+                imported_at: source.imported_at,
+            }),
+        }))
+    }
+
+    async fn rename_mod(
+        &self,
+        request: Request<RenameModRequest>,
+    ) -> Result<Response<Mod>, Status> {
+        let request = request.into_inner();
+        let name = validate_mod_name(&request.name).map_err(Status::invalid_argument)?;
+        let updated = self
+            .database
+            .rename_mod(&request.mod_id, &name)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        Ok(Response::new(stored_mod_message(updated)))
+    }
+
+    async fn remove_mod(
+        &self,
+        request: Request<RemoveModRequest>,
+    ) -> Result<Response<Mod>, Status> {
+        let removed = self
+            .database
+            .remove_mod(&request.into_inner().mod_id)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        Ok(Response::new(stored_mod_message(removed)))
+    }
+
+    async fn set_mod_enabled(
+        &self,
+        request: Request<SetModEnabledRequest>,
+    ) -> Result<Response<SetModEnabledReply>, Status> {
+        let request = request.into_inner();
+        let updated = self
+            .database
+            .set_mod_enabled(&request.mod_id, request.enabled)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        Ok(Response::new(SetModEnabledReply {
+            r#mod: Some(stored_mod_message(updated)),
+        }))
+    }
+
+    async fn list_conflicts(
+        &self,
+        request: Request<ListConflictsRequest>,
+    ) -> Result<Response<ListConflictsReply>, Status> {
+        let conflicts = self
+            .database
+            .list_conflicts(&request.into_inner().game_app_id)
+            .map_err(|error| Status::internal(format!("list conflicts: {error}")))?
+            .into_iter()
+            .map(stored_conflict_message)
+            .collect();
+        Ok(Response::new(ListConflictsReply { conflicts }))
+    }
+
+    async fn set_conflict_winner(
+        &self,
+        request: Request<SetConflictWinnerRequest>,
+    ) -> Result<Response<SetConflictWinnerReply>, Status> {
+        let request = request.into_inner();
+        let conflict = self
+            .database
+            .set_conflict_winner(
+                &request.game_app_id,
+                &request.destination,
+                &request.winner_mod_id,
+            )
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        Ok(Response::new(SetConflictWinnerReply {
+            conflict: Some(stored_conflict_message(conflict)),
+        }))
+    }
+
+    async fn prepare(
+        &self,
+        request: Request<PrepareRequest>,
+    ) -> Result<Response<PrepareReply>, Status> {
+        let app_id = request.into_inner().game_app_id;
+        if app_id != lgm_core::steam::CYBERPUNK_APP_ID {
+            return Err(Status::invalid_argument("unsupported game"));
+        }
+        let paths = self.paths.clone();
+        let database = self.database.clone();
+        let reply = tokio::task::spawn_blocking(move || prepare_inner(&paths, &database, &app_id))
+            .await
+            .map_err(|error| Status::internal(format!("prepare task failed: {error}")))?
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(Response::new(reply))
+    }
+
+    async fn get_preparation_status(
+        &self,
+        request: Request<PreparationStatusRequest>,
+    ) -> Result<Response<PreparationStatusReply>, Status> {
+        let status = self
+            .database
+            .latest_preparation(&request.into_inner().game_app_id)
+            .map_err(|error| Status::internal(format!("read preparation status: {error}")))?;
+        Ok(Response::new(match status {
+            Some(value) => PreparationStatusReply {
+                prepared: matches!(value.state.as_str(), "prepared" | "active"),
+                generation_id: value.generation_id,
+                baseline_id: value.baseline_id,
+                baseline_identity_sha256: value.baseline_identity_hash,
+                game_build_id: value.game_build_id,
+                baseline_file_count: value.baseline_file_count,
+                baseline_total_size: value.baseline_total_size,
+                entry_count: value.entry_count,
+                state: value.state,
+            },
+            None => PreparationStatusReply {
+                prepared: false,
+                ..Default::default()
+            },
+        }))
+    }
+
+    async fn verify_generation(
+        &self,
+        request: Request<VerifyGenerationRequest>,
+    ) -> Result<Response<VerifyGenerationReply>, Status> {
+        let request = request.into_inner();
+        let generation_id = if request.generation_id.is_empty() {
+            self.database
+                .latest_preparation(&request.game_app_id)
+                .map_err(|error| Status::internal(error.to_string()))?
+                .map(|value| value.generation_id)
+                .ok_or_else(|| Status::failed_precondition("no generation has been prepared"))?
+        } else {
+            request.generation_id
+        };
+        let paths = self.paths.clone();
+        let database = self.database.clone();
+        let checked_id = generation_id.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            verify_generation_inner(&paths, &database, &checked_id, &request.game_app_id)
+        })
+        .await
+        .map_err(|error| Status::internal(format!("verification task failed: {error}")))?;
+        Ok(Response::new(match result {
+            Ok((entry_count, checks)) => VerifyGenerationReply {
+                valid: true,
+                generation_id,
+                entry_count,
+                checks,
+                error: String::new(),
+            },
+            Err(error) => VerifyGenerationReply {
+                valid: false,
+                generation_id,
+                entry_count: 0,
+                checks: Vec::new(),
+                error: error.to_string(),
+            },
+        }))
+    }
+
+    async fn start_prepare(
+        &self,
+        request: Request<StartPrepareRequest>,
+    ) -> Result<Response<Operation>, Status> {
+        let request = request.into_inner();
+        let app_id = request.game_app_id;
+        let redmod_order = request.redmod_order;
+        if app_id != lgm_core::steam::CYBERPUNK_APP_ID {
+            return Err(Status::invalid_argument("unsupported game"));
+        }
+        let operation_id = Uuid::new_v4().to_string();
+        let operation = self
+            .database
+            .create_operation(&operation_id, "prepare", &app_id)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        let paths = self.paths.clone();
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = database.update_operation_progress(&operation_id, 0, 0, "Preparing projection");
+            let mut last_update = Instant::now() - Duration::from_secs(1);
+            let result = prepare_inner_with_progress(
+                &paths,
+                &database,
+                &app_id,
+                &redmod_order,
+                |completed, total, path| {
+                    if last_update.elapsed() >= Duration::from_millis(200) || completed == total {
+                        if database.operation_cancel_requested(&operation_id)? {
+                            bail!("operation cancelled");
+                        }
+                        database.update_operation_progress(
+                            &operation_id,
+                            completed,
+                            total,
+                            &format!("Checking {}", path.display()),
+                        )?;
+                        last_update = Instant::now();
+                    }
+                    Ok(())
+                },
+            );
+            match result {
+                Ok(prepared) => {
+                    let _ = database.finish_operation(&operation_id, &prepared.generation_id);
+                }
+                Err(error) => {
+                    let cancelled = database
+                        .operation_cancel_requested(&operation_id)
+                        .unwrap_or(false);
+                    let _ = database.fail_operation(&operation_id, &error.to_string(), cancelled);
+                }
+            }
+        });
+        Ok(Response::new(stored_operation_message(operation)))
+    }
+
+    async fn get_operation(
+        &self,
+        request: Request<GetOperationRequest>,
+    ) -> Result<Response<Operation>, Status> {
+        let operation = self
+            .database
+            .get_operation(&request.into_inner().operation_id)
+            .map_err(|error| Status::internal(error.to_string()))?
+            .ok_or_else(|| Status::not_found("operation does not exist"))?;
+        Ok(Response::new(stored_operation_message(operation)))
+    }
+
+    async fn watch_operation(
+        &self,
+        request: Request<GetOperationRequest>,
+    ) -> Result<Response<Self::WatchOperationStream>, Status> {
+        let operation_id = request.into_inner().operation_id;
+        let database = self.database.clone();
+        let stream = async_stream::try_stream! {
+            loop {
+                let operation = database
+                    .get_operation(&operation_id)
+                    .map_err(|error| Status::internal(error.to_string()))?
+                    .ok_or_else(|| Status::not_found("operation does not exist"))?;
+                let terminal = matches!(operation.state.as_str(), "succeeded" | "failed" | "cancelled");
+                yield stored_operation_message(operation);
+                if terminal {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn cancel_operation(
+        &self,
+        request: Request<CancelOperationRequest>,
+    ) -> Result<Response<Operation>, Status> {
+        let operation = self
+            .database
+            .request_operation_cancel(&request.into_inner().operation_id)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(Response::new(stored_operation_message(operation)))
+    }
+
+    async fn get_active_session(
+        &self,
+        request: Request<SessionRequest>,
+    ) -> Result<Response<Session>, Status> {
+        let app_id = request.into_inner().game_app_id;
+        let session = self
+            .database
+            .active_session(&app_id)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(match session {
+            Some(session) => {
+                let launch = self
+                    .database
+                    .launch_record(&session.id)
+                    .map_err(|error| Status::internal(error.to_string()))?;
+                let mut reply = stored_session_message(session, true);
+                reply.launch_state = launch.map(|(_, state, _)| state).unwrap_or_default();
+                if read_redmod_build(&self.paths.sessions_dir.join(&reply.id).join("redmod.json"))
+                    .map_err(|error| Status::internal(error.to_string()))?
+                    .is_some_and(|record| record.phase != "gameplay")
+                    && reply.state != "recovery_required"
+                {
+                    reply.launch_state = "redmod-build".into();
+                }
+                attach_session_report(&self.paths, &self.database, &mut reply);
+                reply
+            }
+            None => {
+                let latest = self
+                    .database
+                    .latest_session(&app_id)
+                    .map_err(|error| Status::internal(error.to_string()))?;
+                let mut reply = latest
+                    .map(|session| stored_session_message(session, false))
+                    .unwrap_or_default();
+                reply.game_app_id = app_id;
+                reply.launch_options =
+                    steam_launch_options().map_err(|error| Status::internal(error.to_string()))?;
+                attach_session_report(&self.paths, &self.database, &mut reply);
+                reply
+            }
+        }))
+    }
+
+    async fn activate(
+        &self,
+        request: Request<ActivateRequest>,
+    ) -> Result<Response<Session>, Status> {
+        let app_id = request.into_inner().game_app_id;
+        if app_id != lgm_core::steam::CYBERPUNK_APP_ID {
+            return Err(Status::invalid_argument("unsupported game"));
+        }
+        let paths = self.paths.clone();
+        let database = self.database.clone();
+        let session =
+            tokio::task::spawn_blocking(move || activate_inner(&paths, &database, &app_id, false))
+                .await
+                .map_err(|error| Status::internal(format!("activation task failed: {error}")))?
+                .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(Response::new(stored_session_message(session, true)))
+    }
+
+    async fn deactivate(
+        &self,
+        request: Request<DeactivateRequest>,
+    ) -> Result<Response<Session>, Status> {
+        let session_id = request.into_inner().session_id;
+        let paths = self.paths.clone();
+        let database = self.database.clone();
+        let session =
+            tokio::task::spawn_blocking(move || deactivate_inner(&paths, &database, &session_id))
+                .await
+                .map_err(|error| Status::internal(format!("deactivation task failed: {error}")))?
+                .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(Response::new(stored_session_message(session, false)))
+    }
+
+    async fn launch(&self, request: Request<ActivateRequest>) -> Result<Response<Session>, Status> {
+        let request = request.into_inner();
+        let app_id = request.game_app_id;
+        let diagnostic_logging = request.diagnostic_logging;
+        if app_id != lgm_core::steam::CYBERPUNK_APP_ID {
+            return Err(Status::invalid_argument("unsupported game"));
+        }
+        let paths = self.paths.clone();
+        let database = self.database.clone();
+        let session = tokio::task::spawn_blocking(move || -> Result<_> {
+            let session = activate_inner(&paths, &database, &app_id, true)?;
+            if diagnostic_logging {
+                let directory = paths.sessions_dir.join(&session.id).join("proton");
+                fs::create_dir(&directory)?;
+                fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+            }
+            let token = Uuid::new_v4().to_string();
+            if let Err(error) = database.request_launch(&session.id, &token) {
+                let _ = deactivate_inner(&paths, &database, &session.id);
+                return Err(error);
+            }
+            match ProcessCommand::new("steam")
+                .args(["-applaunch", "1091500", "--launcher-skip"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
+                Err(error) => {
+                    database.set_launch_state(&session.id, "ambiguous")?;
+                    database.mark_session_recovery_required(
+                        &session.id,
+                        &format!("Steam submission failed: {error}"),
+                    )?;
+                    return Err(error).context("start Steam");
+                }
+            }
+            Ok(session)
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+        .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        let mut reply = stored_session_message(session, true);
+        reply.launch_state = "requested".into();
+        Ok(Response::new(reply))
+    }
+
+    async fn claim_launch(
+        &self,
+        request: Request<ClaimLaunchRequest>,
+    ) -> Result<Response<LaunchTicket>, Status> {
+        let request = request.into_inner();
+        let app_id = request.game_app_id;
+        let session = self
+            .database
+            .active_session(&app_id)
+            .map_err(|error| Status::internal(error.to_string()))?
+            .ok_or_else(|| Status::failed_precondition("no LGMod session is active"))?;
+        lgmfs::mountinfo::verify_lgm_mount(
+            Path::new(&session.mount_root),
+            &session.id,
+            &session.mount_token,
+        )
+        .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        let generation = self
+            .database
+            .generation(&session.generation_id)
+            .map_err(|error| Status::internal(error.to_string()))?
+            .ok_or_else(|| Status::failed_precondition("generation is missing"))?;
+        let entry = generation
+            .entries
+            .first()
+            .ok_or_else(|| Status::failed_precondition("generation contains no mod files"))?;
+        let visibility_probe =
+            Path::new(&generation.baseline.install_path).join(&entry.destination);
+        let build_path = self
+            .paths
+            .sessions_dir
+            .join(&session.id)
+            .join("redmod.json");
+        let mut build = read_redmod_build(&build_path)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        if let Some(record) = &mut build {
+            let resolved = lgm_core::projection::ProjectionGeneration::read_verified(
+                Path::new(&generation.manifest_path),
+                &generation.manifest_hash,
+            )
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+            record.identity = Some(
+                lgm_core::redmod::BuildIdentity::capture(&resolved, &request.runtime_identity)
+                    .map_err(|error| Status::failed_precondition(error.to_string()))?,
+            );
+            record.phase = "building".into();
+        }
+        let token = self
+            .database
+            .claim_launch(&session.id)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        if let Some(record) = &build {
+            lgm_core::session_report::write_atomic(&build_path, record)
+                .map_err(|error| Status::internal(error.to_string()))?;
+        }
+        Ok(Response::new(LaunchTicket {
+            redmod_build: build.is_some(),
+            redmod_tool: if build.is_some() {
+                lgm_core::redmod::tool_path(Path::new(&generation.baseline.install_path))
+                    .map_err(|error| Status::failed_precondition(error.to_string()))?
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
+            game_root: generation.baseline.install_path.clone(),
+            redmod_order: build
+                .as_ref()
+                .and_then(|b| b.identity.as_ref())
+                .map(|id| id.order.clone())
+                .unwrap_or_default(),
+            modded: build.is_some(),
+            proton_log_dir: {
+                let directory = self.paths.sessions_dir.join(&session.id).join("proton");
+                if directory.is_dir() {
+                    directory.display().to_string()
+                } else {
+                    String::new()
+                }
+            },
+            registration_path: self
+                .paths
+                .sessions_dir
+                .join(&session.id)
+                .join("launch.json")
+                .display()
+                .to_string(),
+            session_id: session.id,
+            token,
+            visibility_probe: visibility_probe.display().to_string(),
+        }))
+    }
+
+    async fn complete_redmod_build(
+        &self,
+        request: Request<CompleteRedmodBuildRequest>,
+    ) -> Result<Response<LaunchTicket>, Status> {
+        let request = request.into_inner();
+        let paths = self.paths.clone();
+        let database = self.database.clone();
+        let result =
+            tokio::task::spawn_blocking(move || complete_redmod_inner(&paths, &database, &request))
+                .await
+                .map_err(|error| Status::internal(error.to_string()))?;
+        result
+            .map(Response::new)
+            .map_err(|error| Status::failed_precondition(error.to_string()))
+    }
+
+    async fn get_settings_status(
+        &self,
+        request: Request<SessionRequest>,
+    ) -> Result<Response<SettingsStatus>, Status> {
+        settings_status_inner(
+            &self.paths,
+            &self.database,
+            &request.into_inner().game_app_id,
+        )
+        .map(Response::new)
+        .map_err(|error| Status::failed_precondition(error.to_string()))
+    }
+    async fn reset_settings(
+        &self,
+        request: Request<ResetSettingsRequest>,
+    ) -> Result<Response<SettingsStatus>, Status> {
+        let request = request.into_inner();
+        let status = settings_status_inner(&self.paths, &self.database, &request.game_app_id)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        if !status
+            .decisions
+            .iter()
+            .any(|decision| decision.owner == request.owner && decision.state != "disabled")
+        {
+            return Err(Status::invalid_argument(
+                "no retained active-owner settings to reset",
+            ));
+        }
+        self.database
+            .reset_settings(&request.game_app_id, &request.owner)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        self.get_settings_status(Request::new(SessionRequest {
+            game_app_id: request.game_app_id,
+        }))
+        .await
+    }
+}
+
+fn settings_status_inner(
+    paths: &AppPaths,
+    database: &Database,
+    app_id: &str,
+) -> Result<SettingsStatus> {
+    let Some(prepared) = database.latest_preparation(app_id)? else {
+        return Ok(SettingsStatus::default());
+    };
+    let generation = database
+        .generation(&prepared.generation_id)?
+        .context("prepared generation missing")?;
+    let resolved = lgm_core::projection::ProjectionGeneration::read_verified(
+        Path::new(&generation.manifest_path),
+        &generation.manifest_hash,
+    )?;
+    let policy = lgm_core::policy::WritePolicy::cp77(&resolved, Path::new(""));
+    let resets = database.settings_resets(app_id)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut decisions = Vec::new();
+    for (id, _, rowid) in database.retained_outputs(app_id)? {
+        let path = paths.sessions_dir.join(id).join("state.json");
+        if !path.is_file() {
+            continue;
+        }
+        let snapshot: lgm_core::state::StateSnapshot = serde_json::from_reader(File::open(path)?)?;
+        for owner in &snapshot.published_owners {
+            if resets.get(owner).is_some_and(|floor| rowid <= *floor) || !seen.insert(owner.clone())
+            {
+                continue;
+            }
+            let rules = policy
+                .rules
+                .iter()
+                .filter(|rule| &rule.owner == owner && rule.category == "settings")
+                .collect::<Vec<_>>();
+            let compatible = snapshot.policy.version == policy.version
+                && snapshot.policy.game_build == policy.game_build
+                && snapshot.policy.baseline == policy.baseline
+                && rules.iter().all(|rule| {
+                    snapshot.policy.rules.iter().any(|previous| {
+                        previous.id == rule.id
+                            && previous.owner == rule.owner
+                            && previous.compatibility == rule.compatibility
+                    })
+                });
+            let (state, reason) = if rules.is_empty() {
+                (
+                    "disabled",
+                    "Owner is disabled or absent; retained settings are excluded, not deleted",
+                )
+            } else if compatible {
+                (
+                    "compatible",
+                    "Compatible settings will be restored independently of generation ID",
+                )
+            } else {
+                (
+                    "incompatible",
+                    "Game/framework compatibility changed. Retained settings are not migrated automatically. Choose Use defaults to keep the old revision and start fresh.",
+                )
+            };
+            let name = policy
+                .inputs
+                .iter()
+                .chain(snapshot.policy.inputs.iter())
+                .find(|input| &input.owner == owner)
+                .map(|input| input.name.clone())
+                .unwrap_or_else(|| owner.clone());
+            decisions.push(SettingsDecision {
+                owner: owner.clone(),
+                name,
+                state: state.into(),
+                reason: reason.into(),
+            });
+        }
+    }
+    Ok(SettingsStatus { decisions })
+}
+
+fn steam_launch_options() -> Result<String> {
+    let executable = std::env::current_exe()?.with_file_name("lgm");
+    let quoted = executable.to_string_lossy().replace('\'', "'\\''");
+    Ok(format!("'{quoted}' steam-hook -- %command%"))
+}
+
+fn activate_inner(
+    paths: &AppPaths,
+    database: &Database,
+    app_id: &str,
+    gameplay: bool,
+) -> Result<database::StoredSession> {
+    use lgmfs::mountinfo::{identity_for, verify_lgm_mount};
+
+    if let Some(session) = database.active_session(app_id)? {
+        bail!("session {} is already {}", session.id, session.state);
+    }
+    if cyberpunk_is_running()? {
+        bail!("Cyberpunk 2077 is already running; close it before activating mods");
+    }
+    let prepared = database
+        .latest_preparation(app_id)?
+        .context("prepare the current mod loadout before activation")?;
+    if prepared.state != "prepared" {
+        bail!("the current mod loadout is not prepared");
+    }
+    let discovered = lgm_core::steam::discover_cyberpunk()?
+        .context("Cyberpunk 2077 is no longer discoverable through Steam")?;
+    verify_generation_against(
+        paths,
+        database,
+        &prepared.generation_id,
+        app_id,
+        &discovered,
+    )?;
+    let generation = database
+        .generation(&prepared.generation_id)?
+        .context("prepared generation is missing")?;
+    let mut mount_root = select_mount_root(&generation)?;
+    let resolved = lgm_core::projection::ProjectionGeneration::read_verified(
+        Path::new(&generation.manifest_path),
+        &generation.manifest_hash,
+    )?;
+    let redmod_order = lgm_core::redmod::order(&resolved)?;
+    let redmod_build = gameplay && !redmod_order.is_empty();
+    if redmod_build {
+        mount_root = PathBuf::from(&generation.baseline.install_path).canonicalize()?;
+    }
+    let prefix = mount_root.strip_prefix(Path::new(&generation.baseline.install_path))?;
+    let gameplay_policy = gameplay.then(|| {
+        if redmod_build {
+            lgm_core::policy::WritePolicy::redmod_build(&resolved)
+        } else {
+            lgm_core::policy::WritePolicy::cp77(&resolved, prefix)
+        }
+    });
+    if gameplay
+        && settings_status_inner(paths, database, app_id)?
+            .decisions
+            .iter()
+            .any(|decision| decision.state == "incompatible")
+    {
+        bail!(
+            "retained settings are incompatible; review settings decisions and choose Use defaults before launching"
+        );
+    }
+    if identity_for(&mount_root)?.is_some() {
+        bail!("refusing to stack a projection on {}", mount_root.display());
+    }
+    let session_id = Uuid::new_v4().to_string();
+    let mount_token = Uuid::new_v4().to_string();
+    let output_root = paths.outputs_dir.join(&session_id);
+    fs::create_dir(&output_root)?;
+    fs::set_permissions(&output_root, fs::Permissions::from_mode(0o700))?;
+    let session_root = paths.sessions_dir.join(&session_id);
+    fs::create_dir(&session_root)?;
+    fs::set_permissions(&session_root, fs::Permissions::from_mode(0o700))?;
+    if redmod_build {
+        lgm_core::session_report::write_atomic(
+            &session_root.join("redmod.json"),
+            &lgm_core::redmod::BuildSession {
+                phase: "awaiting".into(),
+                input_generation: generation.id.clone(),
+                identity: None,
+                cache_reused: false,
+            },
+        )?;
+    }
+    if let Some(policy) = &gameplay_policy {
+        let mut owners = std::collections::BTreeSet::new();
+        let resets = database.settings_resets(app_id)?;
+        for (previous_id, previous_output, rowid) in database.retained_outputs(app_id)? {
+            let report = paths.sessions_dir.join(previous_id).join("state.json");
+            if report.is_file() {
+                let blocked = resets
+                    .iter()
+                    .filter(|(_, floor)| rowid <= **floor)
+                    .map(|(owner, _)| owner.clone())
+                    .collect::<std::collections::BTreeSet<_>>();
+                let mut selected = owners.union(&blocked).cloned().collect();
+                lgm_core::state::replay(
+                    Path::new(&previous_output),
+                    &report,
+                    &output_root,
+                    policy,
+                    &mut selected,
+                )?;
+                owners.extend(selected.difference(&blocked).cloned());
+            }
+        }
+        lgm_core::session_report::write_atomic(&session_root.join("policy.json"), policy)?;
+    }
+    let worker_log = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(session_root.join("worker.log"))?;
+    database.create_session(
+        &session_id,
+        app_id,
+        &generation.id,
+        &mount_token,
+        &mount_root,
+        &output_root,
+    )?;
+
+    let worker = worker_executable()?;
+    if !worker.is_file() {
+        let error = format!("lgmfs worker is missing beside lgmd: {}", worker.display());
+        database.mark_session_failed(&session_id, &error)?;
+        bail!(error);
+    }
+    let mut worker_command = ProcessCommand::new(&worker);
+    if gameplay {
+        let policy_path = session_root.join("policy.json");
+        worker_command
+            .arg("--gameplay")
+            .arg("--policy")
+            .arg(policy_path);
+        if redmod_build {
+            worker_command.args(["--redmod-build", "--retain-reservation"]);
+        }
+    }
+    worker_command
+        .arg("--diagnostics")
+        .arg(session_root.join("failures.json"));
+    let mut child = match worker_command
+        .arg("--generation")
+        .arg(&generation.manifest_path)
+        .arg("--generation-sha256")
+        .arg(&generation.manifest_hash)
+        .arg("--mountpoint")
+        .arg(&mount_root)
+        .arg("--store-root")
+        .arg(&paths.store_dir)
+        .arg("--output-root")
+        .arg(&output_root)
+        .arg("--reservation-dir")
+        .arg(&paths.reservations_dir)
+        .arg("--session-id")
+        .arg(&session_id)
+        .arg("--mount-token")
+        .arg(&mount_token)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(worker_log.try_clone()?))
+        .stderr(Stdio::from(worker_log))
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            database.mark_session_failed(&session_id, &error.to_string())?;
+            return Err(error).context("start lgmfs worker");
+        }
+    };
+    database.set_session_worker(&session_id, child.id())?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if identity_for(&mount_root)?.is_some() {
+            if let Err(error) = verify_lgm_mount(&mount_root, &session_id, &mount_token) {
+                database.mark_session_recovery_required(&session_id, &error.to_string())?;
+                return Err(error);
+            }
+            return database.mark_session_mounted(&session_id);
+        }
+        if let Some(status) = child.try_wait()? {
+            let error = format!("lgmfs exited before mounting ({status})");
+            database.mark_session_failed(&session_id, &error)?;
+            bail!(error);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let error = "lgmfs did not publish its mount within 8 seconds";
+            if identity_for(&mount_root)?.is_some() {
+                database.mark_session_recovery_required(&session_id, error)?;
+            } else {
+                lgmfs::reservation::ReservationStore::open(&paths.reservations_dir)?
+                    .release(&session_id, &mount_token)?;
+                database.mark_session_failed(&session_id, error)?;
+            }
+            bail!(error);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn worker_executable() -> Result<PathBuf> {
+    let executable = std::env::current_exe()?;
+    if cfg!(test)
+        && executable
+            .parent()
+            .and_then(|path| path.file_name())
+            .is_some_and(|name| name == "deps")
+    {
+        return Ok(executable.parent().unwrap().parent().unwrap().join("lgmfs"));
+    }
+    Ok(executable.with_file_name("lgmfs"))
+}
+
+fn read_redmod_build(path: &Path) -> Result<Option<lgm_core::redmod::BuildSession>> {
+    match File::open(path) {
+        Ok(file) => Ok(Some(serde_json::from_reader(file)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn redmod_producer_running(paths: &AppPaths, session_id: &str, token: &str) -> Result<bool> {
+    let registration = paths
+        .sessions_dir
+        .join(session_id)
+        .join("redmod-process.json");
+    if registration.is_file() {
+        let record = lgmfs::launch::LaunchRegistration::read(&registration)?;
+        if record.session_id != session_id
+            || record.token != token
+            || record.expected_executable != "redMod.exe"
+        {
+            bail!("REDmod producer registration identity mismatch");
+        }
+        if record
+            .launcher
+            .iter()
+            .chain(record.game.iter())
+            .any(lgmfs::launch::process_is_alive)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(!lgmfs::launch::tagged_processes(token, "redMod.exe").is_empty())
+}
+
+fn redmod_ticket(
+    paths: &AppPaths,
+    session: &database::StoredSession,
+    generation: &lgm_core::projection::ProjectionGeneration,
+    token: &str,
+    building: bool,
+) -> Result<LaunchTicket> {
+    let directory = paths.sessions_dir.join(&session.id);
+    let probe = generation
+        .entries
+        .iter()
+        .find(|e| !e.source.components().any(|c| c.as_os_str() == "_redmod"))
+        .context("REDmod generation has no input probe")?;
+    Ok(LaunchTicket {
+        session_id: session.id.clone(),
+        token: token.into(),
+        registration_path: directory.join("launch.json").display().to_string(),
+        visibility_probe: generation
+            .base_root
+            .join(&probe.destination)
+            .display()
+            .to_string(),
+        proton_log_dir: if directory.join("proton").is_dir() {
+            directory.join("proton").display().to_string()
+        } else {
+            String::new()
+        },
+        redmod_build: building,
+        redmod_tool: lgm_core::redmod::tool_path(&generation.base_root)?
+            .context("REDmod tool missing")?
+            .display()
+            .to_string(),
+        game_root: generation.base_root.display().to_string(),
+        redmod_order: lgm_core::redmod::order(generation)?,
+        modded: true,
+    })
+}
+
+fn complete_redmod_inner(
+    paths: &AppPaths,
+    database: &Database,
+    request: &CompleteRedmodBuildRequest,
+) -> Result<LaunchTicket> {
+    use lgm_core::{
+        projection::{ProjectionGeneration, ProjectionGenerationEntry},
+        redmod,
+    };
+    let session = database
+        .session(&request.session_id)?
+        .context("REDmod session missing")?;
+    let (token, state, _) = database
+        .launch_record(&session.id)?
+        .context("REDmod launch missing")?;
+    if token != request.token || state != "claimed" || session.state != "mounted" {
+        bail!("REDmod completion identity/state mismatch");
+    }
+    let directory = paths.sessions_dir.join(&session.id);
+    let mut record = read_redmod_build(&directory.join("redmod.json"))?
+        .context("session is not a REDmod build")?;
+    if record.phase != "building" {
+        bail!("REDmod build is not running");
+    }
+    let stored = database
+        .generation(&record.input_generation)?
+        .context("build generation missing")?;
+    let input = ProjectionGeneration::read_verified(
+        Path::new(&stored.manifest_path),
+        &stored.manifest_hash,
+    )?;
+    input.verify_sources_beneath(&paths.store_dir)?;
+    let identity = record
+        .identity
+        .clone()
+        .context("runtime identity missing")?;
+    let cache = paths.store_dir.join("_redmod").join(identity.key()?);
+    if request.exit_code == -2 && !cache.exists() {
+        return redmod_ticket(paths, &session, &input, &token, true);
+    }
+    let result = (|| -> Result<LaunchTicket> {
+        if request.exit_code != 0 && request.exit_code != -2 {
+            bail!(
+                "REDmod runtime exited with code {}; game was not launched",
+                request.exit_code
+            );
+        }
+        if request.exit_code == 0 {
+            let tool =
+                lgmfs::launch::LaunchRegistration::read(&directory.join("redmod-process.json"))?;
+            if tool.session_id != session.id
+                || tool.token != token
+                || tool.expected_executable != "redMod.exe"
+                || tool.state != lgmfs::launch::LaunchState::Finished
+                || !tool.visibility_confirmed
+            {
+                bail!("REDmod tool lifetime/projection visibility was not verified");
+            }
+            redmod::check_deployment_log(&directory.join("redmod-tool.log"), true)?;
+            redmod::check_deployment_log(
+                &Path::new(&session.output_root).join("REDmodLog.txt"),
+                false,
+            )?;
+        }
+        if redmod_producer_running(paths, &session.id, &token)? {
+            bail!("REDmod still has live tool processes; refusing transition");
+        }
+        if cyberpunk_is_running()? {
+            bail!("Cyberpunk started before REDmod transition");
+        }
+        if redmod::BuildIdentity::capture(&input, &identity.runtime_identity)? != identity {
+            bail!("REDmod tool/input identity changed during deployment");
+        }
+        let failures = directory.join("failures.json");
+        if failures.is_file() {
+            let report: lgm_core::diagnostics::FailureReport =
+                serde_json::from_reader(File::open(&failures)?)?;
+            if !report.failures.is_empty() || report.dropped != 0 {
+                bail!(
+                    "REDmod build had failed filesystem operations; inspect captured diagnostics"
+                );
+            }
+        }
+        if request.exit_code == -2 {
+            redmod::validate_artifacts(&cache, &identity)?;
+        }
+        database.begin_redmod_transition(&session.id)?;
+        record.phase = "transition".into();
+        lgm_core::session_report::write_atomic(&directory.join("redmod.json"), &record)?;
+        lgmfs::mountinfo::verify_lgm_mount(
+            Path::new(&session.mount_root),
+            &session.id,
+            &session.mount_token,
+        )?;
+        if !ProcessCommand::new("fusermount3")
+            .args(["-u", &session.mount_root])
+            .status()?
+            .success()
+        {
+            bail!("REDmod build view could not be regularly unmounted");
+        }
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while lgmfs::mountinfo::identity_for(Path::new(&session.mount_root))?.is_some() {
+            if Instant::now() >= deadline {
+                bail!("REDmod mount did not disappear");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let reservations = lgmfs::reservation::ReservationStore::open(&paths.reservations_dir)?;
+        if !reservations
+            .list()?
+            .iter()
+            .any(|held| held.session_id == session.id && held.mount_token == session.mount_token)
+        {
+            bail!("REDmod transition lost its exclusive reservation");
+        }
+        let cache = if request.exit_code == -2 {
+            cache
+        } else {
+            redmod::publish_artifacts(
+                Path::new(&session.output_root),
+                &paths.store_dir,
+                &identity,
+                &input,
+            )?
+        };
+        let artifacts = redmod::validate_artifacts(&cache, &identity)?;
+        let owner = input
+            .entries
+            .iter()
+            .find(|e| e.destination.starts_with("mods/") && e.destination != "mods/mods.json")
+            .context("REDmod owner missing")?
+            .mod_id
+            .clone();
+        let mut final_generation = input.clone();
+        final_generation.id = Uuid::new_v4().to_string();
+        final_generation
+            .entries
+            .retain(|e| !e.source.components().any(|c| c.as_os_str() == "_redmod"));
+        for artifact in artifacts.files {
+            let destination = artifact.path.to_string_lossy().into_owned();
+            final_generation
+                .entries
+                .retain(|e| e.destination != destination);
+            final_generation.entries.push(ProjectionGenerationEntry {
+                destination,
+                source: cache.join(&artifact.path),
+                mod_id: owner.clone(),
+                mod_name: "REDmod derived output (see build identity)".into(),
+                content_sha256: artifact.sha256,
+                size: artifact.size,
+            });
+        }
+        final_generation
+            .entries
+            .sort_by_key(|e| e.destination.to_lowercase());
+        let final_dir = paths.generations_dir.join(&final_generation.id);
+        fs::create_dir(&final_dir)?;
+        fs::set_permissions(&final_dir, fs::Permissions::from_mode(0o700))?;
+        let manifest = final_dir.join("manifest.json");
+        let hash = final_generation.write_atomic(&manifest)?;
+        database.register_generation(&final_generation, &hash, &manifest)?;
+        let output = paths.outputs_dir.join(format!("{}-game", session.id));
+        fs::create_dir(&output)?;
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o700))?;
+        let policy = lgm_core::policy::WritePolicy::cp77(&final_generation, Path::new(""));
+        let mut selected = std::collections::BTreeSet::new();
+        let resets = database.settings_resets(&session.game_app_id)?;
+        for (id, previous, rowid) in database.retained_outputs(&session.game_app_id)? {
+            let state = paths.sessions_dir.join(id).join("state.json");
+            if state.is_file() {
+                let blocked = resets
+                    .iter()
+                    .filter(|(_, floor)| rowid <= **floor)
+                    .map(|(owner, _)| owner.clone())
+                    .collect::<std::collections::BTreeSet<_>>();
+                let mut owners = selected.union(&blocked).cloned().collect();
+                lgm_core::state::replay(
+                    Path::new(&previous),
+                    &state,
+                    &output,
+                    &policy,
+                    &mut owners,
+                )?;
+                selected.extend(owners.difference(&blocked).cloned());
+            }
+        }
+        lgm_core::session_report::write_atomic(&directory.join("policy.json"), &policy)?;
+        database.set_redmod_generation(&session.id, &final_generation.id, &output)?;
+        record.phase = "gameplay".into();
+        record.cache_reused = request.exit_code == -2;
+        lgm_core::session_report::write_atomic(&directory.join("redmod.json"), &record)?;
+        let log = OpenOptions::new()
+            .append(true)
+            .open(directory.join("worker.log"))?;
+        let mut worker = ProcessCommand::new(worker_executable()?)
+            .args(["--gameplay", "--generation"])
+            .arg(&manifest)
+            .arg("--generation-sha256")
+            .arg(&hash)
+            .arg("--mountpoint")
+            .arg(&session.mount_root)
+            .arg("--store-root")
+            .arg(&paths.store_dir)
+            .arg("--output-root")
+            .arg(&output)
+            .arg("--reservation-dir")
+            .arg(&paths.reservations_dir)
+            .arg("--session-id")
+            .arg(&session.id)
+            .arg("--mount-token")
+            .arg(&session.mount_token)
+            .arg("--policy")
+            .arg(directory.join("policy.json"))
+            .arg("--diagnostics")
+            .arg(directory.join("failures.json"))
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .spawn()?;
+        database.set_session_worker(&session.id, worker.id())?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if lgmfs::mountinfo::verify_lgm_mount(
+                Path::new(&session.mount_root),
+                &session.id,
+                &session.mount_token,
+            )
+            .is_ok()
+            {
+                break;
+            }
+            if worker.try_wait()?.is_some() {
+                bail!("gameplay worker exited during REDmod transition");
+            }
+            if Instant::now() >= deadline {
+                let _ = worker.kill();
+                let _ = worker.wait();
+                bail!("gameplay view timed out after REDmod deployment");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let session = database.mark_session_mounted(&session.id)?;
+        redmod_ticket(paths, &session, &final_generation, &token, false)
+    })();
+    if let Err(error) = &result {
+        record.phase = "failed".into();
+        let _ = lgm_core::session_report::write_atomic(&directory.join("redmod.json"), &record);
+        database.set_launch_state(&session.id, "ambiguous")?;
+        database.mark_session_recovery_required(
+            &session.id,
+            &format!("REDmod deployment failed; game not launched: {error}"),
+        )?;
+    }
+    result
+}
+
+fn cyberpunk_is_running() -> Result<bool> {
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+        {
+            continue;
+        }
+        let Ok(command_line) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let command_name = fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+        if lgmfs::launch::matches_executable(
+            command_line.split(|byte| *byte == 0).next(),
+            &command_name,
+            "Cyberpunk2077.exe",
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn deactivate_inner(
+    paths: &AppPaths,
+    database: &Database,
+    session_id: &str,
+) -> Result<database::StoredSession> {
+    use lgmfs::{
+        mountinfo::{identity_for, verify_lgm_mount},
+        reservation::ReservationStore,
+    };
+
+    let session = database
+        .session(session_id)?
+        .context("session does not exist")?;
+    if !matches!(session.state.as_str(), "mounted" | "recovery_required") {
+        bail!("session is not mounted");
+    }
+    let mount_root = PathBuf::from(&session.mount_root);
+    if cyberpunk_is_running()? {
+        bail!("close Cyberpunk before deactivating the projection");
+    }
+    let build_lock = paths.sessions_dir.join(session_id).join("redmod.lock");
+    if build_lock.is_file() {
+        let lock = OpenOptions::new().read(true).write(true).open(build_lock)?;
+        lock.try_lock_exclusive()
+            .context("REDmod wrapper is still building; wait for it to finish")?;
+    }
+    if let Some((token, _, _)) = database.launch_record(session_id)? {
+        if redmod_producer_running(paths, session_id, &token)? {
+            bail!("REDmod tool is still running; refusing to unmount its view");
+        }
+    }
+    if let Some((_, state, _)) = database.launch_record(session_id)?
+        && matches!(state.as_str(), "requested" | "claimed" | "running")
+    {
+        bail!("launch is still pending or running; waiting for the game monitor");
+    }
+    database.mark_session_draining(session_id)?;
+    let cleanup = (|| -> Result<database::StoredSession> {
+        if identity_for(&mount_root)?.is_some() {
+            if let Err(error) = verify_lgm_mount(&mount_root, &session.id, &session.mount_token) {
+                database.mark_session_recovery_required(session_id, &error.to_string())?;
+                return Err(error);
+            }
+            let status = ProcessCommand::new("fusermount3")
+                .arg("-u")
+                .arg(&mount_root)
+                .status()
+                .context("run fusermount3")?;
+            if !status.success() {
+                let error = "regular unmount failed; the session requires recovery";
+                database.mark_session_recovery_required(session_id, error)?;
+                bail!(error);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while identity_for(&mount_root)?.is_some() {
+            if Instant::now() >= deadline {
+                let error = "mount remained present after regular unmount";
+                database.mark_session_recovery_required(session_id, error)?;
+                bail!(error);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        ReservationStore::open(&paths.reservations_dir)?
+            .release(&session.id, &session.mount_token)?;
+        if let Some((token, state, _)) = database.launch_record(session_id)? {
+            lgm_core::session_report::finalize_proton(
+                &paths.sessions_dir.join(&session.id),
+                &token,
+            )?;
+            let generation = database
+                .generation(&session.generation_id)?
+                .context("session generation is missing")?;
+            let prefix = mount_root.strip_prefix(Path::new(&generation.baseline.install_path))?;
+            let report = paths.sessions_dir.join(&session.id).join("output.json");
+            if !report.exists() {
+                let directory = paths.sessions_dir.join(&session.id);
+                if let Some(mut health) = collect_session_report(paths, database, &session)? {
+                    health.cleanup = "unmounted".into();
+                    if let Some(error) = &session.error {
+                        health.summary =
+                            format!("Session recovered; settings were not published: {error}");
+                    }
+                    let policy: lgm_core::policy::WritePolicy =
+                        serde_json::from_reader(File::open(directory.join("policy.json"))?)?;
+                    lgm_core::state::seal(
+                        Path::new(&session.output_root),
+                        &directory.join("state.json"),
+                        &policy,
+                        &health.confirmed_owners(&policy),
+                        state == "finished"
+                            && session.error.is_none()
+                            && health
+                                .frameworks
+                                .iter()
+                                .all(|framework| framework.state == "initialized")
+                            && health.failures.failures.is_empty(),
+                    )?;
+                    lgm_core::session_report::write_atomic(
+                        &directory.join("report.json"),
+                        &health,
+                    )?;
+                    lgm_core::session_report::write_atomic(
+                        &report,
+                        &serde_json::json!({"state_report": "state.json", "health_report": "report.json"}),
+                    )?;
+                } else {
+                    lgm_core::output::seal(
+                        Path::new(&session.output_root),
+                        &report,
+                        &session.generation_id,
+                        prefix,
+                        false,
+                    )?;
+                }
+            }
+        }
+        database.mark_session_unmounted(session_id)
+    })();
+    if let Err(error) = &cleanup {
+        database.mark_session_recovery_required(session_id, &error.to_string())?;
+    }
+    cleanup
+}
+
+fn select_mount_root(generation: &database::StoredGeneration) -> Result<PathBuf> {
+    let game_root = PathBuf::from(&generation.baseline.install_path).canonicalize()?;
+    let mut roots = Vec::new();
+    for entry in &generation.entries {
+        let destination = Path::new(&entry.destination);
+        let mut parent = destination.parent().unwrap_or(Path::new(""));
+        loop {
+            let candidate = game_root.join(parent);
+            if candidate.is_dir() {
+                roots.push(candidate.canonicalize()?);
+                break;
+            }
+            parent = parent.parent().unwrap_or(Path::new(""));
+        }
+    }
+    let mut selected = roots.first().cloned().unwrap_or_else(|| game_root.clone());
+    while roots.iter().any(|root| !root.starts_with(&selected)) {
+        selected = selected
+            .parent()
+            .context("mount-root selection escaped the game installation")?
+            .to_path_buf();
+        if !selected.starts_with(&game_root) {
+            bail!("mount-root selection escaped the game installation");
+        }
+    }
+    Ok(selected)
+}
+
+fn prepare_inner(paths: &AppPaths, database: &Database, app_id: &str) -> Result<PrepareReply> {
+    prepare_inner_with_progress(paths, database, app_id, &[], |_, _, _| Ok(()))
+}
+
+fn verify_generation_inner(
+    paths: &AppPaths,
+    database: &Database,
+    generation_id: &str,
+    app_id: &str,
+) -> Result<(u32, Vec<String>)> {
+    let discovered = lgm_core::steam::discover_cyberpunk()?
+        .context("Cyberpunk 2077 is no longer discoverable through Steam")?;
+    verify_generation_against(paths, database, generation_id, app_id, &discovered)
+}
+
+fn verify_generation_against(
+    paths: &AppPaths,
+    database: &Database,
+    generation_id: &str,
+    app_id: &str,
+    discovered: &lgm_core::steam::GameInstallation,
+) -> Result<(u32, Vec<String>)> {
+    use lgm_core::{baseline::ObservedBaseline, projection::ProjectionGeneration};
+
+    let stored = database
+        .generation(generation_id)?
+        .context("generation does not exist")?;
+    if stored.game_app_id != app_id || stored.state != "prepared" {
+        bail!("generation is not the current prepared plan for this game");
+    }
+    let generation_path = Path::new(&stored.manifest_path).canonicalize()?;
+    if !generation_path.starts_with(paths.generations_dir.canonicalize()?) {
+        bail!("generation manifest is outside LGMod's generation store");
+    }
+    let generation = ProjectionGeneration::read_verified(&generation_path, &stored.manifest_hash)?;
+    lgm_core::redmod::require_deployment_support(
+        &generation.base_root,
+        generation
+            .entries
+            .iter()
+            .map(|entry| entry.destination.as_str()),
+    )?;
+    if generation.id != stored.id
+        || generation.game_app_id != stored.game_app_id
+        || generation.baseline_id != stored.baseline.id
+        || generation.baseline_identity_sha256 != stored.baseline.identity_hash
+        || generation.game_build_id != stored.baseline.build_id
+        || generation.base_root != Path::new(&stored.baseline.install_path)
+    {
+        bail!("generation identity does not match its database record");
+    }
+    let baseline_path = Path::new(&stored.baseline.manifest_path).canonicalize()?;
+    if !baseline_path.starts_with(paths.baseline_dir.canonicalize()?) {
+        bail!("baseline manifest is outside LGMod's baseline store");
+    }
+    let baseline = ObservedBaseline::read(&baseline_path)?;
+    if baseline.identity_sha256 != stored.baseline.identity_hash
+        || baseline.root != generation.base_root
+        || baseline.file_count() as u64 != stored.baseline.file_count
+        || baseline.total_size() != stored.baseline.total_size
+    {
+        bail!("baseline manifest does not match its database binding");
+    }
+    baseline.verify_root_identity()?;
+    if discovered.app_id != stored.game_app_id
+        || discovered.build_id != generation.game_build_id
+        || discovered.install_path.canonicalize()? != generation.base_root.canonicalize()?
+    {
+        bail!("the discovered Steam installation no longer matches this generation");
+    }
+    let mut manifest_entries = generation.entries.clone();
+    manifest_entries.sort_by_key(|entry| entry.destination.to_lowercase());
+    if manifest_entries != stored.entries {
+        bail!("generation entries do not match the database registry");
+    }
+    generation.verify_sources_beneath(&paths.store_dir)?;
+    Ok((
+        generation.entries.len() as u32,
+        vec![
+            "Manifest bytes and schema".into(),
+            "Database generation entries".into(),
+            "Observed baseline binding and root identity".into(),
+            "Current Steam build and installation path".into(),
+            "Selected mod payload sizes and SHA-256 hashes".into(),
+        ],
+    ))
+}
+
+fn prepare_inner_with_progress(
+    paths: &AppPaths,
+    database: &Database,
+    app_id: &str,
+    requested_order: &[String],
+    mut progress: impl FnMut(u64, u64, &Path) -> Result<()>,
+) -> Result<PrepareReply> {
+    use lgm_core::{baseline::ObservedBaseline, projection::ProjectionGeneration};
+
+    if database.active_session(app_id)?.is_some() {
+        bail!("deactivate the active projection before preparing another loadout");
+    }
+    let input = database.preparation_input(app_id)?;
+    let install_path = PathBuf::from(&input.game.install_path);
+    lgm_core::redmod::require_deployment_support(
+        &install_path,
+        input
+            .candidates
+            .iter()
+            .map(|entry| entry.destination.as_str()),
+    )?;
+    if lgmfs::mountinfo::identity_for(&install_path)?.is_some() {
+        bail!("cannot prepare a baseline while the game directory is overmounted");
+    }
+    let existing = match database.latest_baseline(app_id)? {
+        Some(stored)
+            if stored.build_id == input.game.build_id
+                && Path::new(&stored.install_path) == install_path =>
+        {
+            let mut baseline = ObservedBaseline::read(Path::new(&stored.manifest_path))?;
+            if baseline.identity_sha256 != stored.identity_hash {
+                bail!("registered baseline identity does not match its manifest");
+            }
+            if baseline.verify_root_identity().is_ok() {
+                if baseline.root_filesystem.is_none() {
+                    baseline.upgrade_root_identity()?;
+                    baseline.write_atomic(Path::new(&stored.manifest_path))?;
+                }
+                Some(stored)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let (stored_baseline, baseline_created) = match existing {
+        Some(stored)
+            if stored.build_id == input.game.build_id
+                && Path::new(&stored.install_path) == install_path =>
+        {
+            let baseline = ObservedBaseline::read(Path::new(&stored.manifest_path))?;
+            if baseline.identity_sha256 != stored.identity_hash {
+                bail!("registered baseline identity does not match its manifest");
+            }
+            baseline.verify_root_identity()?;
+            (stored, false)
+        }
+        _ => {
+            let baseline = ObservedBaseline::capture_with_progress(&install_path, &mut progress)?;
+            let id = Uuid::new_v4().to_string();
+            let directory = paths.baseline_dir.join(app_id);
+            fs::create_dir_all(&directory)?;
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+            let manifest_path = directory.join(format!("{id}.json"));
+            baseline.write_atomic(&manifest_path)?;
+            let stored = database::StoredBaseline {
+                id,
+                build_id: input.game.build_id.clone(),
+                install_path: input.game.install_path.clone(),
+                identity_hash: baseline.identity_sha256.clone(),
+                manifest_path: manifest_path.display().to_string(),
+                file_count: baseline.file_count() as u64,
+                total_size: baseline.total_size(),
+            };
+            database.register_baseline(app_id, &stored)?;
+            (stored, true)
+        }
+    };
+
+    let generation_id = Uuid::new_v4().to_string();
+    let mut generation = ProjectionGeneration::resolve(
+        generation_id.clone(),
+        app_id.to_owned(),
+        input.game.build_id.clone(),
+        install_path,
+        stored_baseline.id.clone(),
+        stored_baseline.identity_hash.clone(),
+        input.candidates,
+        &input.choices,
+    )?;
+    if !requested_order.is_empty() {
+        generation.redmod_order = requested_order.to_vec();
+    } else if let Some(previous) = database.latest_preparation(app_id)? {
+        let stored = database
+            .generation(&previous.generation_id)?
+            .context("previous generation missing")?;
+        let previous = ProjectionGeneration::read_verified(
+            Path::new(&stored.manifest_path),
+            &stored.manifest_hash,
+        )?;
+        if !previous.redmod_order.is_empty() {
+            let selected = lgm_core::redmod::order(&generation)?;
+            generation.redmod_order = previous
+                .redmod_order
+                .into_iter()
+                .filter(|name| selected.contains(name))
+                .collect();
+            for name in selected {
+                if !generation.redmod_order.contains(&name) {
+                    generation.redmod_order.push(name);
+                }
+            }
+        }
+    }
+    lgm_core::redmod::order(&generation)?;
+    let directory = paths.generations_dir.join(&generation_id);
+    fs::create_dir(&directory)?;
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+    let manifest_path = directory.join("manifest.json");
+    let manifest_hash = generation.write_atomic(&manifest_path)?;
+    database.register_generation(&generation, &manifest_hash, &manifest_path)?;
+    Ok(PrepareReply {
+        generation_id,
+        baseline_id: stored_baseline.id,
+        baseline_identity_sha256: stored_baseline.identity_hash,
+        game_build_id: input.game.build_id,
+        baseline_file_count: stored_baseline.file_count,
+        baseline_total_size: stored_baseline.total_size,
+        entry_count: generation.entries.len() as u32,
+        manifest_path: manifest_path.display().to_string(),
+        baseline_created,
+    })
+}
+
+fn validate_mod_name(value: &str) -> Result<String, String> {
+    let name = value.trim();
+    if name.is_empty() {
+        return Err("mod name cannot be empty".into());
+    }
+    if name.chars().count() > 120 || name.chars().any(char::is_control) {
+        return Err("mod name must be at most 120 printable characters".into());
+    }
+    Ok(name.to_owned())
+}
+
+fn import_archive_inner(
+    paths: &AppPaths,
+    database: &Database,
+    archive: &Path,
+    expected_sha256: &str,
+    name: &str,
+) -> Result<database::StoredMod> {
+    import_archive_inner_with_progress(
+        paths,
+        database,
+        archive,
+        expected_sha256,
+        name,
+        |_, _, _| Ok(()),
+    )
+}
+
+fn import_archive_inner_with_progress(
+    paths: &AppPaths,
+    database: &Database,
+    archive: &Path,
+    expected_sha256: &str,
+    name: &str,
+    mut progress: impl FnMut(u64, u64, &str) -> Result<()>,
+) -> Result<database::StoredMod> {
+    let mod_id = Uuid::new_v4().to_string();
+    let version_id = Uuid::new_v4().to_string();
+    let staging = paths.staging_dir.join(format!("import-{version_id}"));
+    let mod_root = paths.store_dir.join(&mod_id);
+    let mut registered = false;
+    let result = (|| -> Result<database::StoredMod> {
+        progress(0, 0, "Validating archive")?;
+        let mut extraction_total = 0_u64;
+        let extracted = lgm_core::archive::extract_archive_with_progress(
+            archive,
+            &staging,
+            expected_sha256,
+            |completed, total, message| {
+                extraction_total = total;
+                progress(completed, total, message)
+            },
+        )?;
+        let operation_total = extraction_total.max(1);
+        progress(
+            operation_total,
+            operation_total,
+            "Publishing extracted payload",
+        )?;
+        fs::create_dir(&mod_root)?;
+        fs::set_permissions(&mod_root, fs::Permissions::from_mode(0o700))?;
+        let store_path = mod_root.join(&version_id);
+        fs::rename(&staging, &store_path).context("publish imported mod into immutable store")?;
+        progress(operation_total, operation_total, "Caching original archive")?;
+        cache_archive(paths, archive, &extracted.sha256, &extracted.format)?;
+        progress(
+            operation_total,
+            operation_total,
+            "Recording provenance and file registry",
+        )?;
+        database.register_import(
+            &mod_id,
+            &version_id,
+            name,
+            &store_path,
+            database::ManualImportSource {
+                path: archive,
+                archive_size: archive.metadata()?.len(),
+            },
+            &extracted,
+        )?;
+        registered = true;
+        Ok(database::StoredMod {
+            id: mod_id.clone(),
+            name: name.into(),
+            enabled: true,
+            version_id: version_id.clone(),
+            archive_hash: extracted.sha256,
+            file_count: extracted.files.len() as u32,
+        })
+    })();
+    if result.is_err() && !registered {
+        if staging.exists() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        if mod_root.exists() {
+            let _ = fs::remove_dir_all(&mod_root);
+        }
+    }
+    result
+}
+
+fn cache_archive(paths: &AppPaths, source: &Path, sha256: &str, format: &str) -> Result<()> {
+    let destination = paths.archives_dir.join(format!("{sha256}.{format}"));
+    if destination.is_file() {
+        return Ok(());
+    }
+    let input = File::open(source)?;
+    let output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&destination)?;
+    let mut input = BufReader::new(input);
+    let mut output = BufWriter::new(output);
+    std::io::copy(&mut input, &mut output)?;
+    output.flush()?;
+    output.get_ref().sync_all()?;
+    Ok(())
+}
+
+fn stored_mod_message(value: database::StoredMod) -> Mod {
+    Mod {
+        id: value.id,
+        name: value.name,
+        enabled: value.enabled,
+        version_id: value.version_id,
+        archive_hash: value.archive_hash,
+        file_count: value.file_count,
+    }
+}
+
+fn stored_conflict_message(value: database::StoredConflict) -> Conflict {
+    Conflict {
+        destination: value.destination,
+        winner_mod_id: value.winner_mod_id,
+        providers: value
+            .providers
+            .into_iter()
+            .map(|provider| ConflictProvider {
+                mod_id: provider.mod_id,
+                mod_name: provider.mod_name,
+            })
+            .collect(),
+    }
+}
+
+fn stored_operation_message(value: database::StoredOperation) -> Operation {
+    Operation {
+        id: value.id,
+        kind: value.kind,
+        state: value.state,
+        completed_units: value.completed_units,
+        total_units: value.total_units,
+        message: value.message,
+        error: value.error.unwrap_or_default(),
+        result_id: value.result_id.unwrap_or_default(),
+        cancel_requested: value.cancel_requested,
+    }
+}
+
+fn stored_session_message(value: database::StoredSession, present: bool) -> Session {
+    Session {
+        id: value.id,
+        game_app_id: value.game_app_id,
+        generation_id: value.generation_id,
+        state: value.state,
+        mount_root: value.mount_root,
+        worker_pid: value.worker_pid.unwrap_or_default(),
+        error: value.error.unwrap_or_default(),
+        present,
+        output_root: value.output_root,
+        launch_state: String::new(),
+        launch_options: steam_launch_options().unwrap_or_default(),
+        report_json: String::new(),
+        report_path: String::new(),
+    }
+}
+
+fn collect_session_report(
+    paths: &AppPaths,
+    database: &Database,
+    session: &database::StoredSession,
+) -> Result<Option<lgm_core::session_report::SessionReport>> {
+    let directory = paths.sessions_dir.join(&session.id);
+    let policy_path = directory.join("policy.json");
+    if !policy_path.is_file() {
+        return Ok(None);
+    }
+    let policy = serde_json::from_reader(File::open(policy_path)?)?;
+    let registration = lgmfs::launch::LaunchRegistration::read(&directory.join("launch.json")).ok();
+    let mut report = lgm_core::session_report::SessionReport::collect(
+        &session.id,
+        &session.generation_id,
+        Path::new(&session.output_root),
+        &directory,
+        &policy,
+        registration
+            .as_ref()
+            .is_some_and(|record| record.game.is_some()),
+        registration
+            .as_ref()
+            .is_some_and(|record| record.visibility_confirmed),
+        &session.state,
+    )?;
+    let launch = database.launch_record(&session.id)?;
+    let token = launch
+        .as_ref()
+        .map(|(token, _, _)| token.as_str())
+        .or_else(|| registration.as_ref().map(|record| record.token.as_str()))
+        .unwrap_or_default();
+    for log in &mut report.logs {
+        log.text = lgm_core::session_report::redact_text(&log.text, token);
+    }
+    for framework in &mut report.frameworks {
+        framework.evidence = lgm_core::session_report::redact_text(&framework.evidence, token);
+    }
+    let proton = directory.join("proton/steam-1091500.log");
+    report.redmod = read_redmod_build(&directory.join("redmod.json"))?;
+    for (tool_log, label) in [
+        (directory.join("redmod-tool.log"), "[REDmod runtime log]"),
+        (
+            paths.outputs_dir.join(&session.id).join("REDmodLog.txt"),
+            "[REDmod native deployment log]",
+        ),
+    ] {
+        if !tool_log.is_file() || tool_log.symlink_metadata()?.file_type().is_symlink() {
+            continue;
+        }
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        File::open(tool_log)?
+            .take(1024 * 1024 + 128)
+            .read_to_end(&mut bytes)?;
+        report.logs.push(lgm_core::session_report::LogExcerpt {
+            path: label.into(),
+            text: lgm_core::session_report::redact_text(&String::from_utf8_lossy(&bytes), token),
+        });
+    }
+    if !session.state.eq("mounted") && proton.is_file() {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = File::open(proton)?;
+        let start = file.metadata()?.len().saturating_sub(32 * 1024);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        file.take(32 * 1024).read_to_end(&mut bytes)?;
+        report.logs.push(lgm_core::session_report::LogExcerpt {
+            path: "[optional Proton diagnostic tail]".into(),
+            text: lgm_core::session_report::redact_text(&String::from_utf8_lossy(&bytes), token),
+        });
+    }
+    Ok(Some(report))
+}
+
+fn attach_session_report(paths: &AppPaths, database: &Database, reply: &mut Session) {
+    if reply.id.is_empty() {
+        return;
+    }
+    let report_path = paths.sessions_dir.join(&reply.id).join("report.json");
+    reply.report_path = report_path.display().to_string();
+    let result = if !reply.present && report_path.exists() {
+        fs::read_to_string(&report_path).map_err(anyhow::Error::from)
+    } else {
+        (|| -> Result<String> {
+            let session = database
+                .session(&reply.id)?
+                .context("session disappeared")?;
+            collect_session_report(paths, database, &session)?
+                .map(|report| serde_json::to_string(&report))
+                .transpose()
+                .map(|value| value.unwrap_or_default())
+                .map_err(Into::into)
+        })()
+    };
+    match result {
+        Ok(json) => reply.report_json = json,
+        Err(error) => reply.error = format!("Session diagnostics unavailable: {error}"),
+    }
+}
+
+fn reconcile_gameplay(paths: &AppPaths, database: &Database) -> Result<()> {
+    use lgmfs::launch::{LaunchRegistration, LaunchState};
+    let Some(session) = database.active_session(lgm_core::steam::CYBERPUNK_APP_ID)? else {
+        return Ok(());
+    };
+    if session.state == "preparing" {
+        return Ok(());
+    }
+    if recover_absent_projection(paths, database, &session, cyberpunk_is_running()?)? {
+        return Ok(());
+    }
+    if session.state == "draining" {
+        // An in-progress unmount must not be mistaken for a finished launch.
+        return Ok(());
+    }
+    if lgmfs::mountinfo::verify_lgm_mount(
+        Path::new(&session.mount_root),
+        &session.id,
+        &session.mount_token,
+    )
+    .is_err()
+    {
+        if database.launch_record(&session.id)?.is_some() {
+            database.set_launch_state(&session.id, "ambiguous")?;
+        }
+        database.mark_session_recovery_required(
+            &session.id,
+            "Projection mount disappeared or changed identity. Close the game and deactivate.",
+        )?;
+        return Ok(());
+    }
+    let Some((token, state, requested_at)) = database.launch_record(&session.id)? else {
+        return Ok(());
+    };
+    if read_redmod_build(&paths.sessions_dir.join(&session.id).join("redmod.json"))?
+        .is_some_and(|record| record.phase != "gameplay")
+    {
+        let lock_path = paths.sessions_dir.join(&session.id).join("redmod.lock");
+        if lock_path.is_file()
+            && OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(lock_path)?
+                .try_lock_exclusive()
+                .is_err()
+        {
+            return Ok(());
+        }
+        if redmod_producer_running(paths, &session.id, &token)? {
+            return Ok(());
+        }
+    }
+    if state == "ambiguous" {
+        return Ok(());
+    }
+    let generation = database
+        .generation(&session.generation_id)?
+        .context("active generation is missing")?;
+    let current = lgm_core::steam::discover_cyberpunk()?;
+    if current.as_ref().is_none_or(|game| {
+        game.build_id != generation.baseline.build_id
+            || game.install_path != Path::new(&generation.baseline.install_path)
+    }) {
+        database.set_launch_state(&session.id, "ambiguous")?;
+        database.mark_session_recovery_required(&session.id,
+            "Steam game build or location changed during play. Close the game; captured output will be quarantined. Verify the game in Steam after deactivation.")?;
+        return Ok(());
+    }
+    let registration_path = paths.sessions_dir.join(&session.id).join("launch.json");
+    match LaunchRegistration::read(&registration_path) {
+        Ok(registration) => {
+            if registration.session_id != session.id || registration.token != token {
+                database.set_launch_state(&session.id, "ambiguous")?;
+                database.mark_session_recovery_required(
+                    &session.id,
+                    "Launch registration identity mismatch. Close the game and deactivate.",
+                )?;
+                return Ok(());
+            }
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            if matches!(
+                registration.state,
+                LaunchState::Launching | LaunchState::Running
+            ) && now.saturating_sub(registration.updated_unix_seconds) > 15
+            {
+                database.set_launch_state(&session.id, "ambiguous")?;
+                database.mark_session_recovery_required(&session.id, "Game monitor stopped reporting. Close the game and deactivate; captured output will be quarantined.")?;
+                return Ok(());
+            }
+            match registration.state {
+                LaunchState::Launching => {}
+                LaunchState::Running => {
+                    database.set_launch_state(&session.id, "running")?;
+                }
+                LaunchState::Finished if registration.visibility_confirmed => {
+                    database.set_launch_state(&session.id, "finished")?;
+                    deactivate_inner(paths, database, &session.id)?;
+                }
+                LaunchState::Finished | LaunchState::Ambiguous => {
+                    database.set_launch_state(&session.id, "ambiguous")?;
+                    database.mark_session_recovery_required(&session.id,
+                        "Game launch could not be verified. Close Cyberpunk and deactivate to inspect captured output.")?;
+                }
+            }
+        }
+        Err(_) => {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            if now.saturating_sub(requested_at) > 120 {
+                database.set_launch_state(&session.id, "ambiguous")?;
+                database.mark_session_recovery_required(&session.id,
+                    "Steam launch wrapper did not report a game. Check Cyberpunk launch options, close the game, then deactivate.")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Absence is distinct from a foreign/disconnected mount. Ambiguous outputs
+/// remain quarantined, and recovery never releases a view beneath a game.
+fn recover_absent_projection(
+    paths: &AppPaths,
+    database: &Database,
+    session: &database::StoredSession,
+    game_running: bool,
+) -> Result<bool> {
+    if game_running
+        || session.state == "preparing"
+        || lgmfs::mountinfo::identity_for(Path::new(&session.mount_root))?.is_some()
+    {
+        return Ok(false);
+    }
+    if database.launch_record(&session.id)?.is_some() {
+        database.set_launch_state(&session.id, "ambiguous")?;
+    }
+    let reason = format!(
+        "Interrupted session recovered: projection absent and game stopped. Captured output retained without publishing settings.{}",
+        session
+            .error
+            .as_ref()
+            .map(|error| format!(" Previous issue: {error}"))
+            .unwrap_or_default(),
+    );
+    database.mark_session_recovery_required(&session.id, &reason)?;
+    deactivate_inner(paths, database, &session.id)?;
+    Ok(true)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "lgmd=info".into()),
+        )
+        .init();
+    let paths = Arc::new(AppPaths::discover()?);
+    let _lock = acquire_process_lock(&paths)?;
+    prepare_socket(&paths).await?;
+    let database = Arc::new(Database::open(&paths.database)?);
+    // Reconcile durable state before accepting activation/launch requests.
+    if let Err(error) = reconcile_gameplay(&paths, &database) {
+        tracing::warn!(%error, "startup recovery needs attention");
+    }
+    let listener = UnixListener::bind(&paths.socket)
+        .with_context(|| format!("bind {}", paths.socket.display()))?;
+    fs::set_permissions(&paths.socket, fs::Permissions::from_mode(0o600))?;
+    let service = DaemonService {
+        paths: paths.clone(),
+        database: database.clone(),
+        started_unix_seconds: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+    };
+    let monitoring_paths = paths.clone();
+    tokio::spawn(async move {
+        loop {
+            let paths = monitoring_paths.clone();
+            let database = database.clone();
+            let result =
+                tokio::task::spawn_blocking(move || reconcile_gameplay(&paths, &database)).await;
+            if let Ok(Err(error)) = result {
+                tracing::warn!(%error, "session monitor needs attention");
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+    tracing::info!(socket = %paths.socket.display(), "daemon ready");
+    let result = Server::builder()
+        .add_service(LgmdServer::new(service))
+        .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown_signal())
+        .await;
+    if paths.socket.exists() {
+        fs::remove_file(&paths.socket).context("remove daemon socket")?;
+    }
+    result.context("serve daemon")
+}
+
+fn acquire_process_lock(paths: &AppPaths) -> Result<File> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(paths.runtime_dir.join("lgmd.lock"))?;
+    lock.try_lock_exclusive()
+        .map_err(|_| anyhow::anyhow!("another lgmd instance owns the runtime directory"))?;
+    Ok(lock)
+}
+
+async fn prepare_socket(paths: &AppPaths) -> Result<()> {
+    if !paths.socket.exists() {
+        return Ok(());
+    }
+    if UnixStream::connect(&paths.socket).await.is_ok() {
+        bail!("lgmd is already accepting connections");
+    }
+    let metadata = paths.socket.symlink_metadata()?;
+    if !metadata.file_type().is_socket() {
+        bail!(
+            "refusing to replace non-socket path {}",
+            paths.socket.display()
+        );
+    }
+    fs::remove_file(&paths.socket).context("remove stale daemon socket")?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("shutdown requested");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lgm_core::steam::{GameInstallation, GameState};
+    use tempfile::TempDir;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    #[ignore = "requires /dev/fuse, fusermount3 and a built target/debug/lgmfs; isolated fixture only"]
+    fn redmod_build_to_gameplay_keeps_reservation_and_reuses_validated_artifacts() {
+        use lgm_core::{
+            projection::ProjectionGeneration,
+            redmod::{BuildIdentity, BuildSession},
+        };
+        use std::io::Write;
+        let (temp, paths, database, game, _) = recovery_fixture();
+        let tool = game.join("tools/redmod/bin/redMod.exe");
+        fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        fs::write(&tool, b"fixture tool: never executed").unwrap();
+        let archive = temp.path().join("redmod.zip");
+        let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+        zip.start_file("mods/fixture/info.json", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(br#"{"name":"fixture","version":"1"}"#)
+            .unwrap();
+        zip.finish().unwrap();
+        let preview = lgm_core::archive::preview_archive(&archive).unwrap();
+        import_archive_inner(
+            &paths,
+            &database,
+            &archive,
+            &preview.sha256,
+            "REDmod fixture",
+        )
+        .unwrap();
+        let prepared = prepare_inner(&paths, &database, "1091500").unwrap();
+        let mut generation_id = prepared.generation_id;
+        for (id, cache_attempt) in [
+            ("build-one", false),
+            ("build-two", true),
+            ("build-failed", false),
+            ("build-denied", false),
+            ("build-log-error", false),
+        ] {
+            let stored = database.generation(&generation_id).unwrap().unwrap();
+            let input = ProjectionGeneration::read_verified(
+                Path::new(&stored.manifest_path),
+                &stored.manifest_hash,
+            )
+            .unwrap();
+            let identity = BuildIdentity::capture(
+                &input,
+                &if id == "build-log-error" {
+                    "4".repeat(64)
+                } else if id == "build-denied" {
+                    "3".repeat(64)
+                } else if id == "build-failed" {
+                    "2".repeat(64)
+                } else {
+                    "1".repeat(64)
+                },
+            )
+            .unwrap();
+            let cache_key = identity.key().unwrap();
+            let directory = paths.sessions_dir.join(id);
+            fs::create_dir(&directory).unwrap();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = paths.outputs_dir.join(id);
+            fs::create_dir(&output).unwrap();
+            File::create(directory.join("worker.log")).unwrap();
+            lgm_core::session_report::write_atomic(
+                &directory.join("redmod.json"),
+                &BuildSession {
+                    phase: "building".into(),
+                    input_generation: input.id.clone(),
+                    identity: Some(identity),
+                    cache_reused: false,
+                },
+            )
+            .unwrap();
+            lgm_core::session_report::write_atomic(
+                &directory.join("policy.json"),
+                &lgm_core::policy::WritePolicy::redmod_build(&input),
+            )
+            .unwrap();
+            database
+                .create_session(id, "1091500", &input.id, "fixture-token", &game, &output)
+                .unwrap();
+            let mut worker = ProcessCommand::new(worker_executable().unwrap())
+                .args([
+                    "--gameplay",
+                    "--redmod-build",
+                    "--retain-reservation",
+                    "--generation",
+                ])
+                .arg(&stored.manifest_path)
+                .arg("--generation-sha256")
+                .arg(&stored.manifest_hash)
+                .arg("--mountpoint")
+                .arg(&game)
+                .arg("--store-root")
+                .arg(&paths.store_dir)
+                .arg("--output-root")
+                .arg(&output)
+                .arg("--reservation-dir")
+                .arg(&paths.reservations_dir)
+                .args(["--session-id", id, "--mount-token", "fixture-token"])
+                .arg("--policy")
+                .arg(directory.join("policy.json"))
+                .arg("--diagnostics")
+                .arg(directory.join("failures.json"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while lgmfs::mountinfo::verify_lgm_mount(&game, id, "fixture-token").is_err() {
+                assert!(worker.try_wait().unwrap().is_none());
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            database.set_session_worker(id, worker.id()).unwrap();
+            database.mark_session_mounted(id).unwrap();
+            database.request_launch(id, "fixture-launch-token").unwrap();
+            database.claim_launch(id).unwrap();
+            if !cache_attempt {
+                assert!(
+                    complete_redmod_inner(
+                        &paths,
+                        &database,
+                        &CompleteRedmodBuildRequest {
+                            session_id: id.into(),
+                            token: "fixture-launch-token".into(),
+                            exit_code: -2,
+                        }
+                    )
+                    .unwrap()
+                    .redmod_build
+                );
+                fs::write(game.join("REDmodLog.txt"), b"Deployment successful\n").unwrap();
+                fs::write(
+                    game.join("r6/cache/modded/mods.json"),
+                    br#"{"mods":["fixture"]}"#,
+                )
+                .unwrap();
+                if id != "build-failed" {
+                    let command = ["/bin/bash", "-c", "exec -a redMod.exe /usr/bin/sleep 0.15"]
+                        .map(std::ffi::OsString::from);
+                    assert_eq!(
+                        lgmfs::launch::launch_tool_and_monitor(
+                            &directory.join("redmod-process.json"),
+                            id.into(),
+                            "fixture-launch-token".into(),
+                            game.join("mods/fixture/info.json"),
+                            &command,
+                            File::create(directory.join("redmod-tool.log")).unwrap(),
+                        )
+                        .unwrap(),
+                        0
+                    );
+                    fs::write(directory.join("redmod-tool.log"), b"ERROR: ld.so: object '/steam/ubuntu12_32/gameoverlayrenderer.so' from LD_PRELOAD cannot be preloaded (wrong ELF class: ELFCLASS32): ignored.\n").unwrap();
+                }
+            }
+            if id == "build-failed" || id == "build-denied" || id == "build-log-error" {
+                if id == "build-log-error" {
+                    fs::write(
+                        game.join("REDmodLog.txt"),
+                        b"ERROR: script compilation failed\n",
+                    )
+                    .unwrap();
+                }
+                if id == "build-denied" {
+                    assert!(
+                        fs::write(game.join("original.bin"), b"must not replace base").is_err()
+                    );
+                    assert!(
+                        fs::write(
+                            game.join("mods/fixture/info.json"),
+                            b"must not replace input"
+                        )
+                        .is_err()
+                    );
+                }
+                assert!(
+                    complete_redmod_inner(
+                        &paths,
+                        &database,
+                        &CompleteRedmodBuildRequest {
+                            session_id: id.into(),
+                            token: "fixture-launch-token".into(),
+                            exit_code: if id == "build-failed" { 1 } else { 0 },
+                        }
+                    )
+                    .is_err()
+                );
+                assert!(!paths.store_dir.join("_redmod").join(cache_key).exists());
+                assert_eq!(
+                    database.session(id).unwrap().unwrap().state,
+                    "recovery_required"
+                );
+                deactivate_inner(&paths, &database, id).unwrap();
+                worker.wait().unwrap();
+                let state: lgm_core::state::StateSnapshot =
+                    serde_json::from_reader(File::open(directory.join("state.json")).unwrap())
+                        .unwrap();
+                assert!(state.published_owners.is_empty());
+                assert!(
+                    state
+                        .files
+                        .iter()
+                        .all(|file| file.category == "quarantined")
+                );
+                assert!(!game.join("r6").exists());
+                continue;
+            }
+            let ticket = complete_redmod_inner(
+                &paths,
+                &database,
+                &CompleteRedmodBuildRequest {
+                    session_id: id.into(),
+                    token: "fixture-launch-token".into(),
+                    exit_code: if cache_attempt { -2 } else { 0 },
+                },
+            )
+            .unwrap();
+            worker.wait().unwrap();
+            assert!(!ticket.redmod_build);
+            assert!(ticket.modded);
+            assert!(!game.join("REDmodLog.txt").exists());
+            assert_eq!(
+                fs::read(game.join("r6/cache/modded/mods.json")).unwrap(),
+                br#"{"mods":["fixture"]}"#
+            );
+            assert_eq!(
+                lgmfs::reservation::ReservationStore::open(&paths.reservations_dir)
+                    .unwrap()
+                    .list()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let session = database.session(id).unwrap().unwrap();
+            generation_id = session.generation_id.clone();
+            assert!(
+                read_redmod_build(&directory.join("redmod.json"))
+                    .unwrap()
+                    .unwrap()
+                    .cache_reused
+                    == cache_attempt
+            );
+            database.set_launch_state(id, "finished").unwrap();
+            deactivate_inner(&paths, &database, id).unwrap();
+            assert!(!game.join("r6").exists());
+            assert!(!game.join("mods").exists());
+            assert_eq!(fs::read(game.join("original.bin")).unwrap(), b"original");
+            assert_eq!(fs::read(&tool).unwrap(), b"fixture tool: never executed");
+            assert!(
+                lgmfs::reservation::ReservationStore::open(&paths.reservations_dir)
+                    .unwrap()
+                    .list()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    fn recovery_fixture() -> (TempDir, AppPaths, Database, PathBuf, String) {
+        let temp = TempDir::new().unwrap();
+        let directory = |name: &str| {
+            let path = temp.path().join(name);
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        let paths = AppPaths {
+            runtime_dir: directory("runtime"),
+            socket: temp.path().join("runtime/lgmd.sock"),
+            data_dir: directory("data"),
+            database: temp.path().join("data/lgmd.db"),
+            store_dir: directory("store"),
+            archives_dir: directory("archives"),
+            staging_dir: directory("staging"),
+            generations_dir: directory("generations"),
+            baseline_dir: directory("baseline"),
+            sessions_dir: directory("sessions"),
+            outputs_dir: directory("outputs"),
+            reservations_dir: directory("reservations"),
+        };
+        let game = directory("game");
+        fs::write(game.join("original.bin"), b"original").unwrap();
+        let database = Database::open(&paths.database).unwrap();
+        database
+            .store_discovery(Some(&GameInstallation {
+                app_id: "1091500".into(),
+                name: "fixture".into(),
+                platform: "steam".into(),
+                install_path: game.clone(),
+                build_id: "42".into(),
+                runtime: None,
+                state: GameState::Found,
+            }))
+            .unwrap();
+        let generation = prepare_inner(&paths, &database, "1091500")
+            .unwrap()
+            .generation_id;
+        (temp, paths, database, game, generation)
+    }
+
+    #[test]
+    fn absent_projection_recovers_after_restart_and_quarantines_outputs() {
+        let (_temp, paths, database, game, generation) = recovery_fixture();
+        let output = paths.outputs_dir.join("interrupted");
+        fs::create_dir(&output).unwrap();
+        fs::write(output.join("settings.json"), b"unconfirmed state").unwrap();
+        let directory = paths.sessions_dir.join("interrupted");
+        fs::create_dir(&directory).unwrap();
+        let policy = lgm_core::policy::WritePolicy {
+            version: 4,
+            game_build: "42".into(),
+            baseline: "fixture".into(),
+            mount_prefix: "".into(),
+            inputs: vec![],
+            rules: vec![lgm_core::policy::WriteRule {
+                id: "fixture".into(),
+                path: "settings.json".into(),
+                subtree: false,
+                extensions: vec![],
+                category: "settings".into(),
+                owner: "fixture".into(),
+                compatibility: "1".into(),
+                operations: vec!["write".into()],
+            }],
+        };
+        lgm_core::session_report::write_atomic(&directory.join("policy.json"), &policy).unwrap();
+        database
+            .create_session(
+                "interrupted",
+                "1091500",
+                &generation,
+                "token",
+                &game,
+                &output,
+            )
+            .unwrap();
+        database.mark_session_mounted("interrupted").unwrap();
+        database
+            .request_launch("interrupted", "launch-token")
+            .unwrap();
+        let reservations =
+            lgmfs::reservation::ReservationStore::open(&paths.reservations_dir).unwrap();
+        reservations
+            .acquire("interrupted", "token", std::slice::from_ref(&game))
+            .unwrap();
+        drop(database);
+        let database = Database::open(&paths.database).unwrap();
+        let session = database.session("interrupted").unwrap().unwrap();
+        assert!(!recover_absent_projection(&paths, &database, &session, true).unwrap());
+        assert_eq!(reservations.list().unwrap().len(), 1);
+        assert!(recover_absent_projection(&paths, &database, &session, false).unwrap());
+        assert!(database.active_session("1091500").unwrap().is_none());
+        assert_eq!(
+            database
+                .latest_preparation("1091500")
+                .unwrap()
+                .unwrap()
+                .state,
+            "prepared"
+        );
+        assert!(reservations.list().unwrap().is_empty());
+        let state: lgm_core::state::StateSnapshot =
+            serde_json::from_reader(File::open(directory.join("state.json")).unwrap()).unwrap();
+        assert!(state.published_owners.is_empty());
+        assert_eq!(state.files[0].category, "quarantined");
+        assert_eq!(
+            fs::read(output.join("settings.json")).unwrap(),
+            b"unconfirmed state"
+        );
+        assert_eq!(fs::read(game.join("original.bin")).unwrap(), b"original");
+        drop(database);
+        let database = Database::open(&paths.database).unwrap();
+        reconcile_gameplay(&paths, &database).unwrap();
+        assert!(database.active_session("1091500").unwrap().is_none());
+    }
+
+    #[test]
+    fn interrupted_setup_is_recoverable_but_live_setup_is_not_retired() {
+        let (_temp, paths, database, game, generation) = recovery_fixture();
+        let output = paths.outputs_dir.join("setup");
+        fs::create_dir(&output).unwrap();
+        let session = database
+            .create_session("setup", "1091500", &generation, "token", &game, &output)
+            .unwrap();
+        assert!(!recover_absent_projection(&paths, &database, &session, false).unwrap());
+        drop(database);
+        let database = Database::open(&paths.database).unwrap();
+        let session = database.session("setup").unwrap().unwrap();
+        assert_eq!(session.state, "recovery_required");
+        assert!(recover_absent_projection(&paths, &database, &session, false).unwrap());
+        assert!(database.active_session("1091500").unwrap().is_none());
+    }
+
+    #[test]
+    fn existing_foreign_mount_is_never_retired_as_absent() {
+        let (_temp, paths, database, _game, generation) = recovery_fixture();
+        let output = paths.outputs_dir.join("foreign");
+        fs::create_dir(&output).unwrap();
+        // /proc is observed only; this test never attempts to unmount it.
+        assert!(
+            lgmfs::mountinfo::identity_for(Path::new("/proc"))
+                .unwrap()
+                .is_some()
+        );
+        let _session = database
+            .create_session(
+                "foreign",
+                "1091500",
+                &generation,
+                "not-proc",
+                Path::new("/proc"),
+                &output,
+            )
+            .unwrap();
+        database.mark_session_mounted("foreign").unwrap();
+        let session = database.session("foreign").unwrap().unwrap();
+        assert!(!recover_absent_projection(&paths, &database, &session, false).unwrap());
+        assert!(database.active_session("1091500").unwrap().is_some());
+        assert!(
+            lgmfs::mountinfo::identity_for(Path::new("/proc"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn interrupted_draining_retires_pending_launch_without_promoting_output() {
+        let (_temp, paths, database, game, generation) = recovery_fixture();
+        let output = paths.outputs_dir.join("draining");
+        fs::create_dir(&output).unwrap();
+        let directory = paths.sessions_dir.join("draining");
+        fs::create_dir(&directory).unwrap();
+        database
+            .create_session("draining", "1091500", &generation, "token", &game, &output)
+            .unwrap();
+        database.mark_session_mounted("draining").unwrap();
+        database.request_launch("draining", "launch-token").unwrap();
+        database.mark_session_draining("draining").unwrap();
+        let session = database.session("draining").unwrap().unwrap();
+        assert!(recover_absent_projection(&paths, &database, &session, false).unwrap());
+        assert_eq!(
+            database.launch_record("draining").unwrap().unwrap().1,
+            "ambiguous"
+        );
+        assert!(database.active_session("1091500").unwrap().is_none());
+        assert!(directory.join("output.json").is_file());
+    }
+
+    #[test]
+    fn settings_survive_database_restart_and_unrelated_loadout_changes() {
+        let (temp, paths, database, _game, _) = recovery_fixture();
+        let import = |database: &Database, name: &str, destination: &str| {
+            use std::io::Write;
+            let archive = temp.path().join(format!("{name}.zip"));
+            let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+            zip.start_file(destination, SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"immutable fixture payload").unwrap();
+            zip.finish().unwrap();
+            let preview = lgm_core::archive::preview_archive(&archive).unwrap();
+            import_archive_inner(&paths, database, &archive, &preview.sha256, name).unwrap()
+        };
+        let cet = import(
+            &database,
+            "CET fixture",
+            "bin/x64/plugins/cyber_engine_tweaks.asi",
+        );
+        let prepared = prepare_inner(&paths, &database, "1091500").unwrap();
+        assert!(!prepared.baseline_created);
+        let stored = database
+            .generation(&prepared.generation_id)
+            .unwrap()
+            .unwrap();
+        let generation = lgm_core::projection::ProjectionGeneration::read_verified(
+            Path::new(&stored.manifest_path),
+            &stored.manifest_hash,
+        )
+        .unwrap();
+        let policy = lgm_core::policy::WritePolicy::cp77(&generation, Path::new(""));
+        let output = paths.outputs_dir.join("healthy");
+        let layout = Path::new("bin/x64/plugins/cyber_engine_tweaks/layout.ini");
+        fs::create_dir_all(output.join(layout).parent().unwrap()).unwrap();
+        fs::write(output.join(layout), b"[Window][CET]\nPos=123,456\n").unwrap();
+        let session_dir = paths.sessions_dir.join("healthy");
+        fs::create_dir(&session_dir).unwrap();
+        lgm_core::state::seal(
+            &output,
+            &session_dir.join("state.json"),
+            &policy,
+            &std::collections::BTreeSet::from([cet.id.clone()]),
+            true,
+        )
+        .unwrap();
+        database
+            .create_session(
+                "healthy",
+                "1091500",
+                &prepared.generation_id,
+                "token",
+                &generation.base_root,
+                &output,
+            )
+            .unwrap();
+        database.mark_session_mounted("healthy").unwrap();
+        database.mark_session_unmounted("healthy").unwrap();
+        drop(database);
+        let database = Database::open(&paths.database).unwrap();
+        assert_eq!(
+            settings_status_inner(&paths, &database, "1091500")
+                .unwrap()
+                .decisions[0]
+                .state,
+            "compatible"
+        );
+        import(&database, "unrelated", "archive/pc/mod/unrelated.archive");
+        let changed = prepare_inner(&paths, &database, "1091500").unwrap();
+        assert!(!changed.baseline_created);
+        assert_ne!(changed.generation_id, prepared.generation_id);
+        let stored = database
+            .generation(&changed.generation_id)
+            .unwrap()
+            .unwrap();
+        let changed_generation = lgm_core::projection::ProjectionGeneration::read_verified(
+            Path::new(&stored.manifest_path),
+            &stored.manifest_hash,
+        )
+        .unwrap();
+        let changed_policy =
+            lgm_core::policy::WritePolicy::cp77(&changed_generation, Path::new(""));
+        assert_eq!(
+            settings_status_inner(&paths, &database, "1091500")
+                .unwrap()
+                .decisions[0]
+                .state,
+            "compatible"
+        );
+        let replay = temp.path().join("replay");
+        assert_eq!(
+            lgm_core::state::replay(
+                &output,
+                &session_dir.join("state.json"),
+                &replay,
+                &changed_policy,
+                &mut Default::default()
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            fs::read(replay.join(layout)).unwrap(),
+            b"[Window][CET]\nPos=123,456\n"
+        );
+        database.set_mod_enabled(&cet.id, false).unwrap();
+        prepare_inner(&paths, &database, "1091500").unwrap();
+        assert_eq!(
+            settings_status_inner(&paths, &database, "1091500")
+                .unwrap()
+                .decisions[0]
+                .state,
+            "disabled"
+        );
+        database.set_mod_enabled(&cet.id, true).unwrap();
+        prepare_inner(&paths, &database, "1091500").unwrap();
+        assert_eq!(
+            settings_status_inner(&paths, &database, "1091500")
+                .unwrap()
+                .decisions[0]
+                .state,
+            "compatible"
+        );
+        assert!(output.join(layout).is_file());
+    }
+
+    #[test]
+    fn imports_into_store_and_registry_without_touching_game() {
+        let temp = TempDir::new().unwrap();
+        let data_dir = temp.path().join("data");
+        let runtime_dir = temp.path().join("runtime");
+        let store_dir = data_dir.join("store");
+        let archives_dir = data_dir.join("archives");
+        let staging_dir = data_dir.join("staging");
+        let generations_dir = data_dir.join("generations");
+        let baseline_dir = data_dir.join("baseline");
+        let sessions_dir = data_dir.join("sessions");
+        let outputs_dir = data_dir.join("outputs");
+        let reservations_dir = runtime_dir.join("reservations");
+        for directory in [
+            &data_dir,
+            &runtime_dir,
+            &store_dir,
+            &archives_dir,
+            &staging_dir,
+            &generations_dir,
+            &baseline_dir,
+            &sessions_dir,
+            &outputs_dir,
+            &reservations_dir,
+        ] {
+            fs::create_dir(directory).unwrap();
+        }
+        let paths = AppPaths {
+            socket: runtime_dir.join("lgmd.sock"),
+            database: data_dir.join("lgmd.db"),
+            runtime_dir,
+            data_dir,
+            store_dir,
+            archives_dir,
+            staging_dir,
+            generations_dir,
+            baseline_dir,
+            sessions_dir,
+            outputs_dir,
+            reservations_dir,
+        };
+        let database = Database::open(&paths.database).unwrap();
+        let game_path = temp.path().join("game");
+        fs::create_dir(&game_path).unwrap();
+        fs::write(game_path.join("base.bin"), b"original game content").unwrap();
+        database
+            .store_discovery(Some(&GameInstallation {
+                app_id: "1091500".into(),
+                name: "Cyberpunk 2077".into(),
+                platform: "steam".into(),
+                install_path: game_path.clone(),
+                build_id: "42".into(),
+                runtime: Some("Proton Test".into()),
+                state: GameState::Found,
+            }))
+            .unwrap();
+        let archive_path = temp.path().join("fixture.zip");
+        let mut writer = ZipWriter::new(File::create(&archive_path).unwrap());
+        writer
+            .start_file(
+                "wrapper/archive/pc/mod/fixture.archive",
+                SimpleFileOptions::default(),
+            )
+            .unwrap();
+        writer.write_all(b"fixture mod").unwrap();
+        writer.finish().unwrap();
+        let preview = lgm_core::archive::preview_archive(&archive_path).unwrap();
+
+        let imported = import_archive_inner(
+            &paths,
+            &database,
+            &archive_path,
+            &preview.sha256,
+            "Fixture Mod",
+        )
+        .unwrap();
+        assert_eq!(imported.file_count, 1);
+        let stored = database.list_mods("1091500").unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].name, "Fixture Mod");
+        let details = database.get_mod(&imported.id).unwrap().unwrap();
+        let source = details.source.unwrap();
+        assert_eq!(source.kind, "manual");
+        assert_eq!(source.original_filename, "fixture.zip");
+        assert_eq!(source.original_path, archive_path.to_string_lossy());
+        assert_eq!(source.archive_size, archive_path.metadata().unwrap().len());
+        assert!(
+            paths
+                .store_dir
+                .join(&imported.id)
+                .join(&imported.version_id)
+                .join("archive/pc/mod/fixture.archive")
+                .is_file()
+        );
+
+        let prepared = prepare_inner(&paths, &database, "1091500").unwrap();
+        assert!(prepared.baseline_created);
+        assert_eq!(prepared.baseline_file_count, 1);
+        assert_eq!(prepared.entry_count, 1);
+        assert!(Path::new(&prepared.manifest_path).is_file());
+        let session_output = paths.outputs_dir.join("fixture-session");
+        fs::create_dir(&session_output).unwrap();
+        database
+            .create_session(
+                "fixture-session",
+                "1091500",
+                &prepared.generation_id,
+                "fixture-token",
+                &game_path,
+                &session_output,
+            )
+            .unwrap();
+        database
+            .set_session_worker("fixture-session", 1234)
+            .unwrap();
+        let mounted = database.mark_session_mounted("fixture-session").unwrap();
+        assert_eq!(mounted.state, "mounted");
+        assert_eq!(mounted.worker_pid, Some(1234));
+        assert!(prepare_inner(&paths, &database, "1091500").is_err());
+        database
+            .request_launch("fixture-session", "launch-token")
+            .unwrap();
+        assert_eq!(
+            database.claim_launch("fixture-session").unwrap(),
+            "launch-token"
+        );
+        assert!(database.claim_launch("fixture-session").is_err());
+        let reopened = Database::open(&paths.database).unwrap();
+        assert_eq!(
+            reopened
+                .launch_record("fixture-session")
+                .unwrap()
+                .unwrap()
+                .1,
+            "claimed"
+        );
+        assert_eq!(
+            database.active_session("1091500").unwrap().unwrap().id,
+            "fixture-session"
+        );
+        database.mark_session_draining("fixture-session").unwrap();
+        assert_eq!(
+            database
+                .mark_session_unmounted("fixture-session")
+                .unwrap()
+                .state,
+            "unmounted"
+        );
+        assert_eq!(
+            fs::read(game_path.join("base.bin")).unwrap(),
+            b"original game content"
+        );
+        let fixture_discovery = GameInstallation {
+            app_id: "1091500".into(),
+            name: "Cyberpunk 2077".into(),
+            platform: "steam".into(),
+            install_path: game_path.clone(),
+            build_id: "42".into(),
+            runtime: Some("Proton Test".into()),
+            state: GameState::Found,
+        };
+        let (verified_entries, checks) = verify_generation_against(
+            &paths,
+            &database,
+            &prepared.generation_id,
+            "1091500",
+            &fixture_discovery,
+        )
+        .unwrap();
+        assert_eq!(verified_entries, 1);
+        assert_eq!(checks.len(), 5);
+
+        database.set_mod_enabled(&imported.id, false).unwrap();
+        let prepared_again = prepare_inner(&paths, &database, "1091500").unwrap();
+        assert!(!prepared_again.baseline_created);
+        assert_eq!(prepared_again.baseline_id, prepared.baseline_id);
+        assert_eq!(prepared_again.entry_count, 0);
+        let stored = database.latest_baseline("1091500").unwrap().unwrap();
+        let mut stale =
+            lgm_core::baseline::ObservedBaseline::read(Path::new(&stored.manifest_path)).unwrap();
+        stale.root_inode = stale.root_inode.wrapping_add(1);
+        stale
+            .write_atomic(Path::new(&stored.manifest_path))
+            .unwrap();
+        let refreshed = prepare_inner(&paths, &database, "1091500").unwrap();
+        assert!(refreshed.baseline_created);
+        assert_ne!(refreshed.baseline_id, prepared.baseline_id);
+        assert!(
+            paths
+                .archives_dir
+                .join(format!("{}.zip", preview.sha256))
+                .is_file()
+        );
+        assert!(
+            !temp
+                .path()
+                .join("game/archive/pc/mod/fixture.archive")
+                .exists()
+        );
+    }
+}

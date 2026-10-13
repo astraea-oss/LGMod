@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+desktop_dir="$repo_root/apps/desktop"
+
+if ! command -v npm >/dev/null 2>&1; then
+  echo "LGMod needs Node.js and npm to run the development frontend." >&2
+  exit 1
+fi
+
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "LGMod needs the Rust toolchain (cargo) to build the desktop shell." >&2
+  exit 1
+fi
+
+# WebKitGTK can fail its first surface allocation on some Wayland compositors.
+# XWayland is a reliable development fallback and disabling DMA-BUF avoids the
+# corresponding GBM allocation failure on hybrid/virtual GPUs.
+if [[ "${XDG_SESSION_TYPE:-}" == "wayland" ]]; then
+  export GDK_BACKEND="${GDK_BACKEND:-x11}"
+  export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
+fi
+
+cd "$desktop_dir"
+
+if [[ ! -d node_modules ]]; then
+  echo "Installing LGMod frontend dependencies…"
+  npm install
+fi
+
+exec npm run desktop

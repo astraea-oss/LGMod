@@ -1,0 +1,27 @@
+[workspace]
+members = [
+    "crates/lgm-core",
+    "crates/lgm-proto",
+    "crates/lgmd",
+    "crates/lgm",
+    "crates/lgmfs",
+    "apps/desktop/src-tauri",
+    "spikes/m0a-fuse",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/astraea-oss/LGMod"
+rust-version = "1.85"
+
+[workspace.dependencies]
+anyhow = "1.0"
+fs2 = "0.4"
+libc = "0.2"
+prost = "0.13"
+serde = { version = "1.0", features = ["derive"] }
+tokio = { version = "1.44", features = ["macros", "net", "process", "rt-multi-thread", "signal", "time"] }
+tonic = "0.12"
+tower = { version = "0.5", features = ["util"] }

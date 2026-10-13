@@ -1,0 +1,17 @@
+[package]
+name = "lgm-proto"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hyper-util = { version = "0.1", features = ["tokio"] }
+prost.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tower.workspace = true
+
+[build-dependencies]
+tonic-build = "0.12"
