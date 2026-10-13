@@ -91,6 +91,9 @@ enum Command {
     ResetSettings { owner: String },
     /// Activate the gameplay projection and ask Steam to start Cyberpunk.
     Launch {
+        /// Validate REDmod deployment and cleanup without starting the game.
+        #[arg(long)]
+        deployment_only: bool,
         #[arg(long)]
         diagnostics: bool,
     },
@@ -521,16 +524,21 @@ async fn main() -> Result<()> {
                 .activate(ActivateRequest {
                     game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
                     diagnostic_logging: false,
+                    deployment_only: false,
                 })
                 .await?
                 .into_inner();
             print_session(&session);
         }
-        Command::Launch { diagnostics } => {
+        Command::Launch {
+            diagnostics,
+            deployment_only,
+        } => {
             let session = client
                 .launch(ActivateRequest {
                     game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
                     diagnostic_logging: diagnostics,
+                    deployment_only,
                 })
                 .await?
                 .into_inner();
@@ -559,6 +567,13 @@ async fn main() -> Result<()> {
                 .await?
                 .into_inner();
             if ticket.redmod_build {
+                // The Steam hook must not pin the build mount while lgmd
+                // replaces it. Only submitted children get the game cwd.
+                std::env::set_current_dir(
+                    Path::new(&ticket.registration_path)
+                        .parent()
+                        .context("registration directory missing")?,
+                )?;
                 use std::os::unix::fs::OpenOptionsExt;
                 let lock = std::fs::OpenOptions::new()
                     .read(true)
@@ -601,6 +616,7 @@ async fn main() -> Result<()> {
                         .join("redmod-process.json");
                     let probe = PathBuf::from(&ticket.visibility_probe);
                     let log = log_path.clone();
+                    let tool_cwd = PathBuf::from(&ticket.game_root);
                     let code = tokio::task::spawn_blocking(move || -> Result<i32> {
                         use std::os::unix::fs::OpenOptionsExt;
                         let file = std::fs::OpenOptions::new()
@@ -615,6 +631,7 @@ async fn main() -> Result<()> {
                             probe,
                             &deploy,
                             file,
+                            &tool_cwd,
                         );
                         let code = match outcome {
                             Ok(code) => code,
@@ -645,6 +662,17 @@ async fn main() -> Result<()> {
                 }
                 drop(lock);
             }
+            if ticket.deployment_only {
+                client
+                    .deactivate(DeactivateRequest {
+                        session_id: ticket.session_id.clone(),
+                    })
+                    .await?;
+                println!(
+                    "REDmod deployment verified and projection unmounted; game was not launched."
+                );
+                return Ok(());
+            }
             let command = if ticket.modded {
                 lgm_core::redmod::gameplay_command(&command, Path::new(&ticket.game_root))?
             } else {
@@ -673,7 +701,7 @@ async fn main() -> Result<()> {
                         ],
                     );
                 }
-                lgmfs::launch::launch_and_monitor(
+                lgmfs::launch::launch_and_monitor_in(
                     Path::new(&ticket.registration_path),
                     ticket.session_id,
                     ticket.token,
@@ -681,6 +709,7 @@ async fn main() -> Result<()> {
                     Some(PathBuf::from(ticket.visibility_probe)),
                     Duration::from_secs(120),
                     &wrapped,
+                    ticket.modded.then(|| Path::new(&ticket.game_root)),
                 )
             })
             .await?;

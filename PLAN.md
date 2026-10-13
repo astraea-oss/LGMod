@@ -602,9 +602,10 @@ Cache management is exposed as `lgm cache status|gc`, with `--dry-run` support.
   not deferred polish. The tested loadout now passes framework startup, CET
   persistence and Virtual Atelier gameplay; see the
   [2026-10-13 checkpoint](docs/m2/reliability-2026-10-13.md). M2 remains
-  incomplete: real REDmod deployment acceptance, expanded recovery/update injection and
+  incomplete: in-game REDmod behaviour, expanded recovery/update injection and
   real-game settings/loadout-change acceptance still require evidence.
-  The two-phase REDmod implementation and fixture results are recorded in
+  The two-phase REDmod implementation, fixture results and successful real
+  deployment/cache-reuse checks (without starting the game) are recorded in
   [`docs/m2/redmod.md`](docs/m2/redmod.md); this is not a real-game acceptance claim.
 - **M3 — Nexus**: Nexus API v3 integration, secret-service-backed
   authentication, free-user `nxm://` browser handoff, Premium direct downloads,

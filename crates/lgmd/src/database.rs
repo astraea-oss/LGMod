@@ -902,11 +902,17 @@ impl Database {
         Ok(())
     }
 
-    pub fn set_redmod_generation(&self, id: &str, generation: &str, output: &Path) -> Result<()> {
+    pub fn set_redmod_generation(
+        &self,
+        id: &str,
+        generation: &str,
+        output: &Path,
+        mount_root: &Path,
+    ) -> Result<()> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
         transaction.execute("UPDATE projection_generations SET state='retired' WHERE id=(SELECT generation_id FROM sessions WHERE id=?1) AND state='active'", [id])?;
-        let changed = transaction.execute("UPDATE sessions SET generation_id=?2,output_root=?3,worker_pid=NULL WHERE id=?1 AND state='preparing'", params![id,generation,output.to_string_lossy()])?;
+        let changed = transaction.execute("UPDATE sessions SET generation_id=?2,output_root=?3,mount_root=?4,worker_pid=NULL WHERE id=?1 AND state='preparing'", params![id,generation,output.to_string_lossy(),mount_root.to_string_lossy()])?;
         if changed != 1 {
             bail!("REDmod transition state changed");
         }

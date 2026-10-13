@@ -51,15 +51,43 @@ fn main() -> Result<()> {
         ProjectionGeneration::read_verified(&arguments.generation, &arguments.generation_sha256)?;
     let game_root = generation.base_root.canonicalize()?;
     let mountpoint = arguments.mountpoint.canonicalize()?;
-    if !mountpoint.starts_with(&game_root) {
+    let private_build = arguments.redmod_build && mountpoint != game_root;
+    if private_build {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let policy_dir = arguments
+            .policy
+            .as_ref()
+            .context("private build requires policy")?
+            .parent()
+            .context("policy parent missing")?
+            .canonicalize()?;
+        let metadata = mountpoint.symlink_metadata()?;
+        if mountpoint.parent() != Some(policy_dir.as_path())
+            || mountpoint
+                .file_name()
+                .is_none_or(|name| name != "redmod-view")
+            || !metadata.is_dir()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.permissions().mode() & 0o077 != 0
+            || identity_for(&game_root)?.is_some()
+        {
+            bail!(
+                "private REDmod mount must be an owned session-local view of an unmounted game root"
+            );
+        }
+    } else if !mountpoint.starts_with(&game_root) {
         bail!("mountpoint is outside the generation game root");
     }
     if identity_for(&mountpoint)?.is_some() {
         bail!("refusing to stack a mount on {}", mountpoint.display());
     }
-    let mount_prefix = mountpoint
-        .strip_prefix(&game_root)
-        .context("mountpoint is outside game root")?;
+    let mount_prefix = if private_build {
+        std::path::Path::new("")
+    } else {
+        mountpoint
+            .strip_prefix(&game_root)
+            .context("mountpoint is outside game root")?
+    };
     let store_root = arguments.store_root.canonicalize()?;
     generation.verify_sources_beneath(&store_root)?;
     let policy = arguments
@@ -138,7 +166,11 @@ fn main() -> Result<()> {
         version: MANIFEST_VERSION,
         session_id: arguments.session_id.clone(),
         mount_token: arguments.mount_token.clone(),
-        base_root: mountpoint.clone(),
+        base_root: if private_build {
+            game_root.clone()
+        } else {
+            mountpoint.clone()
+        },
         mod_root: store_root,
         output_root: arguments.output_root,
         entries,
@@ -150,7 +182,11 @@ fn main() -> Result<()> {
     reservations.acquire(
         &arguments.session_id,
         &arguments.mount_token,
-        std::slice::from_ref(&mountpoint),
+        std::slice::from_ref(if arguments.redmod_build {
+            &game_root
+        } else {
+            &mountpoint
+        }),
     )?;
     let projection = match ProjectionFs::new(manifest) {
         Ok(projection) => projection,

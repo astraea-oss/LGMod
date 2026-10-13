@@ -122,6 +122,29 @@ pub fn launch_and_monitor(
     timeout: Duration,
     command: &[OsString],
 ) -> Result<()> {
+    launch_and_monitor_in(
+        registration_path,
+        session_id,
+        token,
+        expected_executable,
+        visibility_probe,
+        timeout,
+        command,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launch_and_monitor_in(
+    registration_path: &Path,
+    session_id: String,
+    token: String,
+    expected_executable: String,
+    visibility_probe: Option<PathBuf>,
+    timeout: Duration,
+    command: &[OsString],
+    working_directory: Option<&Path>,
+) -> Result<()> {
     if visibility_probe
         .as_ref()
         .is_some_and(|path| !path.is_absolute())
@@ -149,10 +172,14 @@ pub fn launch_and_monitor(
     };
     registration.write_atomic(registration_path)?;
 
-    let child = Command::new(&command[0])
+    let mut submission = Command::new(&command[0]);
+    submission
         .args(&command[1..])
-        .env(SESSION_TOKEN_ENV, &registration.token)
-        .spawn();
+        .env(SESSION_TOKEN_ENV, &registration.token);
+    if let Some(directory) = working_directory {
+        submission.current_dir(directory);
+    }
+    let child = submission.spawn();
     let mut child = match child {
         Ok(child) => child,
         Err(error) => {
@@ -189,6 +216,7 @@ pub fn launch_tool_and_monitor(
     visibility_probe: PathBuf,
     command: &[OsString],
     log: std::fs::File,
+    working_directory: &Path,
 ) -> Result<i32> {
     if command.is_empty() || !visibility_probe.is_absolute() {
         bail!("invalid REDmod launch command/probe");
@@ -208,6 +236,7 @@ pub fn launch_tool_and_monitor(
     registration.write_atomic(registration_path)?;
     let mut child = Command::new(&command[0])
         .args(&command[1..])
+        .current_dir(working_directory)
         .env(SESSION_TOKEN_ENV, &registration.token)
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)

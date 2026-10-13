@@ -61,7 +61,10 @@ by isolated integration fixtures; the expanded real-game recovery test remains.
 
 REDmod now has a two-phase build-to-gameplay path with private captured output,
 runtime/input-bound artifact caching and retained deployment diagnostics.
-Fixture verification passes; real REDmod tool/mod acceptance is still pending.
+Fixture verification and real InfiniteWeight deployment/cache reuse pass;
+in-game REDmod behaviour is still pending. Deployment-only checks validate the
+real Steam/Proton build and cleanup without starting the game:
+`target/debug/lgm launch --deployment-only`.
 `target/debug/lgm redmod-status` checks the DLC tool without executing it.
 See [REDmod testing and boundaries](docs/m2/redmod.md). Ordinary archive/framework
 mods continue using their existing launch path without deployment.

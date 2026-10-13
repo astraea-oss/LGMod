@@ -587,6 +587,7 @@ async fn activate_mods() -> Result<SessionSummary, String> {
     let mut client = connect_or_start(&paths).await?;
     let session = client
         .activate(ActivateRequest {
+            deployment_only: false,
             game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
             diagnostic_logging: false,
         })
@@ -602,6 +603,7 @@ async fn launch_modded(diagnostic_logging: bool) -> Result<SessionSummary, Strin
     let mut client = connect_or_start(&paths).await?;
     let session = client
         .launch(ActivateRequest {
+            deployment_only: false,
             game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
             diagnostic_logging,
         })

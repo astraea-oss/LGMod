@@ -47,6 +47,7 @@ message LaunchTicket {
   string game_root = 8;
   repeated string redmod_order = 9;
   bool modded = 10;
+  bool deployment_only = 11;
 }
 message ClaimLaunchRequest { string game_app_id = 1; string runtime_identity = 2; }
 message CompleteRedmodBuildRequest { string session_id = 1; string token = 2; int32 exit_code = 3; }
@@ -167,6 +168,7 @@ message SessionRequest {
 message ActivateRequest {
   string game_app_id = 1;
   bool diagnostic_logging = 2;
+  bool deployment_only = 3;
 }
 
 message DeactivateRequest {

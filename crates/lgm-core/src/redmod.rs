@@ -180,9 +180,10 @@ pub fn deploy_command(
     let mut result = command[..game_index(command)?].to_vec();
     result.push(tool.as_os_str().into());
     result.push("deploy".into());
+    result.push("-root".into());
     result.push(
         format!(
-            "-root=Z:{}",
+            "Z:{}",
             root.to_str()
                 .context("game path is not UTF-8")?
                 .replace('/', "\\")
@@ -190,8 +191,27 @@ pub fn deploy_command(
         .into(),
     );
     result.push("-force".into());
+    // REDmod otherwise looks for ../metadata.json relative to cwd, which is
+    // intentionally the projected root rather than the tool's bin directory.
+    let schema = tool
+        .parent()
+        .and_then(Path::parent)
+        .context("REDmod tool directory missing")?
+        .join("metadata.json");
+    result.push("-rttiSchemaPath".into());
+    result.push(
+        format!(
+            "Z:{}",
+            schema
+                .to_str()
+                .context("REDmod schema path is not UTF-8")?
+                .replace('/', "\\")
+        )
+        .into(),
+    );
     for name in order {
-        result.push(format!("-mod={name}").into());
+        result.push("-mod".into());
+        result.push(name.into());
     }
     Ok(result)
 }
@@ -234,7 +254,7 @@ impl BuildIdentity {
         }
         hashes.sort();
         Ok(Self {
-            recipe: 2,
+            recipe: 4,
             game_build: generation.game_build_id.clone(),
             baseline: generation.baseline_identity_sha256.clone(),
             tool_hash: hash_file(&tool)?,
@@ -275,6 +295,8 @@ pub struct BuildSession {
     pub identity: Option<BuildIdentity>,
     #[serde(default)]
     pub cache_reused: bool,
+    #[serde(default)]
+    pub deployment_only: bool,
 }
 pub fn artifact_path(path: &Path) -> bool {
     path.components()
@@ -303,7 +325,13 @@ pub fn deployment_error(text: &str, runtime_log: bool) -> Option<&str> {
             && lower.contains("cannot be preloaded (wrong elf class: elfclass")
             && lower.ends_with("): ignored.");
         !overlay_warning
-            && (lower.contains("error:") || lower.contains("[error]") || lower.contains("[fatal]"))
+            && (lower.contains("error:")
+                || lower.contains("[error]")
+                || lower.contains("[fatal]")
+                || !runtime_log
+                    && (lower.contains("no root specified")
+                        || lower.contains("invalid root path found")
+                        || lower.contains("no mods found")))
     })
 }
 
@@ -619,8 +647,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&deploy[..5], &command[..5]);
-        assert!(deploy.iter().any(|arg| arg == "-root=Z:\\game with spaces"));
-        assert!(deploy.iter().any(|arg| arg == "-mod=mod one"));
+        assert!(
+            deploy
+                .windows(2)
+                .any(|args| args == ["-root", "Z:\\game with spaces"])
+        );
+        assert!(deploy.windows(2).any(|args| args == ["-mod", "mod one"]));
+        assert!(
+            deploy
+                .windows(2)
+                .any(|args| args == ["-rttiSchemaPath", "Z:\\game\\tools\\redmod\\metadata.json"])
+        );
         assert!(!deploy.iter().any(|arg| arg == "--launcher-skip"));
         assert!(
             deploy_command(
@@ -672,7 +709,7 @@ mod tests {
         assert!(
             deploy_command(
                 &launcher,
-                Path::new("/tool"),
+                Path::new("/tool/redmod/bin/redMod.exe"),
                 temp.path(),
                 &["fixture".into()]
             )
@@ -776,6 +813,13 @@ mod tests {
         }
         let temp = tempfile::TempDir::new().unwrap();
         let log = temp.path().join("REDmodLog.txt");
+        for failure in [
+            "No root specified, using default root path.",
+            "Invalid root path found: S:\\!",
+            "No mods found, no deployment is needed!",
+        ] {
+            assert!(deployment_error(failure, false).is_some());
+        }
         fs::write(&log, b"ERROR: unable to compile scripts\n").unwrap();
         assert!(check_deployment_log(&log, false).is_err());
         fs::write(&log, b"deployment successful\n").unwrap();

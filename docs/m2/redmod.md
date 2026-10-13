@@ -1,13 +1,16 @@
 # REDmod two-phase implementation — controlled-test checkpoint
 
 The DLC executable is now installed and detected. Two-phase orchestration is
-implemented and verified with isolated production FUSE fixtures. The installed
-Windows tool has **not yet been executed against a real REDmod loadout**, and
-successful REDmod gameplay remains an acceptance gate. M2 is not complete.
+implemented and verified with isolated production FUSE fixtures and a real
+Steam/GE-Proton11-7 deployment of InfiniteWeight. Fresh compilation, validated
+cache reuse, final gameplay projection construction and regular cleanup pass
+without launching Cyberpunk. In-game REDmod behaviour remains an acceptance
+gate. M2 is not complete.
 
 ## User flow
 
-1. Import a REDmod-format ZIP/7z with `mods/<folder>/info.json` and its payloads.
+1. Import a REDmod-format ZIP/7z/RAR with `mods/<folder>/info.json` and its payloads
+   (standalone `<folder>/info.json` packages are also recognized).
    Existing CET, ArchiveXL and legacy `archive/pc/mod` packages are not REDmods
    and do not trigger deployment.
 2. Prepare normally. Inputs and REDmod order are frozen into the immutable
@@ -17,7 +20,7 @@ successful REDmod gameplay remains an acceptance gate. M2 is not complete.
 4. If needed, the wrapper replaces only the Cyberpunk executable/arguments in
    Steam's command with REDmod's deploy command. The selected Steam Runtime,
    Proton, prefix and inherited environment remain in use. The installed tool's
-   usage strings indicate repeated `-mod=<folder>` arguments and `-force`.
+   installed tool accepts repeated `-mod`/folder argument pairs and `-force`.
    [CDPR's older documentation](https://cdn-l-cyberpunk.cdprojektred.com/REDmod-docs.pdf)
    describes deployment and the gameplay `-modded` flag, but shows older
    comma-separated mod argument syntax.
@@ -102,6 +105,24 @@ exits, filesystem denials and incomplete artifacts still block gameplay.
 The previous attempt did not launch Cyberpunk. A real successful deployment
 and in-game effect remain to be confirmed.
 
+Recipe 4 passes `-root` and `-mod` values as separate arguments, including paths
+and folder names with spaces. Compilation mounts the full game view at the
+owned session-local `redmod-view`, while reserving the real game root. Steam
+launch parents can retain their game cwd without pinning the private build
+mount. After regular unmount and validated publication, the session atomically
+records the final generation/output/game mount root before starting its gameplay
+worker. The wrapper's cwd stays outside both mounts; only child submissions get
+an explicit projected cwd. No lazy/forced unmount is used.
+The compiler's `-rttiSchemaPath` is bound explicitly to the installed
+`tools/redmod/metadata.json`, already covered by the tool-data identity, instead
+of relying on its cwd-relative default. Missing-root, invalid-root and no-mods
+messages now block publication even if the tool reports a zero exit status.
+
+`lgm launch --deployment-only` exercises the actual Steam/Proton deployment,
+artifact validation, gameplay projection construction and normal cleanup without
+launching Cyberpunk. This is a durable session flag returned on launch tickets,
+not an environment variable or temporary change to Steam launch options.
+
 The wrapper holds a session build lock. Deactivation/recovery checks the lock,
 tagged tools and PID/start-time producer identities before unmounting. A daemon
 restart or transition failure therefore cannot treat a wrapper exit as proof
@@ -110,10 +131,31 @@ that writers have stopped. Interrupted setup remains fail-closed and recoverable
 The UI shows deployment before gameplay and distinguishes fresh versus reused
 artifacts in the report. Tool logs retain a redacted head/tail payload of roughly
 1 MiB after execution; live logs can grow. Reports include bounded tool excerpts,
-build identity/order and filesystem failures. API 6 prevents older clients from
-mistaking a build ticket for a gameplay ticket.
+build identity/order and filesystem failures. API 7 prevents older clients from
+misinterpreting build or deployment-only tickets.
 
 ## Validation and next gate
+
+### Real deployment-only evidence — 2026-10-13
+
+Using the installed game build 20383525, REDmod DLC and Steam-selected
+GE-Proton11-7 with InfiniteWeight v2.3 plus the existing framework loadout:
+
+- `41018a53-e91c-4596-b97a-032fb3ff9dab`: fresh five-stage deployment succeeded;
+  five derived artifacts validated, gameplay view mounted and regularly
+  unmounted; zero filesystem failures and no game process.
+- `c6d6c0ad-b440-47c9-9c43-ccf962453db4`: validated cache reused, gameplay view
+  mounted and regularly unmounted; zero filesystem failures and no game process.
+- Cached preparation reused the existing observed baseline; no full game hash
+  rescan was performed. The final derived generation passes the same manifest,
+  registry, source-integrity, baseline and installation gate used by activation.
+
+The compiler's nonfatal opcode/control-flow warnings remain in the captured
+native log. Successful deployment and complete hashed output do not prove the
+semantic behaviour of compiled scripts; inventory weight and ordinary framework
+behaviour still need the user's in-game test.
+
+### Isolated regression coverage
 
 Fixtures verify argv replacement without shell interpolation, runtime/tool/input
 identity changes, artifact completeness/tampering, exact capture boundaries,
@@ -123,7 +165,7 @@ They simulate compiler output and do **not** validate actual Windows deployment.
 
 Run the isolated checks with `./scripts/m2-redmod-check`. Workspace tests,
 live production-worker fixtures, frontend build and warnings-as-errors lint
-also passed at this checkpoint. No real game/tool deployment, runtime install,
+also passed at the initial fixture checkpoint. No real game/tool deployment, runtime install,
 Steam configuration change, enabled-loadout change or full game rescan was
 performed during implementation.
 

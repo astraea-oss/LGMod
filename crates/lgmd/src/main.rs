@@ -595,6 +595,7 @@ impl Lgmd for DaemonService {
         let request = request.into_inner();
         let app_id = request.game_app_id;
         let diagnostic_logging = request.diagnostic_logging;
+        let deployment_only = request.deployment_only;
         if app_id != lgm_core::steam::CYBERPUNK_APP_ID {
             return Err(Status::invalid_argument("unsupported game"));
         }
@@ -602,6 +603,15 @@ impl Lgmd for DaemonService {
         let database = self.database.clone();
         let session = tokio::task::spawn_blocking(move || -> Result<_> {
             let session = activate_inner(&paths, &database, &app_id, true)?;
+            if deployment_only {
+                let path = paths.sessions_dir.join(&session.id).join("redmod.json");
+                let Some(mut record) = read_redmod_build(&path)? else {
+                    deactivate_inner(&paths, &database, &session.id)?;
+                    bail!("deployment-only mode requires an enabled REDmod package");
+                };
+                record.deployment_only = true;
+                lgm_core::session_report::write_atomic(&path, &record)?;
+            }
             if diagnostic_logging {
                 let directory = paths.sessions_dir.join(&session.id).join("proton");
                 fs::create_dir(&directory)?;
@@ -669,8 +679,7 @@ impl Lgmd for DaemonService {
             .entries
             .first()
             .ok_or_else(|| Status::failed_precondition("generation contains no mod files"))?;
-        let visibility_probe =
-            Path::new(&generation.baseline.install_path).join(&entry.destination);
+        let visibility_probe = Path::new(&session.mount_root).join(&entry.destination);
         let build_path = self
             .paths
             .sessions_dir
@@ -708,13 +717,18 @@ impl Lgmd for DaemonService {
             } else {
                 String::new()
             },
-            game_root: generation.baseline.install_path.clone(),
+            game_root: if build.is_some() {
+                session.mount_root.clone()
+            } else {
+                generation.baseline.install_path.clone()
+            },
             redmod_order: build
                 .as_ref()
                 .and_then(|b| b.identity.as_ref())
                 .map(|id| id.order.clone())
                 .unwrap_or_default(),
             modded: build.is_some(),
+            deployment_only: build.as_ref().is_some_and(|record| record.deployment_only),
             proton_log_dir: {
                 let directory = self.paths.sessions_dir.join(&session.id).join("proton");
                 if directory.is_dir() {
@@ -947,6 +961,11 @@ fn activate_inner(
     fs::create_dir(&session_root)?;
     fs::set_permissions(&session_root, fs::Permissions::from_mode(0o700))?;
     if redmod_build {
+        // Steam's launch parents may retain cwd handles inside the real game
+        // root. Compile in a private view that can be regularly unmounted.
+        mount_root = session_root.join("redmod-view");
+        fs::create_dir(&mount_root)?;
+        fs::set_permissions(&mount_root, fs::Permissions::from_mode(0o700))?;
         lgm_core::session_report::write_atomic(
             &session_root.join("redmod.json"),
             &lgm_core::redmod::BuildSession {
@@ -954,6 +973,7 @@ fn activate_inner(
                 input_generation: generation.id.clone(),
                 identity: None,
                 cache_reused: false,
+                deployment_only: false,
             },
         )?;
     }
@@ -1138,11 +1158,14 @@ fn redmod_ticket(
         session_id: session.id.clone(),
         token: token.into(),
         registration_path: directory.join("launch.json").display().to_string(),
-        visibility_probe: generation
-            .base_root
-            .join(&probe.destination)
-            .display()
-            .to_string(),
+        visibility_probe: if building {
+            PathBuf::from(&session.mount_root)
+        } else {
+            generation.base_root.clone()
+        }
+        .join(&probe.destination)
+        .display()
+        .to_string(),
         proton_log_dir: if directory.join("proton").is_dir() {
             directory.join("proton").display().to_string()
         } else {
@@ -1153,9 +1176,15 @@ fn redmod_ticket(
             .context("REDmod tool missing")?
             .display()
             .to_string(),
-        game_root: generation.base_root.display().to_string(),
+        game_root: if building {
+            session.mount_root.clone()
+        } else {
+            generation.base_root.display().to_string()
+        },
         redmod_order: lgm_core::redmod::order(generation)?,
         modded: true,
+        deployment_only: read_redmod_build(&directory.join("redmod.json"))?
+            .is_some_and(|record| record.deployment_only),
     })
 }
 
@@ -1291,7 +1320,6 @@ fn complete_redmod_inner(
             .iter()
             .find(|e| e.destination.starts_with("mods/") && e.destination != "mods/mods.json")
             .context("REDmod owner missing")?
-            .mod_id
             .clone();
         let mut final_generation = input.clone();
         final_generation.id = Uuid::new_v4().to_string();
@@ -1306,8 +1334,11 @@ fn complete_redmod_inner(
             final_generation.entries.push(ProjectionGenerationEntry {
                 destination,
                 source: cache.join(&artifact.path),
-                mod_id: owner.clone(),
-                mod_name: "REDmod derived output (see build identity)".into(),
+                mod_id: owner.mod_id.clone(),
+                // Display name must match the registry owner. Provenance is
+                // the _redmod source plus the retained build identity, not a
+                // synthetic name that breaks the next verification gate.
+                mod_name: owner.mod_name.clone(),
                 content_sha256: artifact.sha256,
                 size: artifact.size,
             });
@@ -1347,7 +1378,16 @@ fn complete_redmod_inner(
             }
         }
         lgm_core::session_report::write_atomic(&directory.join("policy.json"), &policy)?;
-        database.set_redmod_generation(&session.id, &final_generation.id, &output)?;
+        let gameplay_root = final_generation.base_root.canonicalize()?;
+        if lgmfs::mountinfo::identity_for(&gameplay_root)?.is_some() {
+            bail!("game root became mounted during REDmod compilation; refusing to stack mounts");
+        }
+        database.set_redmod_generation(
+            &session.id,
+            &final_generation.id,
+            &output,
+            &gameplay_root,
+        )?;
         record.phase = "gameplay".into();
         record.cache_reused = request.exit_code == -2;
         lgm_core::session_report::write_atomic(&directory.join("redmod.json"), &record)?;
@@ -1360,7 +1400,7 @@ fn complete_redmod_inner(
             .arg("--generation-sha256")
             .arg(&hash)
             .arg("--mountpoint")
-            .arg(&session.mount_root)
+            .arg(&gameplay_root)
             .arg("--store-root")
             .arg(&paths.store_dir)
             .arg("--output-root")
@@ -1382,12 +1422,8 @@ fn complete_redmod_inner(
         database.set_session_worker(&session.id, worker.id())?;
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
-            if lgmfs::mountinfo::verify_lgm_mount(
-                Path::new(&session.mount_root),
-                &session.id,
-                &session.mount_token,
-            )
-            .is_ok()
+            if lgmfs::mountinfo::verify_lgm_mount(&gameplay_root, &session.id, &session.mount_token)
+                .is_ok()
             {
                 break;
             }
@@ -1402,6 +1438,9 @@ fn complete_redmod_inner(
             std::thread::sleep(Duration::from_millis(25));
         }
         let session = database.mark_session_mounted(&session.id)?;
+        if record.deployment_only {
+            database.set_launch_state(&session.id, "finished")?;
+        }
         redmod_ticket(paths, &session, &final_generation, &token, false)
     })();
     if let Err(error) = &result {
@@ -1515,7 +1554,13 @@ fn deactivate_inner(
             let generation = database
                 .generation(&session.generation_id)?
                 .context("session generation is missing")?;
-            let prefix = mount_root.strip_prefix(Path::new(&generation.baseline.install_path))?;
+            let build =
+                read_redmod_build(&paths.sessions_dir.join(&session.id).join("redmod.json"))?;
+            let prefix = if build.is_some_and(|record| record.phase != "gameplay") {
+                Path::new("")
+            } else {
+                mount_root.strip_prefix(Path::new(&generation.baseline.install_path))?
+            };
             let report = paths.sessions_dir.join(&session.id).join("output.json");
             if !report.exists() {
                 let directory = paths.sessions_dir.join(&session.id);
@@ -1524,6 +1569,13 @@ fn deactivate_inner(
                     if let Some(error) = &session.error {
                         health.summary =
                             format!("Session recovered; settings were not published: {error}");
+                    }
+                    if health
+                        .redmod
+                        .as_ref()
+                        .is_some_and(|record| record.deployment_only && record.phase == "gameplay")
+                    {
+                        health.summary = "REDmod deployment verified; game was not launched".into();
                     }
                     let policy: lgm_core::policy::WritePolicy =
                         serde_json::from_reader(File::open(directory.join("policy.json"))?)?;
@@ -2395,6 +2447,14 @@ mod tests {
             let directory = paths.sessions_dir.join(id);
             fs::create_dir(&directory).unwrap();
             fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+            let view = directory.join("redmod-view");
+            fs::create_dir(&view).unwrap();
+            fs::set_permissions(&view, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut steam_parent = ProcessCommand::new("/bin/sleep")
+                .arg("30")
+                .current_dir(&game)
+                .spawn()
+                .unwrap();
             let output = paths.outputs_dir.join(id);
             fs::create_dir(&output).unwrap();
             File::create(directory.join("worker.log")).unwrap();
@@ -2405,6 +2465,7 @@ mod tests {
                     input_generation: input.id.clone(),
                     identity: Some(identity),
                     cache_reused: false,
+                    deployment_only: cache_attempt,
                 },
             )
             .unwrap();
@@ -2414,7 +2475,7 @@ mod tests {
             )
             .unwrap();
             database
-                .create_session(id, "1091500", &input.id, "fixture-token", &game, &output)
+                .create_session(id, "1091500", &input.id, "fixture-token", &view, &output)
                 .unwrap();
             let mut worker = ProcessCommand::new(worker_executable().unwrap())
                 .args([
@@ -2427,7 +2488,7 @@ mod tests {
                 .arg("--generation-sha256")
                 .arg(&stored.manifest_hash)
                 .arg("--mountpoint")
-                .arg(&game)
+                .arg(&view)
                 .arg("--store-root")
                 .arg(&paths.store_dir)
                 .arg("--output-root")
@@ -2444,7 +2505,7 @@ mod tests {
                 .spawn()
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(8);
-            while lgmfs::mountinfo::verify_lgm_mount(&game, id, "fixture-token").is_err() {
+            while lgmfs::mountinfo::verify_lgm_mount(&view, id, "fixture-token").is_err() {
                 assert!(worker.try_wait().unwrap().is_none());
                 assert!(Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(25));
@@ -2467,9 +2528,9 @@ mod tests {
                     .unwrap()
                     .redmod_build
                 );
-                fs::write(game.join("REDmodLog.txt"), b"Deployment successful\n").unwrap();
+                fs::write(view.join("REDmodLog.txt"), b"Deployment successful\n").unwrap();
                 fs::write(
-                    game.join("r6/cache/modded/mods.json"),
+                    view.join("r6/cache/modded/mods.json"),
                     br#"{"mods":["fixture"]}"#,
                 )
                 .unwrap();
@@ -2481,9 +2542,10 @@ mod tests {
                             &directory.join("redmod-process.json"),
                             id.into(),
                             "fixture-launch-token".into(),
-                            game.join("mods/fixture/info.json"),
+                            view.join("mods/fixture/info.json"),
                             &command,
                             File::create(directory.join("redmod-tool.log")).unwrap(),
+                            &view,
                         )
                         .unwrap(),
                         0
@@ -2494,18 +2556,18 @@ mod tests {
             if id == "build-failed" || id == "build-denied" || id == "build-log-error" {
                 if id == "build-log-error" {
                     fs::write(
-                        game.join("REDmodLog.txt"),
+                        view.join("REDmodLog.txt"),
                         b"ERROR: script compilation failed\n",
                     )
                     .unwrap();
                 }
                 if id == "build-denied" {
                     assert!(
-                        fs::write(game.join("original.bin"), b"must not replace base").is_err()
+                        fs::write(view.join("original.bin"), b"must not replace base").is_err()
                     );
                     assert!(
                         fs::write(
-                            game.join("mods/fixture/info.json"),
+                            view.join("mods/fixture/info.json"),
                             b"must not replace input"
                         )
                         .is_err()
@@ -2541,6 +2603,8 @@ mod tests {
                         .all(|file| file.category == "quarantined")
                 );
                 assert!(!game.join("r6").exists());
+                steam_parent.kill().unwrap();
+                steam_parent.wait().unwrap();
                 continue;
             }
             let ticket = complete_redmod_inner(
@@ -2556,6 +2620,7 @@ mod tests {
             worker.wait().unwrap();
             assert!(!ticket.redmod_build);
             assert!(ticket.modded);
+            assert_eq!(ticket.deployment_only, cache_attempt);
             assert!(!game.join("REDmodLog.txt").exists());
             assert_eq!(
                 fs::read(game.join("r6/cache/modded/mods.json")).unwrap(),
@@ -2571,6 +2636,16 @@ mod tests {
             );
             let session = database.session(id).unwrap().unwrap();
             generation_id = session.generation_id.clone();
+            let stored_final = database.generation(&generation_id).unwrap().unwrap();
+            let manifest_final = ProjectionGeneration::read_verified(
+                Path::new(&stored_final.manifest_path),
+                &stored_final.manifest_hash,
+            )
+            .unwrap();
+            assert_eq!(
+                manifest_final.entries, stored_final.entries,
+                "final generation must pass registry verification on the next launch"
+            );
             assert!(
                 read_redmod_build(&directory.join("redmod.json"))
                     .unwrap()
@@ -2580,6 +2655,8 @@ mod tests {
             );
             database.set_launch_state(id, "finished").unwrap();
             deactivate_inner(&paths, &database, id).unwrap();
+            steam_parent.kill().unwrap();
+            steam_parent.wait().unwrap();
             assert!(!game.join("r6").exists());
             assert!(!game.join("mods").exists());
             assert_eq!(fs::read(game.join("original.bin")).unwrap(), b"original");
