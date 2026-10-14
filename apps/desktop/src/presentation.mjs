@@ -2,8 +2,8 @@ export function launchBlocker({ healthy, busy, prepared, settingsBlocked, steamC
   if (!healthy) return "Reconnect the LGMod service before launching.";
   if (busy) return "Wait for the current operation to finish.";
   if (!prepared) return "Prepare the current mod plan first. An unchanged game uses the cached baseline.";
-  if (settingsBlocked) return "Review incompatible retained settings below. Use defaults only for the affected owner.";
-  if (!steamConfigured) return "Complete Steam launch setup below and confirm the command has been added.";
+  if (settingsBlocked) return "Review incompatible retained settings in Overview. Use defaults only for the affected owner.";
+  if (!steamConfigured) return "Add the LGMod wrapper to Steam launch options, then confirm it in Overview.";
   return "";
 }
 
@@ -27,4 +27,23 @@ export function reportView(report) {
   if (report.redmod?.deployment_only && report.redmod.phase === "gameplay" && report.cleanup === "unmounted") return { tone: "ready", title: "REDmod deployment verified", detail: "The game was deliberately not launched.", next: "This confirms deployment and cleanup, not in-game framework health." };
   if (!report.game_started || !report.projection_visible || report.frameworks.some(item => item.state === "unknown")) return { tone: "pending", title: "Not fully confirmed", detail: report.summary, next: "Missing logs or process evidence are not proof of successful mod loading." };
   return { tone: "ready", title: report.cleanup === "unmounted" ? "Session completed and cleaned up" : "Startup checks passed", detail: report.summary, next: "Framework initialization does not guarantee every mod's in-game behaviour." };
+}
+
+export function gameStatus({ integrated, healthy, session, preparing, prepared, settingsBlocked, steamConfigured }) {
+  if (!integrated) return { label: "No integration yet", tone: "idle" };
+  if (!healthy) return { label: "Service offline", tone: "error" };
+  if (session.present) {
+    if (session.state === "recovery_required") return { label: "Recovery needed", tone: "error" };
+    if (session.state === "preparing") return { label: "Preparing", tone: "pending" };
+    if (session.state === "draining") return { label: "Cleaning up", tone: "pending" };
+    if (session.launchState === "redmod-build") return { label: "Compiling REDmod", tone: "pending" };
+    if (session.launchState === "running") return { label: "Running", tone: "ready" };
+    if (["requested", "claimed"].includes(session.launchState)) return { label: "Waiting for Steam", tone: "pending" };
+    return { label: "Projection mounted", tone: "ready" };
+  }
+  if (preparing) return { label: "Preparing", tone: "pending" };
+  if (!prepared) return { label: "Needs prepare", tone: "attention" };
+  if (settingsBlocked) return { label: "Settings need review", tone: "attention" };
+  if (!steamConfigured) return { label: "Steam setup needed", tone: "attention" };
+  return { label: "Ready", tone: "ready" };
 }

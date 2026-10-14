@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { launchBlocker, sessionView, reportView } from "../src/presentation.mjs";
+import { launchBlocker, sessionView, reportView, gameStatus } from "../src/presentation.mjs";
 test("launch gating explains setup, cached preparation and incompatible state", () => {
   const ready = { healthy: true, busy: false, prepared: true, settingsBlocked: false, steamConfigured: true };
   assert.equal(launchBlocker(ready), "");
@@ -22,4 +22,15 @@ test("missing evidence and empty logs cannot turn green", () => {
   const deployed = reportView({ ...report, redmod:{phase:"gameplay",deployment_only:true} });
   assert.equal(deployed.tone, "ready");
   assert.match(deployed.detail, /not launched/);
+});
+test("game status never reports ready before the plan, settings and Steam setup are", () => {
+  const idle = { present: false, state: "", launchState: "" };
+  const ready = { integrated: true, healthy: true, session: idle, preparing: false, prepared: true, settingsBlocked: false, steamConfigured: true };
+  assert.deepEqual(gameStatus(ready), { label: "Ready", tone: "ready" });
+  assert.equal(gameStatus({ ...ready, integrated: false }).tone, "idle");
+  for (const field of ["prepared", "steamConfigured"]) assert.equal(gameStatus({ ...ready, [field]: false }).tone, "attention");
+  assert.equal(gameStatus({ ...ready, settingsBlocked: true }).tone, "attention");
+  assert.equal(gameStatus({ ...ready, healthy: false }).tone, "error");
+  assert.equal(gameStatus({ ...ready, session: { present: true, state: "recovery_required", launchState: "" } }).label, "Recovery needed");
+  assert.equal(gameStatus({ ...ready, session: { present: true, state: "mounted", launchState: "running" } }).label, "Running");
 });
