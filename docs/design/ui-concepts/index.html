@@ -1,0 +1,1153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LGMod · UI concepts</title>
+<link rel="icon" href="brand/favicon-antenna.ico" sizes="any">
+<style>
+:root {
+  --bg: #060807; --bg2: #090c0a; --panel: #0d110f; --panel2: #121815; --hover: #151c18;
+  --line: rgba(160, 200, 175, .09); --line2: rgba(160, 200, 175, .17);
+  --text: #e8eee9; --muted: #8a968f; --dim: #5a655e;
+  --g: #7cf29a; --g2: #4fd377; --gink: #04170b; --gsoft: rgba(124, 242, 154, .09);
+  --amber: #f0c661; --red: #ff7a7a;
+  --sans: "Inter", "Geist", "SF Pro Text", ui-sans-serif, system-ui, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", monospace;
+}
+* { box-sizing: border-box; }
+html { color-scheme: dark; }
+body { margin: 0; background: #030504; color: var(--text); font: 14px/1.45 var(--sans); -webkit-font-smoothing: antialiased; }
+img { display: block; }
+button, input, select { font: inherit; color: inherit; }
+.mono { font-family: var(--mono); }
+.muted { color: var(--muted); } .dim { color: var(--dim); }
+::-webkit-scrollbar { width: 8px; height: 8px; } ::-webkit-scrollbar-thumb { background: #1d2621; border-radius: 8px; } ::-webkit-scrollbar-track { background: transparent; }
+
+/* ---------- Deck chrome ---------- */
+.deck { position: sticky; top: 0; z-index: 50; display: flex; align-items: center; gap: 18px; padding: 10px 22px; background: rgba(3, 5, 4, .86); backdrop-filter: blur(14px); border-bottom: 1px solid var(--line); }
+.deck .id { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: -.02em; }
+.deck .id svg { width: 22px; height: auto; }
+.deck .id span { color: var(--dim); font-weight: 500; }
+.deck nav { display: flex; gap: 2px; margin-left: 12px; flex-wrap: wrap; }
+.deck nav button { height: 30px; padding: 0 12px; border: 0; border-radius: 7px; background: none; color: var(--muted); font-size: 13px; cursor: pointer; }
+.deck nav button:hover { color: var(--text); background: var(--panel); }
+.deck nav button.on { color: var(--gink); background: var(--g); font-weight: 600; }
+.deck nav i { width: 1px; height: 18px; margin: 6px 6px; background: var(--line2); }
+.wrap { max-width: 1380px; margin: 0 auto; padding: 26px 24px 60px; }
+.lay-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin-bottom: 16px; }
+.lay-head h2 { margin: 0; font-size: 22px; letter-spacing: -.02em; }
+.lay-head p { margin: 4px 0 0; color: var(--muted); max-width: 760px; }
+.stage .fwrap { position: relative; max-width: 1280px; margin: 0 auto; }
+.frame { position: absolute; left: 0; top: 0; width: 1280px; height: 800px; transform-origin: 0 0; border-radius: 14px; overflow: hidden; border: 1px solid var(--line2); background: var(--bg); box-shadow: 0 30px 80px rgba(0, 0, 0, .55), 0 0 0 6px rgba(124, 242, 154, .03); }
+.notes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-top: 20px; }
+.notes div { padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg2); }
+.notes b { display: block; margin-bottom: 6px; font-size: 12px; color: var(--g); font-weight: 600; }
+.notes ul { margin: 0; padding-left: 18px; color: var(--muted); font-size: 13px; } .notes li + li { margin-top: 4px; }
+.hint { color: var(--dim); font-size: 12px; margin-top: 10px; }
+
+/* overview */
+.ov-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+.thumb { cursor: pointer; border: 1px solid var(--line); border-radius: 14px; padding: 10px; background: var(--bg2); transition: border-color .15s; }
+.thumb:hover { border-color: rgba(124, 242, 154, .4); }
+.thumb .tf { position: relative; width: 100%; aspect-ratio: 1280/800; overflow: hidden; border-radius: 8px; }
+.thumb .frame { pointer-events: none; box-shadow: none; border-radius: 0; border: 0; }
+.thumb b { display: block; margin: 10px 4px 2px; font-size: 14px; }
+.thumb span { display: block; margin: 0 4px 4px; color: var(--muted); font-size: 12.5px; }
+.panel { border: 1px solid var(--line); border-radius: 14px; background: var(--bg2); padding: 18px 20px; }
+.panel h3 { margin: 0 0 12px; font-size: 15px; letter-spacing: -.01em; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin: 18px 0; }
+.inv { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.inv th { text-align: left; color: var(--dim); font-weight: 500; padding: 6px 10px; border-bottom: 1px solid var(--line2); }
+.inv td { padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.inv td:first-child { font-weight: 600; white-space: nowrap; }
+.inv td code { font-family: var(--mono); font-size: 11.5px; color: var(--g); }
+.before-after { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; font-size: 13px; }
+.before-after > div { padding: 12px 14px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line); }
+.before-after s { color: var(--dim); } .before-after p { margin: 4px 0; }
+.tag { display: inline-block; font-size: 10.5px; font-weight: 600; padding: 1px 7px; border-radius: 5px; background: var(--panel2); color: var(--muted); margin-bottom: 8px; }
+.tag.g { color: var(--gink); background: var(--g); }
+
+/* ---------- Shared app components ---------- */
+.app { height: 100%; position: relative; font-size: 13px; color: var(--text); background: radial-gradient(900px 600px at 100% -10%, rgba(30, 70, 45, .32), transparent 60%), var(--bg); }
+.app h1 { margin: 0; font-size: 19px; font-weight: 650; letter-spacing: -.025em; }
+.ic { flex: none; }
+.btn { height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--line2); background: var(--panel2); color: var(--text); font-size: 12.5px; font-weight: 550; display: inline-flex; align-items: center; justify-content: center; gap: 7px; cursor: pointer; white-space: nowrap; transition: background .12s, border-color .12s; }
+.btn:hover:not([disabled]) { border-color: rgba(124, 242, 154, .35); background: var(--hover); }
+.btn.pri { background: var(--g); color: var(--gink); border-color: transparent; font-weight: 650; }
+.btn.pri:hover:not([disabled]) { background: #96f8ae; }
+.btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
+.btn.ghost:hover:not([disabled]) { color: var(--text); background: var(--hover); border-color: transparent; }
+.btn.danger { color: var(--red); background: transparent; border-color: rgba(255, 122, 122, .22); }
+.btn.icon { width: 32px; padding: 0; }
+.btn.sm { height: 26px; padding: 0 9px; font-size: 12px; border-radius: 7px; } .btn.sm.icon { width: 26px; padding: 0; }
+.btn.lg { height: 40px; padding: 0 18px; font-size: 14px; border-radius: 10px; }
+.btn.xl { height: 46px; padding: 0 24px; font-size: 15px; border-radius: 11px; }
+.btn[disabled] { opacity: .4; cursor: not-allowed; }
+.btn.live { background: rgba(124, 242, 154, .12); color: var(--g); border-color: rgba(124, 242, 154, .3); opacity: 1 !important; }
+.btn.warnb { border-color: rgba(240, 198, 97, .35); color: var(--amber); }
+.split { position: relative; display: inline-flex; }
+.split > .btn:first-child { border-radius: 8px 0 0 8px; }
+.split > .btn.caret { border-radius: 0 8px 8px 0; width: 30px; padding: 0; border-left: 1px solid rgba(4, 23, 11, .28); }
+.split.lg > .btn:first-child { border-radius: 10px 0 0 10px; } .split.lg > .btn.caret { border-radius: 0 10px 10px 0; width: 36px; height: 40px; }
+.split.xl > .btn:first-child { border-radius: 11px 0 0 11px; } .split.xl > .btn.caret { border-radius: 0 11px 11px 0; width: 40px; height: 46px; }
+.split > .btn.caret.dimc:not([disabled]) { opacity: .55; } .split > .btn.caret.dimc:hover:not([disabled]) { opacity: 1; }
+.split.full { display: flex; } .split.full > .btn:first-child { flex: 1; }
+.menu { position: absolute; z-index: 30; top: calc(100% + 6px); right: 0; min-width: 250px; padding: 5px; border-radius: 10px; border: 1px solid var(--line2); background: #0f1512; box-shadow: 0 20px 50px rgba(0, 0, 0, .6); }
+.menu.up { top: auto; bottom: calc(100% + 6px); }
+.menu.left { right: auto; left: 0; }
+.menu a { display: flex; gap: 10px; align-items: flex-start; padding: 8px 9px; border-radius: 7px; cursor: pointer; font-size: 12.5px; color: var(--text); }
+.menu a:hover { background: var(--hover); }
+.menu a .ic { color: var(--muted); margin-top: 1px; }
+.menu a small { display: block; color: var(--dim); font-size: 11px; }
+.menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
+.pill { display: inline-flex; align-items: center; gap: 6px; height: 20px; padding: 0 8px; border-radius: 99px; font-size: 11px; font-weight: 600; white-space: nowrap; background: var(--gsoft); color: var(--g); }
+.pill.warn { background: rgba(240, 198, 97, .1); color: var(--amber); }
+.pill.dim { background: rgba(255, 255, 255, .045); color: var(--muted); }
+.pill.err { background: rgba(255, 122, 122, .1); color: var(--red); }
+.pill.live .dot { animation: pulse 1.2s infinite; }
+.dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
+.pill.ok .dot, .pill.live .dot { box-shadow: 0 0 8px currentColor; }
+@keyframes pulse { 50% { opacity: .3; } }
+.tog { width: 30px; height: 17px; border-radius: 99px; background: #232c27; position: relative; border: 0; cursor: pointer; flex: none; padding: 0; }
+.tog:after { content: ""; position: absolute; left: 2px; top: 2px; width: 13px; height: 13px; border-radius: 50%; background: #75817a; transition: left .15s, background .15s; }
+.tog.on { background: rgba(124, 242, 154, .3); } .tog.on:after { left: 15px; background: var(--g); }
+.tog[disabled] { opacity: .4; cursor: not-allowed; }
+.seg { display: inline-flex; padding: 2px; border-radius: 9px; background: var(--panel); border: 1px solid var(--line); }
+.seg button { height: 26px; padding: 0 10px; border: 0; background: none; color: var(--muted); font-size: 12px; border-radius: 7px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+.seg button.on { background: var(--panel2); color: var(--text); box-shadow: inset 0 0 0 1px var(--line2); }
+.seg button em { font-style: normal; font-size: 10.5px; color: var(--dim); } .seg button em.w { color: var(--amber); }
+.search { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); color: var(--dim); font-size: 12.5px; min-width: 210px; }
+.kbd { font-family: var(--mono); font-size: 10px; padding: 1px 5px; border: 1px solid var(--line2); border-radius: 4px; color: var(--muted); margin-left: auto; }
+.sp { flex: 1; }
+.count { color: var(--dim); font-size: 12px; }
+.kind { font-size: 11px; color: var(--muted); }
+.kind.fw { color: #9ad8ff; }
+.cf { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: var(--amber); background: rgba(240, 198, 97, .08); padding: 1px 6px; border-radius: 5px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+.ch { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; font-size: 12.5px; font-weight: 600; }
+.ch .sp + * { font-weight: 500; }
+.kv > div { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+.kv > div:last-child { border-bottom: 0; }
+.kv > div > span:first-child { color: var(--muted); }
+.kv a { color: var(--g); cursor: pointer; }
+.okc { color: var(--g); display: inline-flex; align-items: center; gap: 5px; }
+.wc { color: var(--amber); display: inline-flex; align-items: center; gap: 5px; }
+.blocker { display: flex; gap: 7px; align-items: flex-start; font-size: 12px; color: var(--amber); }
+.blocker .ic { margin-top: 1px; }
+.prog { height: 3px; border-radius: 3px; background: #1b231e; overflow: hidden; }
+.prog i { display: block; height: 100%; background: var(--g); box-shadow: 0 0 10px var(--g); transition: width .14s; }
+.cmd { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 4px 0 10px; border-radius: 8px; background: #050706; border: 1px solid var(--line2); font-size: 11.5px; color: #b9f7c8; }
+.cmd span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.steam { display: grid; gap: 8px; }
+.steam p { margin: 0; font-size: 12px; }
+.steam .row { display: flex; gap: 8px; align-items: center; }
+.chk { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); cursor: pointer; }
+.chk i { width: 14px; height: 14px; border-radius: 4px; border: 1px solid var(--line2); display: grid; place-items: center; }
+.chk.on i { background: var(--g); border-color: var(--g); color: var(--gink); }
+.sess { display: flex; gap: 10px; align-items: flex-start; }
+.sess .dot { margin-top: 6px; }
+.sess b { font-weight: 600; display: block; font-size: 12.5px; }
+.sess small { color: var(--muted); font-size: 11.5px; }
+.tone-ok { color: var(--g); } .tone-warn { color: var(--amber); } .tone-err { color: var(--red); }
+
+/* mod table */
+.mt { display: flex; flex-direction: column; }
+.mt .mh, .mt .mr { display: grid; grid-template-columns: 44px minmax(0, 1fr) 92px 64px 92px; align-items: center; padding: 0 16px; }
+.mt .mh { height: 32px; font-size: 11.5px; color: var(--dim); border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 1; }
+.mt .mr { height: 44px; border-bottom: 1px solid var(--line); cursor: pointer; }
+.mt .mr:hover { background: rgba(255, 255, 255, .018); }
+.mt .mr.sel { background: var(--gsoft); box-shadow: inset 2px 0 0 var(--g); }
+.mt .mr.off .nm b { color: var(--muted); }
+.mt .nm { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mt .nm b { font-weight: 600; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mt .nm .v { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+.mt .num { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+.mt .st { font-size: 11.5px; color: var(--muted); text-align: right; }
+.mt .st.on { color: var(--g); }
+.mt.dense .mh, .mt.dense .mr { grid-template-columns: 40px minmax(0, 1fr) 84px 56px 84px; }
+.mt.dense .mr { height: 36px; }
+.mt .grp { padding: 14px 16px 6px; font-size: 11px; color: var(--dim); }
+.cft { display: grid; }
+.cft .cr { display: grid; grid-template-columns: minmax(0, 1fr) 210px; gap: 14px; align-items: center; padding: 11px 16px; border-bottom: 1px solid var(--line); }
+.cft .cr b { display: block; font-family: var(--mono); font-size: 11.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cft .cr small { color: var(--muted); font-size: 11.5px; }
+.sel-in { height: 30px; width: 100%; border-radius: 7px; border: 1px solid var(--line2); background: var(--panel2); padding: 0 8px; font-size: 12px; }
+.planbar { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-top: 1px solid var(--line); background: var(--bg2); font-size: 12.5px; }
+.planbar .prog { width: 160px; }
+.empty { padding: 50px 20px; text-align: center; color: var(--muted); }
+.empty b { display: block; color: var(--text); font-size: 14px; margin-bottom: 4px; }
+
+/* mod detail / dialogs */
+.md { display: flex; flex-direction: column; gap: 14px; }
+.md .nmrow { display: flex; gap: 8px; }
+.inp { height: 32px; flex: 1; min-width: 0; border-radius: 8px; border: 1px solid var(--line2); background: #070a08; padding: 0 10px; font-size: 13px; }
+.facts { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.facts div { background: var(--panel); padding: 9px 11px; }
+.facts span { display: block; font-size: 11px; color: var(--dim); }
+.facts b { display: block; font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.facts.c4 { grid-template-columns: repeat(4, 1fr); }
+.fmap { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.fmap div { display: grid; grid-template-columns: minmax(0, 1fr) 62px; gap: 8px; padding: 6px 10px; font-family: var(--mono); font-size: 11px; color: #c4d0c8; border-bottom: 1px solid var(--line); }
+.fmap div:last-child { border-bottom: 0; }
+.fmap div span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.fmap div em { font-style: normal; color: var(--dim); text-align: right; }
+.fmap.three div { grid-template-columns: minmax(0, 1fr) 14px minmax(0, 1fr) 54px; }
+.fmap.three div.ign { color: var(--dim); }
+.fmap .fh { font-family: var(--sans); color: var(--dim); background: var(--bg2); }
+.lbl { font-size: 11.5px; color: var(--dim); margin-bottom: 6px; }
+.ovl { position: absolute; inset: 0; z-index: 40; display: grid; place-items: center; background: rgba(2, 4, 3, .72); backdrop-filter: blur(3px); }
+.dlg { width: 600px; max-height: 92%; overflow: auto; display: flex; flex-direction: column; gap: 14px; padding: 18px; border-radius: 14px; border: 1px solid var(--line2); background: #0b0f0d; box-shadow: 0 40px 100px rgba(0, 0, 0, .7); }
+.dlg-h { display: flex; align-items: flex-start; gap: 12px; }
+.dlg-h b { display: block; font-size: 16px; letter-spacing: -.01em; }
+.dlg-h small { color: var(--dim); font-family: var(--mono); font-size: 11px; }
+.dlg-f { display: flex; align-items: center; gap: 8px; padding-top: 4px; }
+.note { display: flex; gap: 8px; align-items: flex-start; padding: 9px 11px; border-radius: 9px; font-size: 12px; background: rgba(240, 198, 97, .07); color: var(--amber); }
+.note.g { background: var(--gsoft); color: var(--g); }
+.note.r { background: rgba(255, 122, 122, .08); color: var(--red); }
+.drawer { position: absolute; top: 0; right: 0; bottom: 0; width: 390px; z-index: 20; padding: 18px; overflow: auto; background: #0a0e0c; border-left: 1px solid var(--line2); box-shadow: -40px 0 80px rgba(0, 0, 0, .55); }
+.gsw { position: relative; display: inline-flex; }
+.gsw > .btn img { width: 18px; height: 27px; object-fit: cover; border-radius: 3px; margin-left: -4px; }
+.gsw > .btn { height: 34px; }
+.gsw .menu a img { width: 22px; height: 33px; object-fit: cover; border-radius: 3px; }
+.spin { width: 12px; height: 12px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: rot .7s linear infinite; }
+@keyframes rot { to { transform: rotate(360deg); } }
+
+/* game tabs + breadcrumb */
+.gtabs { display: flex; gap: 20px; align-self: stretch; }
+.gtabs a { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.gtabs a:hover { color: var(--text); }
+.gtabs a.on { color: var(--text); border-bottom-color: var(--g); }
+.gtabs a em { font-style: normal; font-family: var(--mono); font-size: 10.5px; color: var(--dim); }
+.gtabs a em.w { color: var(--amber); }
+.tabrow { display: flex; align-items: center; gap: 10px; height: 48px; padding: 0 22px; border-bottom: 1px solid var(--line); flex: none; }
+.crumb { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--dim); }
+.crumb a { font-size: 19px; font-weight: 500; letter-spacing: -.02em; color: var(--dim); cursor: pointer; }
+.crumb a:hover { color: var(--text); }
+.crumb h1, .crumb b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* nav shared */
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 15px; letter-spacing: -.02em; }
+.brand svg { width: 21px; height: auto; filter: drop-shadow(0 0 10px rgba(124, 242, 154, .35)); }
+.nav-i { display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 10px; border-radius: 8px; color: var(--muted); font-size: 13px; cursor: pointer; }
+.nav-i:hover { color: var(--text); background: rgba(255, 255, 255, .025); }
+.nav-i.on { background: var(--gsoft); color: var(--text); } .nav-i.on .ic { color: var(--g); }
+.nav-i .n { margin-left: auto; font-size: 11px; color: var(--dim); font-family: var(--mono); }
+.nav-i.soon { opacity: .4; cursor: default; } .nav-i.soon:hover { background: none; color: var(--muted); }
+.svc { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--muted); }
+.svc .dot { color: var(--g); box-shadow: 0 0 8px var(--g); }
+
+/* ---------- Layout 1: Shelf + inspector ---------- */
+.L1 { display: grid; grid-template-columns: 200px minmax(0, 1fr) 330px; }
+.L1 > .nav { display: flex; flex-direction: column; gap: 2px; padding: 18px 12px 14px; background: rgba(9, 12, 10, .9); border-right: 1px solid var(--line); }
+.L1 > .nav .brand { padding: 2px 8px 20px; }
+.L1 > .nav .svc { margin-top: auto; padding: 12px 8px 0; border-top: 1px solid var(--line); }
+.L1 .content { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
+.L1 .bar { display: flex; align-items: center; gap: 10px; height: 64px; padding: 0 22px; flex: none; }
+.L1 .tools { display: flex; align-items: center; gap: 10px; padding: 0 22px 12px; }
+.L1 .scroll { flex: 1; overflow: auto; }
+.shelf { display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 22px 18px; padding: 6px 22px 24px; }
+.poster { cursor: pointer; min-width: 0; }
+.poster .art { position: relative; aspect-ratio: 2/3; border-radius: 10px; overflow: hidden; box-shadow: 0 0 0 1px var(--line), 0 14px 30px rgba(0, 0, 0, .4); transition: transform .15s, box-shadow .15s; }
+.poster:hover .art { transform: translateY(-2px); }
+.poster img { width: 100%; height: 100%; object-fit: cover; }
+.poster.sel .art { box-shadow: 0 0 0 2px var(--g), 0 0 30px rgba(124, 242, 154, .2); }
+.poster.na img { filter: grayscale(.9) brightness(.5); }
+.poster .art .pill { position: absolute; left: 8px; bottom: 8px; backdrop-filter: blur(8px); background: rgba(4, 8, 6, .75); }
+.poster .art .play { position: absolute; right: 8px; bottom: 8px; width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; background: var(--g); color: var(--gink); opacity: 0; transition: opacity .15s; }
+.poster:hover .art .play { opacity: 1; }
+.poster .cap { margin-top: 9px; font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.poster .sub { margin-top: 1px; font-size: 11.5px; color: var(--muted); }
+.poster.add .art { display: grid; place-items: center; text-align: center; color: var(--dim); background: repeating-linear-gradient(135deg, transparent 0 8px, rgba(255, 255, 255, .012) 8px 16px); box-shadow: inset 0 0 0 1px var(--line2); }
+.poster.add .art div { display: grid; gap: 6px; justify-items: center; font-size: 12px; }
+.L1 .insp { border-left: 1px solid var(--line); background: rgba(9, 12, 10, .9); padding: 16px; overflow: auto; display: flex; flex-direction: column; gap: 14px; }
+.L1 .banner { border-radius: 10px; overflow: hidden; aspect-ratio: 460/215; box-shadow: 0 0 0 1px var(--line); }
+.L1 .banner img { width: 100%; height: 100%; object-fit: cover; }
+.L1 .ttl { font-size: 17px; font-weight: 650; letter-spacing: -.02em; }
+.L1 .meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+.L1 .row { display: flex; gap: 8px; } .L1 .row > .btn { flex: 1; } .L1 .row > .btn.icon { flex: none; } .L1 .row .rel { position: relative; }
+
+/* ---------- Layout 2: Rail + game list ---------- */
+.L2 { display: grid; grid-template-columns: 58px 258px minmax(0, 1fr); }
+.rail { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 16px 0 14px; background: #040605; border-right: 1px solid var(--line); }
+.rail .mk { margin-bottom: 14px; } .rail .mk svg { width: 25px; filter: drop-shadow(0 0 10px rgba(124, 242, 154, .4)); }
+.ri { position: relative; width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center; color: var(--dim); cursor: pointer; }
+.ri:hover { color: var(--text); background: rgba(255, 255, 255, .03); }
+.ri.on { color: var(--g); background: var(--gsoft); }
+.ri.on:before { content: ""; position: absolute; left: -10px; width: 3px; height: 18px; border-radius: 2px; background: var(--g); box-shadow: 0 0 10px var(--g); }
+.ri.soon { opacity: .35; cursor: default; }
+.ri .bd { position: absolute; right: 3px; top: 3px; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 7px; background: var(--amber); color: #1a1405; font-size: 9px; font-weight: 700; display: grid; place-items: center; }
+.rail .svcd { margin-top: auto; width: 8px; height: 8px; border-radius: 50%; background: var(--g); box-shadow: 0 0 10px var(--g); }
+.glist { display: flex; flex-direction: column; overflow: hidden; background: rgba(9, 12, 10, .85); border-right: 1px solid var(--line); }
+.glist .hd { display: flex; gap: 8px; padding: 14px 12px 6px; } .glist .hd .search { min-width: 0; flex: 1; }
+.glist .grp { padding: 14px 18px 6px; font-size: 11px; color: var(--dim); display: flex; justify-content: space-between; }
+.gi { display: flex; gap: 10px; align-items: center; padding: 7px 8px; margin: 1px 8px; border-radius: 9px; cursor: pointer; }
+.gi:hover { background: rgba(255, 255, 255, .025); }
+.gi.on { background: var(--panel2); box-shadow: inset 0 0 0 1px var(--line2); }
+.gi img { width: 74px; height: 35px; object-fit: cover; border-radius: 5px; flex: none; }
+.gi.na img { filter: grayscale(.9) brightness(.55); }
+.gi > div { min-width: 0; }
+.gi b { display: block; font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gi small { display: flex; gap: 6px; align-items: center; font-size: 11px; color: var(--muted); }
+.glist .foot { margin-top: auto; padding: 12px; border-top: 1px solid var(--line); }
+.L2 .page { position: relative; overflow: auto; }
+.hero2 { position: relative; height: 290px; background-size: cover; background-position: center 30%; }
+.hero2:after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, rgba(6, 8, 7, 0) 35%, var(--bg) 100%), linear-gradient(90deg, rgba(6, 8, 7, .55), transparent 60%); }
+.hero2.sm { height: 150px; }
+.hero2.sm .logo { max-height: 64px; bottom: 16px; }
+.L2 .tabrow { padding: 0 30px; margin-bottom: 16px; }
+.L2 .page .planbar { position: sticky; bottom: 0; z-index: 2; }
+.L2 .page .mt .mh { top: 0; }
+.hero2 .logo { position: absolute; z-index: 1; left: 30px; bottom: 26px; max-width: 290px; max-height: 110px; object-fit: contain; filter: drop-shadow(0 6px 20px rgba(0, 0, 0, .6)); }
+.hero2 .pill { position: absolute; z-index: 1; right: 26px; top: 20px; backdrop-filter: blur(8px); background: rgba(4, 8, 6, .7); }
+.act2 { display: flex; align-items: center; gap: 10px; padding: 4px 30px 20px; }
+.act2 .meta { margin-left: auto; display: flex; gap: 18px; font-size: 12px; color: var(--muted); }
+.act2 .meta b { display: block; color: var(--text); font-weight: 600; font-family: var(--mono); font-size: 12px; }
+.cols2 { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 14px; padding: 0 30px 30px; }
+.stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-content: start; }
+.m5 > *, .cols2 > * { min-width: 0; }
+.mini .mr2 { display: flex; align-items: center; gap: 11px; height: 36px; border-bottom: 1px solid var(--line); }
+.mini .mr2:last-child { border-bottom: 0; }
+.mini .mr2 b { font-weight: 550; font-size: 12.5px; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mini .mr2 .v { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+.L2 .mbar { display: flex; align-items: center; gap: 10px; height: 64px; padding: 0 22px; }
+.L2 .mtools { display: flex; align-items: center; gap: 10px; padding: 0 22px 12px; }
+.L2 .mpage { display: flex; flex-direction: column; height: 100%; }
+.L2 .mpage .scroll { flex: 1; overflow: auto; }
+
+/* ---------- Layout 3: Top bar + hero ---------- */
+.L3 { display: flex; flex-direction: column; }
+.top3 { flex: none; height: 54px; display: flex; align-items: center; gap: 22px; padding: 0 18px; border-bottom: 1px solid var(--line); background: rgba(5, 7, 6, .92); }
+.tabs3 { display: flex; gap: 2px; }
+.tabs3 a { height: 30px; padding: 0 12px; display: flex; align-items: center; gap: 7px; border-radius: 8px; font-size: 13px; color: var(--muted); cursor: pointer; }
+.tabs3 a:hover { color: var(--text); }
+.tabs3 a.on { color: var(--text); background: var(--panel2); box-shadow: inset 0 0 0 1px var(--line2); }
+.tabs3 a.soon { opacity: .4; cursor: default; }
+.tabs3 a em { font-style: normal; font-size: 10.5px; color: var(--dim); font-family: var(--mono); }
+.body3 { flex: 1; overflow: auto; min-height: 0; }
+.hero3 { flex: none; position: relative; height: 430px; display: flex; align-items: flex-end; padding: 0 36px 30px; background-size: cover; background-position: center 25%; }
+.hero3:before { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, rgba(6, 8, 7, .92) 0, rgba(6, 8, 7, .55) 40%, transparent 70%), linear-gradient(0deg, var(--bg) 0, transparent 45%); }
+.hero3 > * { position: relative; z-index: 1; }
+.hero3 .inner { display: grid; gap: 14px; max-width: 520px; }
+.hero3 .logo { max-width: 320px; max-height: 110px; object-fit: contain; object-position: left bottom; filter: drop-shadow(0 6px 20px rgba(0, 0, 0, .6)); }
+.hero3 .ml { display: flex; gap: 8px; align-items: center; color: #b7c2bb; font-size: 12.5px; }
+.hero3 .ml i { width: 3px; height: 3px; border-radius: 50%; background: var(--dim); }
+.hero3 .acts { display: flex; gap: 10px; align-items: center; }
+.hero3.sm { height: 210px; padding-bottom: 20px; }
+.hero3.sm .inner { gap: 10px; }
+.hero3.sm .logo { max-height: 58px; }
+.strip3 { position: absolute; right: 32px; bottom: 30px; display: flex; gap: 10px; align-items: flex-end; }
+.hero3.sm .strip3 { bottom: 20px; gap: 8px; }
+.hero3.sm .cap3, .hero3.sm .cap3 img { width: 48px; height: 72px; }
+.body3.mods { display: flex; flex-direction: column; overflow: hidden; }
+.body3.mods > .scroll { flex: 1; overflow: auto; }
+.body3.mods .md3 { flex: 1; min-height: 0; height: auto; }
+.L3 .tabrow { padding: 0 36px; }
+.tiles3 { padding: 20px 36px 28px; }
+.row3 { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 26px; padding: 4px 36px 30px; }
+.strip { display: flex; gap: 12px; align-items: flex-end; }
+.cap3 { position: relative; width: 72px; cursor: pointer; }
+.cap3 img { width: 72px; height: 108px; object-fit: cover; border-radius: 8px; box-shadow: 0 0 0 1px var(--line); transition: transform .15s; }
+.cap3:hover img { transform: translateY(-2px); }
+.cap3.on img { box-shadow: 0 0 0 2px var(--g), 0 0 24px rgba(124, 242, 154, .25); }
+.cap3.na img { filter: grayscale(.9) brightness(.5); }
+.cap3 .dot { position: absolute; right: 6px; top: 6px; width: 8px; height: 8px; border: 2px solid #050706; }
+.tiles3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; align-content: end; }
+.tiles3 .card { min-height: 144px; display: flex; flex-direction: column; }
+.tiles3 .card .foot { margin-top: auto; display: flex; gap: 8px; align-items: center; }
+.big3 { font-size: 22px; font-weight: 650; letter-spacing: -.02em; }
+.md3 { display: grid; grid-template-columns: 430px minmax(0, 1fr); height: 100%; }
+.md3 .lp { display: flex; flex-direction: column; border-right: 1px solid var(--line); background: rgba(9, 12, 10, .7); min-height: 0; }
+.md3 .lp .hd { display: grid; gap: 10px; padding: 16px 16px 10px; }
+.md3 .lp .hd .r { display: flex; gap: 8px; align-items: center; }
+.md3 .lp .scroll { flex: 1; overflow: auto; }
+.md3 .rp { overflow: auto; padding: 22px 28px; }
+.ml3 .mr3 { display: flex; align-items: center; gap: 12px; padding: 9px 16px; border-bottom: 1px solid var(--line); cursor: pointer; }
+.ml3 .mr3:hover { background: rgba(255, 255, 255, .02); }
+.ml3 .mr3.sel { background: var(--gsoft); box-shadow: inset 2px 0 0 var(--g); }
+.ml3 .mr3 > div { flex: 1; min-width: 0; }
+.ml3 .mr3 b { display: block; font-weight: 600; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ml3 .mr3.off b { color: var(--muted); }
+.ml3 .mr3 small { font-size: 11px; color: var(--dim); font-family: var(--mono); }
+.ml3 .grp { padding: 14px 16px 6px; font-size: 11px; color: var(--dim); }
+.rp .nm3 { display: flex; gap: 10px; align-items: center; margin-bottom: 4px; }
+.rp .nm3 input { font-size: 20px; font-weight: 650; letter-spacing: -.02em; background: none; border: 1px solid transparent; border-radius: 8px; padding: 2px 8px; margin-left: -9px; flex: 1; }
+.rp .nm3 input:hover, .rp .nm3 input:focus { border-color: var(--line2); outline: none; }
+
+/* ---------- Layout 4: Dense table ---------- */
+.L4 { display: grid; grid-template-columns: 196px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 28px; }
+.L4 .side { display: flex; flex-direction: column; gap: 1px; padding: 16px 10px; border-right: 1px solid var(--line); background: rgba(9, 12, 10, .9); }
+.L4 .side .brand { padding: 0 8px 18px; }
+.L4 .sub { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px 0 22px; border-radius: 7px; font-size: 12px; color: var(--muted); cursor: pointer; }
+.L4 .sub:hover { color: var(--text); }
+.L4 .sub.on { color: var(--text); background: rgba(255, 255, 255, .035); }
+.L4 .sub .n { margin-left: auto; font-family: var(--mono); font-size: 10.5px; color: var(--dim); }
+.L4 .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.L4 .bar { display: flex; align-items: center; gap: 10px; height: 60px; padding: 0 20px; flex: none; border-bottom: 1px solid var(--line); }
+.L4 .crumb { color: var(--dim); font-size: 19px; font-weight: 500; letter-spacing: -.02em; }
+.L4 .scroll { flex: 1; overflow: auto; }
+.gt .gh, .gt .gr { display: grid; grid-template-columns: 54px minmax(0, 1.5fr) 130px 96px 76px 150px 196px; gap: 12px; align-items: center; padding: 0 20px; }
+.gt .gh { height: 32px; font-size: 11.5px; color: var(--dim); border-bottom: 1px solid var(--line); }
+.gt .gr { height: 70px; border-bottom: 1px solid var(--line); cursor: pointer; }
+.gt .gr:hover { background: rgba(255, 255, 255, .015); }
+.gt .gr.on { background: rgba(124, 242, 154, .04); box-shadow: inset 2px 0 0 var(--g); border-bottom-color: transparent; }
+.gt .gr.na { opacity: .5; }
+.gt .gr img { width: 36px; height: 54px; object-fit: cover; border-radius: 5px; box-shadow: 0 0 0 1px var(--line); }
+.gt .gr b { display: block; font-weight: 600; font-size: 13px; }
+.gt .gr small { font-size: 11.5px; color: var(--muted); }
+.gt .gr .m { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+.gt .gr .acts { display: flex; gap: 6px; justify-content: flex-end; position: relative; }
+.gx { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding: 4px 20px 18px 86px; background: rgba(124, 242, 154, .04); box-shadow: inset 2px 0 0 var(--g); border-bottom: 1px solid var(--line); }
+.gx .card { background: rgba(6, 8, 7, .7); }
+.L4 .status { grid-column: 1 / -1; display: flex; align-items: center; gap: 16px; padding: 0 14px; border-top: 1px solid var(--line); background: #040605; font-family: var(--mono); font-size: 10.5px; color: var(--dim); }
+.L4 .status .svc { font-size: 10.5px; }
+.L4 .actionbar { display: flex; align-items: center; gap: 12px; padding: 10px 20px; border-top: 1px solid var(--line); background: var(--bg2); }
+.L4 .tools { display: flex; align-items: center; gap: 10px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
+.L4 .sec { padding: 18px 20px 8px; font-size: 12.5px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+
+/* ---------- Layout 5: Launch dock ---------- */
+.L5 { display: grid; grid-template-rows: 56px minmax(0, 1fr) 80px; }
+.top5 { display: flex; align-items: center; gap: 28px; padding: 0 24px; border-bottom: 1px solid var(--line); }
+.top5 .brand { font-family: var(--mono); font-weight: 700; font-size: 14px; letter-spacing: 0; }
+.top5 .brand span { color: var(--g); }
+.nav5 { display: flex; gap: 22px; height: 100%; }
+.nav5 a { display: flex; align-items: center; gap: 7px; height: 100%; font-size: 13px; color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.nav5 a:hover { color: var(--text); }
+.nav5 a.on { color: var(--text); border-bottom-color: var(--g); }
+.nav5 a.soon { opacity: .4; cursor: default; }
+.nav5 a em { font-style: normal; font-family: var(--mono); font-size: 10.5px; color: var(--dim); }
+.top5 .svc { font-family: var(--mono); font-size: 11px; }
+.body5 { overflow: auto; padding: 22px 24px; }
+.L5 .hd5 { display: flex; align-items: center; gap: 12px; height: 40px; margin-bottom: 14px; }
+.bc { display: grid; grid-template-columns: 236px minmax(0, 1fr) auto; gap: 20px; align-items: center; padding: 10px; margin-bottom: 10px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); cursor: pointer; transition: border-color .15s; }
+.bc:hover { border-color: var(--line2); }
+.bc.on { border-color: rgba(124, 242, 154, .45); background: linear-gradient(90deg, rgba(124, 242, 154, .07), rgba(124, 242, 154, .01) 60%), var(--panel); }
+.bc img { width: 236px; height: 110px; object-fit: cover; border-radius: 9px; }
+.bc.na { grid-template-columns: 120px minmax(0, 1fr) auto; padding: 8px 10px; opacity: .55; }
+.bc.na img { width: 120px; height: 56px; filter: grayscale(.8); }
+.bc .t { font-size: 16px; font-weight: 650; letter-spacing: -.02em; }
+.bc .mm { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 3px; }
+.bc .stats { display: flex; gap: 26px; margin-top: 12px; }
+.bc .stats span { display: block; font-family: var(--mono); font-size: 10.5px; color: var(--dim); }
+.bc .stats b { font-size: 13px; font-weight: 600; }
+.bc .r { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; padding-right: 8px; }
+.m5 { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 18px; }
+.mc { display: flex; align-items: center; gap: 14px; padding: 10px 14px 10px 0; margin-bottom: 6px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); cursor: pointer; overflow: hidden; }
+.mc:hover { border-color: var(--line2); }
+.mc.sel { border-color: rgba(124, 242, 154, .4); }
+.mc .stripe { width: 3px; align-self: stretch; margin: -10px 0; background: #26302a; }
+.mc.on .stripe { background: var(--g); box-shadow: 0 0 10px var(--g); }
+.mc > div { flex: 1; min-width: 0; }
+.mc b { font-weight: 600; font-size: 13px; }
+.mc.off b { color: var(--muted); }
+.mc small { display: block; font-family: var(--mono); font-size: 10.5px; color: var(--dim); margin-top: 1px; }
+.drop { display: grid; place-items: center; gap: 6px; padding: 22px 14px; text-align: center; border: 1px dashed rgba(124, 242, 154, .3); border-radius: 12px; color: var(--muted); font-size: 12px; cursor: pointer; background: rgba(124, 242, 154, .025); }
+.drop b { color: var(--text); font-size: 13px; }
+.dock { display: grid; grid-template-columns: 290px minmax(0, 1fr) auto; gap: 24px; align-items: center; padding: 0 22px; border-top: 1px solid var(--line2); background: linear-gradient(180deg, rgba(14, 22, 17, .96), rgba(5, 7, 6, .98)); box-shadow: 0 -20px 50px rgba(0, 0, 0, .4); }
+.dock .gm { display: flex; gap: 12px; align-items: center; min-width: 0; }
+.dock .gm img { width: 40px; height: 60px; object-fit: cover; border-radius: 6px; box-shadow: 0 0 0 1px var(--line2); }
+.dock .gm b { display: block; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dock .gm small { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+.dock .mid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 22px; }
+.dock .mid span { display: block; font-family: var(--mono); font-size: 10px; color: var(--dim); margin-bottom: 3px; }
+.dock .mid b { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 550; }
+.dock .mid .prog { margin-top: 5px; }
+.dock .r { display: flex; gap: 10px; align-items: center; position: relative; }
+
+/* ---------- Components page ---------- */
+.comp { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+.comp .panel { position: relative; }
+.comp .app { background: transparent; height: auto; }
+.statelist { display: grid; gap: 10px; }
+.statelist > div { display: grid; grid-template-columns: 150px 1fr; align-items: center; gap: 14px; }
+.statelist > div > span { color: var(--dim); font-size: 12px; }
+.toast { display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px; border-radius: 12px; background: #130d0d; border: 1px solid rgba(255, 122, 122, .25); box-shadow: 0 20px 50px rgba(0, 0, 0, .5); }
+.toast b { display: block; font-size: 13px; } .toast small { color: var(--muted); font-size: 12px; }
+.toast .ic { color: var(--red); margin-top: 2px; }
+.banner-off { display: flex; gap: 12px; align-items: center; padding: 10px 14px; border-radius: 10px; background: rgba(255, 122, 122, .07); border: 1px solid rgba(255, 122, 122, .18); font-size: 12.5px; }
+.banner-off .dot { color: var(--red); box-shadow: 0 0 8px var(--red); }
+.fw-list > div { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+.fw-list > div:last-child { border: 0; }
+.fw-list small { margin-left: auto; color: var(--dim); font-size: 11.5px; }
+
+/* ---------- Brand page ---------- */
+.brand-hero { display: grid; grid-template-columns: 1.1fr 1fr; gap: 18px; margin-bottom: 18px; }
+.lockup { display: flex; flex-direction: column; justify-content: center; gap: 22px; padding: 36px 46px; border-radius: 16px; border: 1px solid var(--line); background: radial-gradient(500px 300px at 20% 0, rgba(124, 242, 154, .1), transparent 70%), var(--bg2); }
+.lockup .lk { display: flex; align-items: center; gap: 20px; }
+.lockup .lk-mark svg { width: 64px; height: auto; display: block; filter: drop-shadow(0 0 18px rgba(124, 242, 154, .35)); }
+.lockup .mini-lk .m { display: flex; align-items: center; gap: 8px; }
+.cand-top { display: flex; gap: 22px; align-items: center; margin-bottom: 18px; }
+.cand-top p { margin: 8px 0; font-size: 13.5px; }
+.cand-top ul { margin: 0; padding-left: 18px; color: var(--muted); font-size: 12.5px; }
+.lockup .lk b { font-size: 56px; letter-spacing: -.045em; line-height: 1; }
+.lockup .lk b span { color: var(--g); }
+.lockup p { margin: 0; font-size: 18px; color: var(--muted); letter-spacing: -.01em; }
+.lockup p em { font-style: normal; color: var(--text); }
+.lockup .mini-lk { display: flex; gap: 26px; align-items: center; padding-top: 18px; border-top: 1px solid var(--line); }
+.lockup .mini-lk div { display: flex; align-items: center; gap: 8px; font-weight: 700; letter-spacing: -.02em; }
+.lockup .mini-lk .m { font-family: var(--mono); letter-spacing: 0; font-weight: 600; }
+.lockup .mini-lk .m span { color: var(--g); }
+.marks { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+.mark-card { display: grid; grid-template-rows: 1fr auto; gap: 10px; padding: 16px; border-radius: 14px; border: 1px solid var(--line); background: var(--bg2); }
+.mark-card .art { display: grid; place-items: center; min-height: 150px; }
+.mark-card .art img { width: 128px; height: 128px; }
+.mark-card .art img.px { image-rendering: pixelated; }
+.mark-card b { font-size: 13px; } .mark-card small { display: block; color: var(--muted); font-size: 12px; }
+.mark-card code { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+.sizes { display: flex; gap: 26px; align-items: flex-end; flex-wrap: wrap; }
+.sizes figure { margin: 0; display: grid; justify-items: center; gap: 8px; }
+.sizes figcaption { font-family: var(--mono); font-size: 10.5px; color: var(--dim); }
+.sizes .light { padding: 10px; border-radius: 10px; background: #e9ece9; }
+.px { image-rendering: pixelated; }
+.tabmock { display: flex; align-items: center; gap: 8px; width: 240px; height: 34px; padding: 0 12px; border-radius: 9px 9px 0 0; background: #1b201d; font-size: 12px; color: #cfd8d2; }
+.tabmock img { width: 16px; height: 16px; }
+.swatches { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; }
+.sw { border-radius: 10px; overflow: hidden; border: 1px solid var(--line); }
+.sw i { display: block; height: 64px; }
+.sw div { padding: 8px 10px; font-size: 12px; } .sw code { display: block; font-family: var(--mono); font-size: 11px; color: var(--dim); }
+.files { font-family: var(--mono); font-size: 12px; color: var(--muted); line-height: 1.8; }
+.files b { color: var(--text); font-weight: 500; }
+#art-hint { position: fixed; z-index: 60; left: 50%; bottom: 18px; transform: translateX(-50%); padding: 10px 14px; border: 1px solid rgba(240, 198, 97, .3); border-radius: 10px; background: #15120a; color: var(--amber); font-size: 12.5px; box-shadow: 0 20px 50px rgba(0, 0, 0, .5); }
+#art-hint code { font-family: var(--mono); color: var(--text); }
+</style>
+</head>
+<body>
+<header class="deck">
+  <div class="id"><span id="deck-mark"></span>LGMod <span>UI concepts</span></div>
+  <nav id="deck-nav"></nav>
+</header>
+<main class="wrap" id="page"></main>
+
+<script>
+/* ============ Icons & marks ============ */
+const P = {
+  grid: '<rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6"/>',
+  layers: '<path d="M12 3.5 3.5 8l8.5 4.5L20.5 8 12 3.5Z"/><path d="m3.5 12 8.5 4.5 8.5-4.5"/><path d="m3.5 16 8.5 4.5 8.5-4.5"/>',
+  download: '<path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/>',
+  refresh: '<path d="M19.5 11.5a7.5 7.5 0 1 0-2.2 5.3"/><path d="M19.5 4.5v7h-7"/>',
+  play: '<path d="M8 5.5v13l10.5-6.5L8 5.5Z" fill="currentColor"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  search: '<circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/>',
+  check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+  warn: '<path d="M12 4 2.8 19.5h18.4L12 4Z"/><path d="M12 10v4.5M12 17.2v.1"/>',
+  down: '<path d="m6.5 9.5 5.5 5.5 5.5-5.5"/>',
+  right: '<path d="m9.5 6.5 5.5 5.5-5.5 5.5"/>',
+  more: '<circle cx="5.5" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="18.5" cy="12" r="1.2" fill="currentColor"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3"/>',
+  shield: '<path d="M12 3.5 5 6v5.5c0 4.5 3 7.7 7 9 4-1.3 7-4.5 7-9V6l-7-2.5Z"/><path d="m9 12 2.2 2.2L15.5 10"/>',
+  x: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>',
+  term: '<path d="m5 7 5 5-5 5M12.5 17.5H19"/>',
+  swap: '<path d="M7 20V5m0 0L3.5 8.5M7 5l3.5 3.5M17 4v15m0 0 3.5-3.5M17 19l-3.5-3.5"/>',
+  eye: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="2.8"/>',
+  folder: '<path d="M3.5 7A1.5 1.5 0 0 1 5 5.5h4l2 2h8A1.5 1.5 0 0 1 20.5 9v9a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 18V7Z"/>',
+  trash: '<path d="M4.5 7h15M10 4h4M6.5 7l1 13h9l1-13"/>',
+  stop: '<rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor"/>',
+  archive: '<rect x="3.5" y="4" width="17" height="4.5" rx="1"/><path d="M5 8.5V19a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8.5M10 12.5h4"/>',
+  report: '<path d="M14 3.5H7a1.5 1.5 0 0 0-1.5 1.5v14A1.5 1.5 0 0 0 7 20.5h10a1.5 1.5 0 0 0 1.5-1.5V8L14 3.5Z"/><path d="M14 3.5V8h4.5M9 13h6M9 16.5h4"/>',
+  bug: '<rect x="7" y="8" width="10" height="12" rx="5"/><path d="M12 12v8M4 13h3M17 13h3M5 19l2.5-2M19 19l-2.5-2M5 7l2.5 2.5M19 7l-2.5 2.5M9 5l1.5 2M15 5l-1.5 2"/>',
+  upload: '<path d="M12 20V9m0 0-4.5 4.5M12 9l4.5 4.5M5 4h14"/>',
+};
+const I = (n, s = 15) => `<svg class="ic" width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${P[n]}</svg>`;
+const MARK = `<svg viewBox="96 30 320 410" fill="none" stroke="#7cf29a" aria-hidden="true"><path d="M256 128C340 128 396 184 396 258C396 324 342 380 296 410C284 418 270 422 256 422C242 422 228 418 216 410C170 380 116 324 116 258C116 184 172 128 256 128Z" stroke-width="36" stroke-linejoin="round"/><path d="M204 134 174 70M308 134 338 70" stroke-width="28" stroke-linecap="round"/><g fill="#7cf29a" stroke="none"><circle cx="170" cy="62" r="26"/><circle cx="342" cy="62" r="26"/><path d="M164 254C200 244 236 268 240 306C204 310 168 288 164 254Z"/><path d="M348 254C312 244 276 268 272 306C308 310 344 288 348 254Z"/></g></svg>`;
+const BRAND = (txt = 'LGMod') => `<div class="brand">${MARK}<span>${txt}</span></div>`;
+
+/* ============ Data (mirrors LibrarySnapshot) ============ */
+const art = (id, k) => `art/${id}-${k}.${k === 'logo' ? 'png' : 'jpg'}`;
+const mod = (id, name, ver, kind, files, on = true, src = '') => ({ id, name, ver, kind, files, on, src, hash: [...id].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 2166136261).toString(16).padStart(8, '0') + 'a3c9e1' });
+const games = [
+  {
+    id: 'cp2077', name: 'Cyberpunk 2077', runtime: 'GE-Proton11-7', build: '20383525', support: 'full', steamOk: true,
+    plan: 'prepared', planFiles: 138, baseline: '85.0 GB', verified: true, changes: 0, progress: 0, session: null,
+    last: { tone: 'ok', title: 'Completed and cleaned up', when: 'Today 12:41', detail: '5 frameworks initialised · 0 failed operations' },
+    settings: [{ name: 'Cyber Engine Tweaks', state: 'compatible' }, { name: 'Mod Settings', state: 'compatible' }],
+    mods: [
+      mod('cet', 'Cyber Engine Tweaks', '1.37.1', 'Framework', 18, true, 'CET 1.37.1 - Scripting fixes-107-1-37-1-1759103708.zip'),
+      mod('axl', 'ArchiveXL', '1.27.3', 'Framework', 28, true, 'ArchiveXL 4198 1.27.3 2026-09-07T10-15Z al50IA5YP.zip'),
+      mod('r4e', 'RED4ext', '1.30.0', 'Framework', 4, true, 'RED4ext-2380-1-30-0-1773082858.zip'),
+      mod('rs', 'redscript', '0.5.31', 'Framework', 4, true, 'redscript-1511-0-5-31-1757113888.zip'),
+      mod('txl', 'TweakXL', '1.11.4', 'Framework', 7, true, 'TweakXL 4197 1.11.4 2026-07-30T19-32Z FKtYKrJzt.zip'),
+      mod('cw', 'Codeware', '1.20.5', 'Framework', 9, true, 'Codeware-1.20.5.zip'),
+      mod('va', 'Virtual Atelier', '1.6.3', 'Mod', 49, true, 'Virtual Atelier 2987 1.6.3 2026-08-18T08-27Z rxs7xRA5F.zip'),
+      mod('ms', 'Mod Settings', '0.2.21', 'Mod', 7, true, 'mod_settings_v0.2.21.zip-4885-0-2-21-1752938049.zip'),
+      mod('nsu', 'Native Settings UI', '1.96', 'Mod', 5, true, 'Native Settings UI 1.96-3518-1-96-1704576025.zip'),
+      mod('iw', 'Infinite Weight', '2.3', 'Mod', 2, false, 'InfiniteWeight_v2.3-9450-2-3-1753014248.zip'),
+    ],
+    conflicts: [
+      { dest: 'r6/input/inputUserMappings.xml', providers: ['Native Settings UI', 'Mod Settings'], winner: 'Mod Settings' },
+      { dest: 'r6/scripts/UIUtils/ModSettingsUtils.reds', providers: ['Mod Settings', 'Virtual Atelier'], winner: 'Mod Settings' },
+    ],
+  },
+  {
+    id: 'bg3', name: "Baldur's Gate 3", runtime: 'Native · Vulkan', build: '19813437', support: 'preview', steamOk: false,
+    plan: 'stale', planFiles: 0, baseline: '—', verified: false, changes: 4, progress: 0, session: null, last: null, settings: [],
+    mods: [
+      mod('bse', 'Script Extender', '24', 'Framework', 3, true, 'BG3ScriptExtender-2172-24.zip'),
+      mod('iui', 'ImprovedUI', '3.20', 'Mod', 41, true, 'ImprovedUI-366-3-20.zip'),
+      mod('mcm', 'Mod Configuration Menu', '1.31', 'Mod', 6, true, 'BG3MCM-9162-1-31.zip'),
+      mod('plb', 'Party Limit Begone', '2.0.1', 'Mod', 4, false, 'PartyLimitBegone-327-2-0-1.zip'),
+    ],
+    conflicts: [{ dest: 'Data/Public/Game/GUI/Library/StyleSheet.xaml', providers: ['ImprovedUI', 'Mod Configuration Menu'], winner: 'ImprovedUI' }],
+  },
+  { id: 'factorio', name: 'Factorio', runtime: 'Native', build: '18723544', support: 'none', mods: [], conflicts: [], settings: [] },
+  { id: 'ffxiv', name: 'FINAL FANTASY XIV Online', runtime: 'Proton 9.0', build: '17652011', support: 'none', mods: [], conflicts: [], settings: [] },
+];
+const G = id => games.find(g => g.id === id);
+const supported = () => games.filter(g => g.support !== 'none');
+const enabled = g => g.mods.filter(m => m.on).length;
+const conflictCount = (g, m) => g.conflicts.filter(c => c.providers.includes(m.name)).length;
+const KNOWN = {
+  cet: ['bin/x64/version.dll', 'bin/x64/global.ini', 'bin/x64/plugins/cyber_engine_tweaks.asi', 'bin/x64/plugins/cyber_engine_tweaks/ThirdParty_LICENSES', 'bin/x64/plugins/cyber_engine_tweaks/tweakdb/usedhashes.kark'],
+  r4e: ['bin/x64/winmm.dll', 'red4ext/RED4ext.dll', 'red4ext/LICENSE.txt', 'red4ext/THIRD_PARTY_LICENSES.txt'],
+  axl: ['red4ext/plugins/ArchiveXL/ArchiveXL.dll', 'r6/scripts/ArchiveXL/ArchiveXL.reds', 'r6/scripts/ArchiveXL/ArchiveXL.Migration.reds'],
+  rs: ['engine/config/base/scripts.ini', 'engine/tools/scc.exe', 'engine/tools/scc_lib.dll', 'r6/config/cybercmd/scc.toml'],
+};
+function filesFor(g, m) {
+  if (KNOWN[m.id]) return KNOWN[m.id];
+  const n = m.name.replace(/\W+/g, '');
+  if (g.id === 'bg3') return [`Mods/${n}.pak`, `Mods/${n}/meta.lsx`];
+  return [`archive/pc/mod/${n}.archive`, `r6/scripts/${n}/${n}.reds`, `r6/scripts/${n}/Config.reds`, `r6/tweaks/${n}/${n}.yaml`];
+}
+const kindOf = f => f.endsWith('.archive') ? 'archive' : f.endsWith('.reds') ? 'script' : f.endsWith('.dll') || f.endsWith('.asi') || f.endsWith('.exe') ? 'binary' : f.endsWith('.pak') ? 'pak' : 'config';
+
+/* ============ State helpers (mirror presentation.mjs) ============ */
+function status(g) {
+  if (g.support === 'none') return { t: 'dim', l: 'No integration' };
+  if (g.session === 'waiting') return { t: 'live', l: 'Waiting for Steam' };
+  if (g.session === 'running') return { t: 'live', l: 'Running' };
+  if (g.session === 'inspect') return { t: 'live', l: 'Projection mounted' };
+  if (g.session === 'cleaning') return { t: 'live', l: 'Cleaning up' };
+  if (g.plan === 'preparing') return { t: 'live', l: `Preparing ${g.progress}%` };
+  if (g.plan !== 'prepared') return { t: 'warn', l: 'Needs prepare' };
+  if (!g.steamOk) return { t: 'warn', l: 'Steam setup' };
+  return { t: 'ok', l: 'Ready' };
+}
+function blocker(g) {
+  if (g.support === 'none') return 'LGMod has no integration for this game yet.';
+  if (g.session) return '';
+  if (g.plan === 'preparing') return 'Wait for preparation to finish.';
+  if (g.plan !== 'prepared') return g.changes ? `${g.changes} change${g.changes > 1 ? 's' : ''} since the last prepare — prepare again to play.` : 'Prepare the mod plan first.';
+  if (!g.steamOk) return 'Add the LGMod wrapper to Steam launch options first.';
+  return '';
+}
+const pill = (g, extra = '') => { const s = status(g); return `<span class="pill ${s.t} ${extra}"><i class="dot"></i>${s.l}</span>`; };
+const planText = g => g.plan === 'preparing' ? `Preparing · ${g.progress}%` : g.plan === 'prepared' ? `${g.planFiles} files${g.verified ? ' · verified' : ''}` : g.changes ? `${g.changes} change${g.changes > 1 ? 's' : ''} pending` : 'Not prepared';
+const LAUNCH_CMD = `'/usr/bin/lgm' steam-hook -- %command%`;
+
+/* ============ Per-layout UI state ============ */
+const fresh = () => ({ view: 'library', game: 'cp2077', mod: 'cet', seg: 'all', menu: null, modal: null, drawer: false, expanded: 'cp2077' });
+const S = { page: 'overview', L: { 1: fresh(), 2: fresh(), 3: fresh(), 4: fresh(), 5: fresh() } };
+let cur = null; // state of the layout currently being rendered
+
+/* ============ Shared fragments ============ */
+function playBtn(g, size = '', full = false) {
+  const sz = size ? `btn ${size}` : 'btn';
+  if (g.session === 'waiting') return `<button class="${sz} live" disabled><span class="spin"></span>Waiting for Steam…</button>`;
+  if (g.session === 'running') return `<button class="${sz} live" disabled title="Exit the game normally to finish the session"><i class="dot"></i>Running</button>`;
+  if (g.session === 'cleaning') return `<button class="${sz} live" disabled><span class="spin"></span>Cleaning up…</button>`;
+  if (g.session === 'inspect') return `<button class="${sz}" data-act="deact:${g.id}">${I('stop', 13)}Deactivate projection</button>`;
+  const b = blocker(g); const key = `play-${g.id}`;
+  return `<div class="split ${size} ${full ? 'full' : ''}"><button class="${sz} pri" data-act="play:${g.id}" ${b ? 'disabled' : ''} title="${b}">${I('play', size === 'xl' ? 17 : 14)}Play modded</button><button class="${sz} pri caret ${b ? 'dimc' : ''}" data-act="menu:${key}" ${g.support === 'none' || (b && g.plan !== 'prepared') ? 'disabled' : ''} title="More launch options">${I('down', 14)}</button>${cur.menu === key ? playMenu(g) : ''}</div>`;
+}
+function playMenu(g) {
+  const ok = g.plan === 'prepared';
+  return `<div class="menu ${cur.menuUp ? 'up' : ''}">
+    <a data-act="${ok && g.steamOk ? 'play:' + g.id : 'noop'}">${I('bug')}<div>Play with DLL diagnostics<small>Proton DLL-loading log for this launch only</small></div></a>
+    <a data-act="${ok ? 'inspect:' + g.id : 'noop'}">${I('eye')}<div>Inspect projection only<small>Mount the modded view without launching</small></div></a>
+  </div>`;
+}
+function moreMenu(g, cls = '') {
+  const key = `more-${g.id}`;
+  return `<span style="position:relative;display:inline-flex"><button class="btn icon ${cls}" data-act="menu:${key}" title="More">${I('more')}</button>${cur.menu === key ? `<div class="menu ${cur.menuUp ? 'up' : ''}">
+    <a data-act="prep:${g.id}">${I('refresh')}<div>Re-prepare plan<small>Rebuild from the cached baseline</small></div></a>
+    <a data-act="verify:${g.id}">${I('shield')}<div>Verify plan<small>Re-hash plan and mod payloads</small></div></a>
+    <a data-act="steamedit:${g.id}">${I('term')}<div>Steam launch command</div></a>
+    <hr><a data-act="noop">${I('folder')}<div>Open captured output</div></a>
+    <a data-act="noop">${I('report')}<div>Export last session report</div></a>
+  </div>` : ''}</span>`;
+}
+function prepBtn(g, cls = '') {
+  if (g.support === 'none') return '';
+  if (g.plan === 'preparing') return `<button class="btn ${cls}" data-act="cancel:${g.id}"><span class="spin"></span>Cancel · ${g.progress}%</button>`;
+  if (g.plan === 'prepared') return '';
+  return `<button class="btn warnb ${cls}" data-act="prep:${g.id}" ${g.session ? 'disabled' : ''}>${I('refresh', 14)}Prepare</button>`;
+}
+const addBtn = (g, cls = '', label = 'Add mod') => g.support === 'none' ? '' : `<button class="btn ${cls}" data-act="import:${g.id}" ${g.session ? 'disabled' : ''}>${I('plus', 14)}${label}</button>`;
+const blockerLine = g => { const b = blocker(g); return b && g.support !== 'none' ? `<div class="blocker">${I('warn', 14)}<span>${b}</span></div>` : ''; };
+function steamBox(g) {
+  if (g.steamOk) return `<div style="display:flex;align-items:center;gap:8px"><span class="okc">${I('check', 14)}Steam launch options set</span><span class="sp"></span><button class="btn ghost sm" data-act="steamedit:${g.id}">Show</button></div>`;
+  return `<div class="steam">
+    <p class="muted">Steam → ${g.name} → Properties → Launch Options</p>
+    <div class="cmd mono"><span>${LAUNCH_CMD}</span><button class="btn ghost sm icon" title="Copy">${I('copy', 13)}</button></div>
+    <div class="row"><button class="btn sm" data-act="steamok:${g.id}">${I('check', 13)}I've added it</button><span class="dim" style="font-size:11.5px">Keep existing arguments after %command%</span></div>
+  </div>`;
+}
+function lastSession(g) {
+  if (!g.last) return `<div class="sess dim"><i class="dot"></i><div><b class="muted">No sessions yet</b><small>Play once to see framework health here.</small></div></div>`;
+  return `<div class="sess"><i class="dot tone-${g.last.tone}"></i><div><b>${g.last.title}</b><small>${g.last.when} · ${g.last.detail}</small></div></div>`;
+}
+function planLine(g) {
+  if (g.plan === 'preparing') return `<div style="display:grid;gap:6px"><span class="muted">Preparing projection · ${g.progress}%</span><div class="prog"><i style="width:${g.progress}%"></i></div></div>`;
+  if (g.plan === 'prepared') return `<span class="okc">${I(g.verified ? 'shield' : 'check', 14)}${g.planFiles} files${g.verified ? ' · verified' : ''}</span>`;
+  return `<span class="wc">${I('warn', 14)}${planText(g)}</span>`;
+}
+function gameTabs(g, overview = true) {
+  const on = k => (k === 'overview' && cur.view === 'library') || (k === 'mods' && cur.view === 'mods' && cur.seg !== 'conflicts') || (k === 'conflicts' && cur.view === 'mods' && cur.seg === 'conflicts') ? 'on' : '';
+  return `<nav class="gtabs">${overview ? `<a class="${on('overview')}" data-act="nav:library">Overview</a>` : ''}<a class="${on('mods')}" data-act="tab:mods">Mods<em>${g.mods.length}</em></a><a class="${on('conflicts')}" data-act="tab:conflicts">Conflicts<em class="${g.conflicts.length ? 'w' : ''}">${g.conflicts.length}</em></a></nav>`;
+}
+const crumb = (g, tag = 'h1') => `<div class="crumb"><a data-act="nav:library">Library</a>${I('right', 14)}<${tag}>${g.name}</${tag}></div>`;
+function segs(g) {
+  const s = cur.seg, n = g.mods.length, on = enabled(g);
+  const b = (k, l, c, w) => `<button class="${s === k ? 'on' : ''}" data-act="seg:${k}">${l}<em class="${w ? 'w' : ''}">${c}</em></button>`;
+  return `<div class="seg">${b('all', 'All', n)}${b('on', 'Enabled', on)}${b('off', 'Disabled', n - on)}</div>`;
+}
+const filtered = g => g.mods.filter(m => cur.seg === 'on' ? m.on : cur.seg === 'off' ? !m.on : true);
+function modTable(g, { dense = false, grouped = false } = {}) {
+  if (!g.mods.length) return `<div class="empty"><b>No mods yet</b>Add a ZIP, 7z or RAR archive — LGMod previews every destination before import.<div style="margin-top:14px">${addBtn(g, 'pri')}</div></div>`;
+  if (cur.seg === 'conflicts') return conflictTable(g);
+  const row = m => { const c = conflictCount(g, m); return `<div class="mr ${m.on ? '' : 'off'} ${cur.mod === m.id ? 'sel' : ''}" data-act="mod:${m.id}">
+    <span><button class="tog ${m.on ? 'on' : ''}" data-act="toggle:${g.id}:${m.id}" ${g.session ? 'disabled' : ''} aria-label="Toggle ${m.name}"></button></span>
+    <span class="nm"><b>${m.name}</b><span class="v">${m.ver}</span>${c ? `<span class="cf">${I('swap', 11)}${c}</span>` : ''}</span>
+    <span class="kind ${m.kind === 'Framework' ? 'fw' : ''}">${m.kind}</span><span class="num">${m.files}</span>
+    <span class="st ${m.on ? 'on' : ''}">${g.session ? 'Mounted' : m.on ? 'Enabled' : 'Disabled'}</span></div>`; };
+  const list = filtered(g);
+  const body = grouped
+    ? ['Framework', 'Mod'].map(k => { const r = list.filter(m => m.kind === k); return r.length ? `<div class="grp">${k === 'Framework' ? 'Frameworks' : 'Mods'} · ${r.length}</div>${r.map(row).join('')}` : ''; }).join('')
+    : list.map(row).join('');
+  return `<div class="mt ${dense ? 'dense' : ''}"><div class="mh"><span></span><span>Name</span><span>Type</span><span>Files</span><span style="text-align:right">State</span></div>${body}</div>`;
+}
+function conflictTable(g) {
+  if (!g.conflicts.length) return `<div class="empty"><b>No overlapping files</b>Every enabled mod writes unique paths.</div>`;
+  return `<div class="cft">${g.conflicts.map((c, i) => `<div class="cr"><div><b title="${c.dest}">${c.dest}</b><small>${c.providers.join(' · ')}</small></div>
+    <select class="sel-in" data-chg="win:${g.id}:${i}" ${g.session ? 'disabled' : ''}>${c.providers.map(p => `<option ${p === c.winner ? 'selected' : ''}>${p}</option>`).join('')}</select></div>`).join('')}</div>`;
+}
+function planBar(g, cls = 'planbar') {
+  if (g.plan === 'preparing') return `<div class="${cls}"><span class="spin" style="color:var(--g)"></span><span>Preparing projection…</span><div class="prog"><i style="width:${g.progress}%"></i></div><span class="mono dim">${g.progress}%</span><span class="sp"></span><button class="btn sm" data-act="cancel:${g.id}">Cancel</button></div>`;
+  if (g.plan === 'prepared') return `<div class="${cls}">${planLine(g)}<span class="dim">· baseline ${g.baseline} cached</span><span class="sp"></span><button class="btn sm ghost" data-act="verify:${g.id}">${g.verifying ? '<span class="spin"></span>Verifying…' : `${I('shield', 13)}Verify`}</button></div>`;
+  return `<div class="${cls}"><span class="wc">${I('warn', 14)}${g.changes ? `${g.changes} change${g.changes > 1 ? 's' : ''} since the last prepare` : 'Plan not prepared yet'}</span><span class="sp"></span><button class="btn sm pri" data-act="prep:${g.id}" ${g.session ? 'disabled' : ''}>Prepare</button></div>`;
+}
+function modDetail(g, m, { close = false } = {}) {
+  if (!m) return `<div class="empty"><b>Select a mod</b>Details, files and removal live here.</div>`;
+  const files = filesFor(g, m);
+  return `<div class="md">
+    <div style="display:flex;align-items:flex-start;gap:10px"><div style="flex:1;min-width:0"><div class="lbl">Name</div><div class="nmrow"><input class="inp" value="${m.name}"><button class="btn">Save</button></div></div>${close ? `<button class="btn ghost icon" data-act="close" style="margin-top:18px">${I('x')}</button>` : ''}</div>
+    <div class="facts"><div><span>State</span><b class="${m.on ? 'tone-ok' : ''}">${m.on ? 'Enabled' : 'Disabled'}</b></div><div><span>Version</span><b class="mono">${m.ver}</b></div><div><span>Files</span><b>${m.files} mapped</b></div><div><span>Type</span><b>${m.kind}</b></div></div>
+    <div><div class="lbl">Source</div><div class="cmd mono" style="color:var(--muted)"><span title="${m.src}">${m.src}</span></div></div>
+    ${conflictCount(g, m) ? `<div class="note">${I('swap', 14)}<span>Shares ${conflictCount(g, m)} file with another mod. <a data-act="tab:conflicts" style="color:inherit;text-decoration:underline;cursor:pointer">Resolve</a></span></div>` : ''}
+    <div><div class="lbl">Game destinations</div><div class="fmap">${files.map(f => `<div><span title="${f}">${f}</span><em>${kindOf(f)}</em></div>`).join('')}${m.files > files.length ? `<div class="dim"><span>+ ${m.files - files.length} more</span><em></em></div>` : ''}</div></div>
+    <div style="display:flex;align-items:center;gap:8px"><button class="btn danger sm" data-act="remove:${g.id}:${m.id}" ${g.session ? 'disabled' : ''}>${I('trash', 13)}Remove</button><span class="sp"></span><span class="mono dim" style="font-size:10.5px">sha256 ${m.hash}…</span></div>
+  </div>`;
+}
+function importDialog(gid) {
+  return `<div class="dlg">
+    <div class="dlg-h"><div style="flex:1;min-width:0"><b>Import mod</b><small>Appearance Menu Mod 2.8.1-790-2-8-1-1771249210.zip</small></div><button class="btn ghost icon" data-act="close">${I('x')}</button></div>
+    <div><div class="lbl">Name</div><input class="inp" style="width:100%" value="Appearance Menu Mod"></div>
+    <div class="facts c4"><div><span>Format</span><b>ZIP</b></div><div><span>Archive</span><b>14.2 MB</b></div><div><span>Unpacked</span><b>38.9 MB</b></div><div><span>Recognised</span><b>212 / 214</b></div></div>
+    <div class="note">${I('warn', 14)}<span>2 files have no game destination and will be skipped (README.md, preview.png).</span></div>
+    <div class="fmap three">
+      <div class="fh"><span>Archive</span><span></span><span>Game destination</span><em></em></div>
+      <div><span>bin/x64/plugins/cyber_engine_tweaks/mods/AppearanceMenuMod/init.lua</span><span class="dim">→</span><span>bin/x64/plugins/cyber_engine_tweaks/mods/AppearanceMenuMod/init.lua</span><em>script</em></div>
+      <div><span>archive/pc/mod/AMM_Props.archive</span><span class="dim">→</span><span>archive/pc/mod/AMM_Props.archive</span><em>archive</em></div>
+      <div><span>archive/pc/mod/AMM_Characters.archive</span><span class="dim">→</span><span>archive/pc/mod/AMM_Characters.archive</span><em>archive</em></div>
+      <div class="ign"><span>README.md</span><span>→</span><span>Ignored</span><em>—</em></div>
+    </div>
+    <div class="dlg-f"><span class="mono dim" style="font-size:10.5px">sha256 9f2c41d07a…</span><span class="sp"></span><button class="btn ghost" data-act="close">Cancel</button><button class="btn pri" data-act="doimport:${gid}">${I('archive', 14)}Import</button></div>
+  </div>`;
+}
+const overlays = g => cur.modal === 'import' ? `<div class="ovl" data-act="close">${importDialog(g.id)}</div>` : '';
+const navItems = g => [
+  { id: 'library', l: 'Library', i: 'grid', n: games.length },
+  { id: 'downloads', l: 'Downloads', i: 'download', soon: true },
+  { id: 'settings', l: 'Settings', i: 'gear', soon: true },
+];
+const svc = (txt = 'lgmd 0.1.0 · ready') => `<div class="svc"><i class="dot"></i><span>${txt}</span></div>`;
+function modsGame() { let g = G(cur.game); if (g.support === 'none') { g = supported()[0]; } return g; }
+
+/* ============ Layout 1 — Shelf + inspector ============ */
+function L1() {
+  const g = cur.view === 'mods' ? modsGame() : G(cur.game);
+  const nav = navItems().map(n => `<div class="nav-i ${n.id === 'library' ? 'on' : ''} ${n.soon ? 'soon' : ''}" data-act="${n.soon ? 'noop' : 'nav:' + n.id}">${I(n.i, 16)}<span>${n.l}</span><span class="n">${n.soon ? 'soon' : n.n}</span></div>`).join('');
+  let content, insp;
+  if (cur.view === 'library') {
+    content = `<div class="bar"><h1>Library</h1><span class="count">${games.length} games</span><span class="sp"></span><div class="search">${I('search', 14)}Search games<span class="kbd">/</span></div><button class="btn icon" title="Refresh">${I('refresh')}</button></div>
+      <div class="scroll" data-scroll="l1lib"><div class="shelf">${games.map(x => `<div class="poster ${x.id === cur.game ? 'sel' : ''} ${x.support === 'none' ? 'na' : ''}" data-act="game:${x.id}"><div class="art"><img src="${art(x.id, 'cover')}" alt="">${pill(x)}${x.support !== 'none' && !blocker(x) ? `<span class="play" data-act="play:${x.id}">${I('play', 13)}</span>` : ''}</div><div class="cap">${x.name}</div><div class="sub">${x.support === 'none' ? x.runtime : `${enabled(x)} of ${x.mods.length} mods`}</div></div>`).join('')}
+        <div class="poster add"><div class="art"><div>${I('plus', 22)}<span>Add non-Steam game</span></div></div></div></div></div>`;
+    const prep = prepBtn(g);
+    insp = g.support === 'none'
+      ? `<div class="banner"><img src="${art(g.id, 'header')}" alt=""></div><div><div class="ttl">${g.name}</div><div class="meta">Steam · ${g.runtime} · build ${g.build}</div></div><div class="note g" style="color:var(--muted);background:var(--panel)">${I('shield', 14)}<span>No LGMod integration yet. This game is detected and left untouched.</span></div>`
+      : `<div class="banner"><img src="${art(g.id, 'header')}" alt=""></div>
+        <div><div style="display:flex;align-items:center;gap:8px"><div class="ttl">${g.name}</div><span class="sp"></span>${pill(g)}</div><div class="meta">Steam · ${g.runtime} · build ${g.build}</div></div>
+        ${playBtn(g, 'lg', true)}
+        ${prep ? `<div class="row">${prep}</div>` : ''}
+        <div class="row"><button class="btn" data-act="modsfor:${g.id}">${I('layers', 14)}Mods</button>${addBtn(g)}${moreMenu(g)}</div>
+        ${blockerLine(g)}
+        <div class="kv">
+          <div><span>Mods</span><a data-act="modsfor:${g.id}">${enabled(g)} of ${g.mods.length} enabled ${I('right', 12)}</a></div>
+          <div><span>Conflicts</span>${g.conflicts.length ? `<a data-act="tab:conflicts"><span class="cf">${I('swap', 11)}${g.conflicts.length} resolved</span></a>` : '<span>None</span>'}</div>
+          <div><span>Launch plan</span>${g.plan === 'preparing' ? `<span class="muted">${g.progress}%</span>` : planLine(g)}</div>
+          <div><span>Baseline</span><span>${g.baseline}</span></div>
+        </div>
+        ${g.plan === 'preparing' ? `<div class="prog"><i style="width:${g.progress}%"></i></div>` : ''}
+        <div class="card"><div class="ch">Steam launch</div>${steamBox(g)}</div>
+        <div class="card"><div class="ch">Last session<span class="sp"></span>${g.last ? '<button class="btn ghost sm">Report</button>' : ''}</div>${lastSession(g)}</div>`;
+  } else {
+    const m = g.mods.find(x => x.id === cur.mod) || g.mods[0];
+    content = `<div class="bar">${crumb(g)}<span class="sp"></span>${pill(g)}${playBtn(g)}</div>
+      <div class="tabrow">${gameTabs(g, false)}<span class="sp"></span>${cur.seg !== 'conflicts' ? segs(g) : ''}${addBtn(g, 'pri sm')}</div>
+      <div class="scroll" data-scroll="l1mods">${modTable(g)}</div>${planBar(g)}`;
+    insp = cur.seg === 'conflicts'
+      ? `<div class="ch" style="font-size:14px">Overlapping files</div><p class="muted" style="margin:0;font-size:12.5px">When two mods ship the same path, the selected mod's copy is used. Changing a winner invalidates the launch plan.</p>`
+      : modDetail(g, m);
+  }
+  return `<div class="app L1"><aside class="nav">${BRAND()}${nav}${svc()}</aside><section class="content">${content}</section><aside class="insp" data-scroll="l1insp">${insp}</aside>${overlays(g)}</div>`;
+}
+
+/* ============ Layout 2 — Rail + game list ============ */
+function L2() {
+  const g = cur.view === 'mods' ? modsGame() : G(cur.game);
+  const rail = navItems().map(n => `<div class="ri ${n.id === 'library' ? 'on' : ''} ${n.soon ? 'soon' : ''}" data-act="${n.soon ? 'noop' : 'nav:' + n.id}" title="${n.l}${n.soon ? ' (soon)' : ''}">${I(n.i, 19)}</div>`).join('');
+  const item = x => `<div class="gi ${x.id === g.id ? 'on' : ''} ${x.support === 'none' ? 'na' : ''}" data-act="game:${x.id}"><img src="${art(x.id, 'header')}" alt=""><div><b>${x.name}</b><small>${x.support === 'none' ? x.runtime : `<span class="tone-${status(x).t === 'warn' ? 'warn' : 'ok'}">●</span>${status(x).l} · ${x.mods.length} mods`}</small></div></div>`;
+  const list = `<div class="grp"><span>Modded</span><span>${supported().length}</span></div>${supported().map(item).join('')}<div class="grp"><span>Detected</span><span>${games.length - supported().length}</span></div>${games.filter(x => x.support === 'none').map(item).join('')}`;
+  const mods = cur.view === 'mods';
+  let page = `<div class="hero2 ${mods ? 'sm' : ''}" style="background-image:url(${art(g.id, 'hero')})"><img class="logo" src="${art(g.id, 'logo')}" alt="${g.name}">${pill(g)}</div>
+    <div class="act2">${g.support === 'none' ? `<span class="muted">No LGMod integration yet — this game is detected and left untouched.</span>` : `${playBtn(g, 'lg')}${prepBtn(g, 'lg')}${mods ? '' : addBtn(g, 'lg')}${moreMenu(g, 'lg')}`}
+      <div class="meta"><div>Runtime<b>${g.runtime}</b></div><div>Build<b>${g.build}</b></div>${g.support === 'none' ? '' : `<div>Plan<b>${planText(g)}</b></div>`}</div></div>`;
+  if (g.support !== 'none' && !mods) {
+    page += `${blocker(g) ? `<div style="padding:0 30px 14px">${blockerLine(g)}</div>` : ''}<div class="tabrow">${gameTabs(g)}</div>
+      <div class="cols2"><div class="card mini"><div class="ch">Mods<span class="count">${enabled(g)} of ${g.mods.length} enabled</span><span class="sp"></span><button class="btn ghost sm" data-act="tab:mods">All mods ${I('right', 12)}</button></div>
+        ${g.mods.slice(0, 7).map(m => `<div class="mr2"><button class="tog ${m.on ? 'on' : ''}" data-act="toggle:${g.id}:${m.id}" ${g.session ? 'disabled' : ''}></button><b>${m.name}</b><span class="v">${m.ver}</span></div>`).join('')}
+        ${g.mods.length > 7 ? `<div class="mr2"><span class="dim" style="font-size:12px">+ ${g.mods.length - 7} more</span></div>` : ''}</div>
+        <div class="stack">${g.plan === 'preparing' ? `<div class="card">${planLine(g)}</div>` : ''}
+          <div class="card"><div class="ch">Steam launch</div>${steamBox(g)}</div>
+          <div class="card"><div class="ch">Last session<span class="sp"></span>${g.last ? '<button class="btn ghost sm">Report</button>' : ''}</div>${lastSession(g)}</div></div></div>`;
+  } else if (mods) {
+    page += `<div class="tabrow">${gameTabs(g)}<span class="sp"></span>${cur.seg !== 'conflicts' ? segs(g) : ''}${addBtn(g, 'pri sm')}</div>${modTable(g, { grouped: true })}${planBar(g)}`;
+  }
+  const m = g.mods.find(x => x.id === cur.mod);
+  return `<div class="app L2"><nav class="rail"><div class="mk">${MARK}</div>${rail}<i class="svcd" title="lgmd 0.1.0 · ready"></i></nav>
+    <aside class="glist"><div class="hd"><div class="search">${I('search', 14)}Search</div><button class="btn icon" title="Refresh">${I('refresh')}</button></div><div style="overflow:auto;flex:1" data-scroll="l2list">${list}</div><div class="foot"><button class="btn ghost sm" style="width:100%;justify-content:flex-start">${I('plus', 13)}Add non-Steam game</button></div></aside>
+    <section class="page" data-scroll="l2page">${page}</section>
+    ${mods && cur.drawer && m && cur.seg !== 'conflicts' ? `<div class="drawer">${modDetail(g, m, { close: true })}</div>` : ''}${overlays(g)}</div>`;
+}
+
+/* ============ Layout 3 — Top bar + hero ============ */
+function L3() {
+  const g = cur.view === 'mods' ? modsGame() : G(cur.game);
+  const mods = cur.view === 'mods';
+  const tabs = navItems().map(n => `<a class="${n.id === 'library' ? 'on' : ''} ${n.soon ? 'soon' : ''}" data-act="${n.soon ? 'noop' : 'nav:' + n.id}">${n.l}${n.soon ? '<em>soon</em>' : ''}</a>`).join('');
+  const strip = `<div class="strip3">${games.map(x => `<div class="cap3 ${x.id === g.id ? 'on' : ''} ${x.support === 'none' ? 'na' : ''}" data-act="game:${x.id}" title="${x.name}"><img src="${art(x.id, 'cover')}" alt=""><i class="dot tone-${status(x).t === 'warn' ? 'warn' : 'ok'}" style="${status(x).t === 'dim' ? 'background:#3a443e;box-shadow:none' : ''}"></i></div>`).join('')}</div>`;
+  const hero = `<div class="hero3 ${mods ? 'sm' : ''}" style="background-image:url(${art(g.id, 'hero')})"><div class="inner">
+      <img class="logo" src="${art(g.id, 'logo')}" alt="${g.name}">
+      <div class="ml">${pill(g)}<span>Steam</span><i></i><span>${g.runtime}</span><i></i><span>build ${g.build}</span></div>
+      ${g.support === 'none' ? `<span class="muted">No LGMod integration yet — detected and left untouched.</span>` : `<div class="acts">${playBtn(g, mods ? 'lg' : 'xl')}${prepBtn(g, 'lg')}${mods ? '' : addBtn(g, 'lg')}${moreMenu(g, 'lg')}</div>${mods ? '' : blockerLine(g)}`}
+    </div>${strip}</div>`;
+  let body;
+  if (!mods) {
+    const tile = (t, inner, foot = '') => `<div class="card"><div class="ch">${t}</div>${inner}<div class="foot">${foot}</div></div>`;
+    body = hero + (g.support === 'none' ? '' : `<div class="tabrow">${gameTabs(g)}</div><div class="tiles3">
+        ${tile('Mods', `<div class="big3">${enabled(g)}<span class="dim" style="font-size:14px;font-weight:500"> / ${g.mods.length} enabled</span></div><div class="muted" style="font-size:12px;margin-top:2px">${g.conflicts.length} overlapping file${g.conflicts.length === 1 ? '' : 's'} resolved</div>`, `<button class="btn sm" data-act="tab:mods">All mods ${I('right', 12)}</button>`)}
+        ${tile('Steam launch', steamBox(g))}
+        ${tile('Last session', lastSession(g), g.last ? '<button class="btn sm ghost">View report</button>' : '')}
+      </div>`);
+  } else {
+    const m = g.mods.find(x => x.id === cur.mod) || g.mods[0];
+    const list = filtered(g);
+    const row = x => `<div class="mr3 ${x.on ? '' : 'off'} ${cur.mod === x.id ? 'sel' : ''}" data-act="mod:${x.id}"><button class="tog ${x.on ? 'on' : ''}" data-act="toggle:${g.id}:${x.id}" ${g.session ? 'disabled' : ''}></button><div><b>${x.name}</b><small>${x.ver} · ${x.files} files</small></div>${conflictCount(g, x) ? `<span class="cf">${I('swap', 11)}${conflictCount(g, x)}</span>` : ''}</div>`;
+    const lp = ['Framework', 'Mod'].map(k => { const r = list.filter(x => x.kind === k); return r.length ? `<div class="grp">${k === 'Framework' ? 'Frameworks' : 'Mods'}</div>${r.map(row).join('')}` : ''; }).join('');
+    body = hero + `<div class="tabrow">${gameTabs(g)}<span class="sp"></span>${cur.seg !== 'conflicts' ? segs(g) : ''}${addBtn(g, 'pri sm')}</div>`
+      + (cur.seg === 'conflicts' ? `<div class="scroll" data-scroll="l3cf">${conflictTable(g)}</div>${planBar(g)}`
+        : `<div class="md3"><div class="lp"><div class="scroll ml3" data-scroll="l3list">${lp}</div>${planBar(g)}</div>
+          <div class="rp" data-scroll="l3rp">${m ? `<div class="nm3"><input value="${m.name}"><span class="pill ${m.on ? 'ok' : 'dim'}"><i class="dot"></i>${m.on ? 'Enabled' : 'Disabled'}</span></div><div style="height:14px"></div>${modDetail(g, m).replace(/<div style="display:flex;align-items:flex-start;gap:10px">[\s\S]*?<\/div><\/div><\/div>/, '')}` : ''}</div></div>`);
+  }
+  return `<div class="app L3"><header class="top3">${BRAND()}<nav class="tabs3">${tabs}</nav><span class="sp"></span><div class="search">${I('search', 14)}Search games and mods<span class="kbd">Ctrl K</span></div>${svc('lgmd ready')}<button class="btn icon ghost" title="Refresh">${I('refresh')}</button></header>
+    <div class="body3 ${mods ? 'mods' : ''}" data-scroll="l3body">${body}</div>${overlays(g)}</div>`;
+}
+
+/* ============ Layout 4 — Dense table ============ */
+function L4() {
+  const g = cur.view === 'mods' ? modsGame() : G(cur.game);
+  const side = `${BRAND()}
+    <div class="nav-i ${cur.view === 'library' ? 'on' : ''}" data-act="nav:library">${I('grid', 16)}<span>Library</span><span class="n">${games.length}</span></div>
+    ${supported().map(x => `<div class="sub ${cur.view === 'mods' && x.id === g.id ? 'on' : ''}" data-act="modsfor:${x.id}"><i class="dot tone-${status(x).t === 'warn' ? 'warn' : 'ok'}"></i>${x.name}<span class="n">${x.mods.length}</span></div>`).join('')}
+    <div class="nav-i soon">${I('download', 16)}<span>Downloads</span><span class="n">soon</span></div>
+    <div class="nav-i soon">${I('gear', 16)}<span>Settings</span></div>`;
+  let main;
+  if (cur.view === 'library') {
+    const rows = games.map(x => {
+      const open = cur.expanded === x.id && x.support !== 'none';
+      return `<div class="gr ${open ? 'on' : ''} ${x.support === 'none' ? 'na' : ''}" data-act="expand:${x.id}"><img src="${art(x.id, 'cover')}" alt=""><div><b>${x.name}</b><small>Steam · ${x.support === 'none' ? 'no integration' : x.support === 'preview' ? 'preview integration' : 'supported'}</small></div>
+        <span class="m">${x.runtime}</span><span class="m">${x.build}</span><span class="m">${x.support === 'none' ? '—' : `${enabled(x)}/${x.mods.length}`}</span><span>${pill(x)}</span>
+        <div class="acts">${x.support === 'none' ? '' : `${x.plan !== 'prepared' && !x.session ? prepBtn(x, 'sm') : ''}<button class="btn sm icon" data-act="modsfor:${x.id}" title="Mods">${I('layers', 14)}</button>${playBtn(x, 'sm')}`}</div></div>
+        ${open ? `<div class="gx"><div class="card"><div class="ch">Launch plan<span class="sp"></span>${moreMenu(x, 'sm')}</div>
+            <div class="kv"><div><span>Status</span>${planLine(x)}</div><div><span>Baseline</span><span>${x.baseline}</span></div><div><span>Mods</span><a data-act="modsfor:${x.id}">${enabled(x)} of ${x.mods.length} enabled · ${x.conflicts.length} conflicts</a></div></div>${blockerLine(x)}</div>
+          <div class="card"><div class="ch">Steam launch</div>${steamBox(x)}</div>
+          <div class="card"><div class="ch">Last session<span class="sp"></span>${x.last ? '<button class="btn ghost sm">Report</button>' : ''}</div>${lastSession(x)}</div></div>` : ''}`;
+    }).join('');
+    main = `<div class="bar"><h1>Library</h1><span class="sp"></span><div class="search">${I('search', 14)}Search games</div><button class="btn icon" title="Refresh">${I('refresh')}</button></div>
+      <div class="scroll" data-scroll="l4lib"><div class="gt"><div class="gh"><span></span><span>Game</span><span>Runtime</span><span>Build</span><span>Mods</span><span>Status</span><span></span></div>${rows}</div></div>`;
+  } else {
+    const m = g.mods.find(x => x.id === cur.mod);
+    main = `<div class="bar">${crumb(g)}<span class="sp"></span>${pill(g)}${playBtn(g, 'sm')}</div>
+      <div class="tabrow">${gameTabs(g, false)}<span class="sp"></span>${cur.seg !== 'conflicts' ? segs(g) : ''}<div class="search" style="min-width:170px">${I('search', 14)}Filter</div>${addBtn(g, 'pri sm')}</div>
+      <div class="scroll" data-scroll="l4mods">${modTable(g, { dense: true, grouped: true })}</div>
+      ${planBar(g, 'actionbar')}
+      ${cur.drawer && m && cur.seg !== 'conflicts' ? `<div class="drawer" style="bottom:28px">${modDetail(g, m, { close: true })}</div>` : ''}`;
+  }
+  return `<div class="app L4"><aside class="side">${side}</aside><section class="main">${main}</section>
+    <footer class="status">${svc('lgmd 0.1.0 · API 3')}<span>$XDG_RUNTIME_DIR/lgmd.sock</span><span class="sp"></span><span>local only · no telemetry</span></footer>${overlays(g)}</div>`;
+}
+
+/* ============ Layout 5 — Launch dock ============ */
+function L5() {
+  const g = cur.view === 'mods' ? modsGame() : G(cur.game);
+  const active = g.support === 'none' ? supported()[0] : g;
+  const tabs = navItems().map(n => `<a class="${n.id === 'library' ? 'on' : ''} ${n.soon ? 'soon' : ''}" data-act="${n.soon ? 'noop' : 'nav:' + n.id}">${I(n.i, 15)}${n.l}${n.soon ? '<em>soon</em>' : `<em>${n.n}</em>`}</a>`).join('');
+  let body;
+  if (cur.view === 'library') {
+    body = `<div class="hd5"><h1>Library</h1><span class="sp"></span><div class="search">${I('search', 14)}Search<span class="kbd">Ctrl K</span></div><button class="btn icon" title="Refresh">${I('refresh')}</button></div>
+      ${games.map(x => x.support === 'none'
+        ? `<div class="bc na" data-act="game:${x.id}"><img src="${art(x.id, 'header')}" alt=""><div><div class="t" style="font-size:14px">${x.name}</div><div class="mm">steam · ${x.runtime.toLowerCase()} · no integration yet</div></div><div class="r">${pill(x)}</div></div>`
+        : `<div class="bc ${x.id === g.id ? 'on' : ''}" data-act="game:${x.id}"><img src="${art(x.id, 'header')}" alt=""><div><div class="t">${x.name}</div><div class="mm">steam · ${x.runtime.toLowerCase()} · build ${x.build}</div>
+            <div class="stats"><div><span>mods</span><b>${enabled(x)} / ${x.mods.length}</b></div><div><span>plan</span><b>${planText(x)}</b></div><div><span>last run</span><b>${x.last ? x.last.when : '—'}</b></div></div></div>
+            <div class="r">${pill(x)}<div style="display:flex;gap:6px">${addBtn(x, 'sm')}<button class="btn sm" data-act="modsfor:${x.id}">${I('layers', 13)}Mods</button></div></div></div>`).join('')}
+      <div class="bc na" style="opacity:.8;grid-template-columns:1fr;place-items:center;border-style:dashed;cursor:pointer;color:var(--muted);height:54px">${I('plus', 16)}</div>`;
+  } else {
+    const m = g.mods.find(x => x.id === cur.mod);
+    body = `<div class="hd5">${crumb(g)}<span style="width:14px"></span>${gameTabs(g, false)}<span class="sp"></span>${cur.seg !== 'conflicts' ? segs(g) : ''}</div>
+      ${cur.seg === 'conflicts' ? `<div class="card" style="padding:0">${conflictTable(g)}</div>` : `<div class="m5"><div>${filtered(g).map(x => `<div class="mc ${x.on ? 'on' : 'off'} ${cur.mod === x.id ? 'sel' : ''}" data-act="mod:${x.id}"><i class="stripe"></i><div><b>${x.name}</b><small>v${x.ver} · ${x.files} files · ${x.kind.toLowerCase()}</small></div>${conflictCount(g, x) ? `<span class="cf">${I('swap', 11)}${conflictCount(g, x)}</span>` : ''}<button class="tog ${x.on ? 'on' : ''}" data-act="toggle:${g.id}:${x.id}" ${g.session ? 'disabled' : ''}></button></div>`).join('')}</div>
+        <div class="stack"><div class="drop" data-act="import:${g.id}">${I('upload', 22)}<b>Drop an archive</b><span>.zip · .7z · .rar — previewed before import</span></div>
+        ${m ? `<div class="card">${modDetail(g, m)}</div>` : ''}</div></div>`}`;
+  }
+  const s = status(active);
+  const dock = `<footer class="dock"><div class="gm"><img src="${art(active.id, 'cover')}" alt=""><div style="min-width:0"><b>${active.name}</b><small>${active.runtime.toLowerCase()} · ${enabled(active)} mods</small></div></div>
+    <div class="mid"><div><span>plan</span>${active.plan === 'preparing' ? `<b>${active.progress}%</b><div class="prog"><i style="width:${active.progress}%"></i></div>` : `<b class="${active.plan === 'prepared' ? 'tone-ok' : 'tone-warn'}">${I(active.plan === 'prepared' ? 'check' : 'warn', 13)}${planText(active)}</b>`}</div>
+      <div><span>steam launch</span><b class="${active.steamOk ? 'tone-ok' : 'tone-warn'}">${active.steamOk ? `${I('check', 13)}configured` : `<a data-act="steamedit:${active.id}" style="cursor:pointer;text-decoration:underline">${I('term', 13)}set up</a>`}</b></div>
+      <div><span>session</span><b class="${s.t === 'live' ? 'tone-ok' : ''}">${active.session ? `<i class="dot"></i>${s.l}` : active.last ? `<span class="muted">${active.last.title}</span>` : '<span class="dim">none yet</span>'}</b></div></div>
+    <div class="r">${prepBtn(active, 'lg')}${moreMenu(active, 'lg')}${playBtn(active, 'xl')}</div></footer>`;
+  return `<div class="app L5"><header class="top5"><div class="brand">${MARK}<b style="font-weight:700">lg<span>mod</span></b></div><nav class="nav5">${tabs}</nav><span class="sp"></span>${svc('lgmd ready')}</header>
+    <div class="body5" data-scroll="l5body">${body}</div>${dock}${overlays(active)}
+    ${cur.modal === 'steam' ? `<div class="ovl" data-act="close"><div class="dlg" style="width:520px"><div class="dlg-h"><div style="flex:1"><b>Steam launch options</b></div><button class="btn ghost icon" data-act="close">${I('x')}</button></div>${steamBox({ ...active, steamOk: false })}</div></div>` : ''}</div>`;
+}
+
+const LAYOUTS = {
+  1: { f: L1, t: 'Shelf + inspector', d: 'Steam-style poster grid with a right-hand inspector for the selected game. Opening a game (Mods button) shows its Mods and Conflicts tabs, with the same inspector reused for mod details — no modals.',
+       why: ['Familiar Steam-library look; cover art does the identifying', 'Everything for the selected game is visible without navigating away', 'Inspector is reused for mod details inside the game, so there are no modals'],
+       cost: ['Three columns get tight below ~1100px; the inspector would become a drawer', 'Posters use a lot of space when you have many unsupported games'],
+       best: ['You want it to feel like a game launcher first', 'Most games will have only a few actions at a time'] },
+  2: { f: L2, t: 'Rail + game list', d: 'Heroic/Lutris-style: an icon rail, an always-visible game list and a game page with Overview / Mods / Conflicts tabs under the hero. The hero shrinks on the Mods tab, and picking another game keeps you on the same tab.',
+       why: ['The game list scales to dozens of games', 'The game page has room for hero art, actions and a quick mod list', 'Mods are a tab of the game, and the game list beside them is the natural way to switch'],
+       cost: ['The 56px rail hides labels until you learn the icons', 'The hero art pushes secondary info below the fold at 800px tall'],
+       best: ['Many installed games, few of them modded', 'You like the Heroic / Lutris / Steam Deck desktop feel'] },
+  3: { f: L3, t: 'Top bar + hero', d: 'A slim top bar and a full-bleed hero with a cover strip to switch games. Overview / Mods / Conflicts tabs sit under the hero; on Mods the hero collapses to a band and the list/detail split takes over.',
+       why: ['The most cinematic and “product-like” of the five', 'The top bar gives content the full width', 'Master/detail Mods view is quick for renaming and inspecting'],
+       cost: ['The hero takes ~45% of the viewport', 'The cover strip needs horizontal scrolling past ~8 games'],
+       best: ['A small number of heavily modded games', 'Showcase/screenshot appeal matters'] },
+  4: { f: L4, t: 'Dense table', d: 'A productivity layout. Games are table rows that expand inline for plan, Steam setup and last session. Modded games are nested under Library in the sidebar and open a game page with Mods / Conflicts tabs.',
+       why: ['Most compact: every game’s state is visible at once', 'Modded games under Library in the sidebar are one click from their mods', 'The status bar carries lgmd version and socket at low visual cost'],
+       cost: ['The least “gamey” option; art is thumbnail-only', 'Expanded rows push other games down'],
+       best: ['You value density and scanning over visuals', 'You plan to support many games and profiles later'] },
+  5: { f: L5, t: 'Launch dock', d: 'A persistent bottom dock (like a music player bar) follows the active game across every view, so Play, Prepare and plan status stay one click away while you’re on a game’s Mods tab. Mono accents lean into the lgm/lgmd CLI identity.',
+       why: ['Play is reachable from any view, including mid-way through managing mods', 'Banner cards show stats per game without opening anything', 'The drop zone makes “Add a mod” obvious'],
+       cost: ['The dock costs ~80px of height on every screen', 'It tracks one active game at a time'],
+       best: ['You toggle mods and relaunch often', 'You like the CLI-flavoured branding'] },
+};
+
+/* ============ Pages ============ */
+function stage(n) { cur = S.L[n]; cur.menuUp = n === 5; const h = LAYOUTS[n].f(); return `<div class="stage"><div class="fwrap"><div class="frame">${h}</div></div></div>`; }
+function layoutPage(n) {
+  const L = LAYOUTS[n], st = S.L[n];
+  return `<section class="lay-head"><div><h2>${n} · ${L.t}</h2><p>${L.d}</p></div>
+    <div class="seg"><button class="${st.view === 'library' ? 'on' : ''}" data-deck="view:${n}:library">Library</button><button class="${st.view === 'mods' ? 'on' : ''}" data-deck="view:${n}:mods">Game › Mods</button></div></section>
+    ${stage(n)}
+    <div class="hint">Everything is clickable: switch games, toggle mods, Prepare, Play (simulated Steam session), the ▾ menu next to Play, ⋯ menus, Add mod, Conflicts.</div>
+    <div class="notes"><div><b>Why it works</b><ul>${L.why.map(x => `<li>${x}</li>`).join('')}</ul></div><div><b>Trade-offs</b><ul>${L.cost.map(x => `<li>${x}</li>`).join('')}</ul></div><div><b>Pick this if</b><ul>${L.best.map(x => `<li>${x}</li>`).join('')}</ul></div></div>`;
+}
+const INVENTORY = [
+  ['Refresh library', 'library_snapshot', 'Topbar “Refresh” + overline/H1/subtitle', 'Icon button beside search'],
+  ['Add a mod / Add another / Choose archive', 'preview_archive', '3 buttons in 3 places', 'One “Add mod” on the game and on its Mods tab (drop zone in 5)'],
+  ['Import / Cancel import', 'start_import · cancel_operation', 'Modal with overline + H2', 'Same modal titled “Import mod”, one title'],
+  ['Enable / disable mod', 'set_mod_enabled', 'Library list', 'Game › Mods tab (plus a quick list on the game overview in 2)'],
+  ['Rename / Remove mod', 'get_mod · rename_mod · remove_mod', 'Modal', 'Inspector, drawer or detail pane (no modal)'],
+  ['Choose conflict winner', 'set_conflict_winner', '“LOAD ORDER” section under the list', 'Game › Conflicts tab, badge on affected mod rows'],
+  ['Prepare / Prepare again / Cancel', 'prepare_mods · cancel_operation', 'Always-visible button', 'Shown only when the plan is stale; “Re-prepare” moves to ⋯'],
+  ['Verify plan', 'verify_generation', 'Plan card', 'Plan bar under the Mods tab + ⋯ menu'],
+  ['Play modded', 'launch_modded', 'Secondary-styled button', 'Primary button; the blocker reason shows inline'],
+  ['Proton DLL diagnostics (next launch)', 'launch_modded{diagnosticLogging}', 'Checkbox in Steam setup', 'Play ▾ menu item'],
+  ['Inspect projection without launching', 'activate_mods', 'Text button', 'Play ▾ menu item'],
+  ['Deactivate / Recover session', 'deactivate_mods', 'Two duplicate buttons', 'Replaces Play while a projection is mounted'],
+  ['Steam launch command + confirm', 'session.launchOptions', 'Large always-on section', 'One-time setup card that collapses to “✓ set”'],
+  ['Use defaults (retained settings)', 'reset_owner_settings', 'Section at the bottom', 'Inline blocker on the game, only when incompatible'],
+  ['Session report / export JSON', 'export_session_report', 'Huge inline section', '“Last session” one-liner → report drawer'],
+  ['Dismiss error', '—', 'Inline red card', 'Toast'],
+];
+function overview() {
+  const th = n => { cur = { ...fresh(), menuUp: n === 5 }; return `<div class="thumb" data-deck="page:${n}"><div class="tf"><div class="frame" data-thumb>${LAYOUTS[n].f()}</div></div><b>${n} · ${LAYOUTS[n].t}</b><span>${LAYOUTS[n].d.split('. ')[0]}.</span></div>`; };
+  return `<section class="lay-head"><div><h2>Five layouts for a multi-game LGMod</h2><p>Each concept uses the same live mock data: Cyberpunk 2077 (ready), Baldur’s Gate 3 (needs prepare and Steam setup), and two detected games without an integration. The top-level nav is just Library / Downloads / Settings; mods always live inside a game (Game › Mods, Game › Conflicts), and each screen has one title.</p></div></section>
+    <div class="ov-grid">${[1, 2, 3, 4, 5].map(th).join('')}
+      <div class="thumb" data-deck="page:brand" style="display:grid;align-content:center;justify-items:center;gap:10px;min-height:200px"><div style="display:flex;gap:14px"><img src="brand/lgm-icon-beam.svg" width="80" height="80" alt=""><img src="brand/lgm-icon-antenna.svg" width="80" height="80" alt=""></div><b style="margin:0">Brand · Little Green Man</b><span style="text-align:center">Two icon candidates: Beam and Antenna</span></div></div>
+    <div class="two"><div class="panel"><h3>Heading clean-up</h3><div class="before-after"><div><span class="tag">Before</span>
+      <p><s>GAME LIBRARY</s> (overline)</p><p><s>Your games</s> (H1)</p><p><s>Manage modded games without…</s> (subtitle)</p><p><s>Installed</s> (H2) · <s>1 game</s></p><p><s>Cyberpunk 2077</s> (H2 again) + <s>NIGHT CITY // 2077</s> + description</p><p><s>Installed mods / Stored outside…</s> · <s>LOAD ORDER</s> · <s>Steam launch setup</s>…</p></div>
+      <div><span class="tag g">After</span><p><b>Library</b>, or the game’s name with a <b>Library ›</b> breadcrumb — one title per screen.</p><p>The game is identified by its art/logo, not another heading.</p><p>Card labels are plain small text (“Steam launch”, “Last session”), never overline + heading + subtitle.</p><p>Explanatory copy appears only when something needs action (the blocker line).</p></div></div></div>
+      <div class="panel"><h3>Structure shared by all five</h3><div class="before-after" style="grid-template-columns:1fr"><div>
+        <p><b>Library</b> — every detected game; supported ones show status (Ready / Needs prepare / Steam setup / Running), and unsupported ones are greyed and left untouched.</p>
+        <p><b>Game actions</b> — Play modded (primary, ▾ for diagnostics and inspect-only), Prepare (only when stale), Add mod, ⋯ (re-prepare, verify, Steam command, output folder, export report).</p>
+        <p><b>Game › Mods / Conflicts</b> — tabs on the game, never a top-level section. All / Enabled / Disabled filter, details inline, and a plan bar that says when to prepare again. Switching game keeps you on the same tab.</p>
+        <p><b>Downloads / Settings</b> — kept as “soon” placeholders.</p></div></div></div></div>
+    <div class="panel"><h3>Action inventory (from App.tsx)</h3><table class="inv"><thead><tr><th>Action</th><th>Daemon call</th><th>Today</th><th>Proposed home</th></tr></thead><tbody>${INVENTORY.map(r => `<tr><td>${r[0]}</td><td><code>${r[1]}</code></td><td class="muted">${r[2]}</td><td>${r[3]}</td></tr>`).join('')}</tbody></table></div>`;
+}
+function components() {
+  cur = { ...fresh(), menu: null };
+  const cp = { ...G('cp2077'), session: null, plan: 'prepared' };
+  const st = (label, g) => `<div><span>${label}</span><div style="display:flex;gap:8px;align-items:center">${playBtn(g)}${pill(g)}</div></div>`;
+  return `<section class="lay-head"><div><h2>Shared components</h2><p>States and dialogs every layout reuses. Each maps directly to an existing state in <code class="mono">presentation.mjs</code> or <code class="mono">App.tsx</code>.</p></div></section>
+  <div class="comp">
+    <div class="panel"><h3>Play button states</h3><div class="app"><div class="statelist">
+      ${st('Ready', cp)}
+      ${st('Blocked (stale plan)', { ...cp, plan: 'stale', changes: 2 })}
+      ${st('Blocked (Steam setup)', { ...cp, steamOk: false })}
+      ${st('Preparing', { ...cp, plan: 'preparing', progress: 42 })}
+      ${st('Waiting for Steam', { ...cp, session: 'waiting' })}
+      ${st('Running', { ...cp, session: 'running' })}
+      ${st('Inspect-only mount', { ...cp, session: 'inspect' })}
+      <div><span>Recovery needed</span><div style="display:flex;gap:8px;align-items:center"><button class="btn danger">${I('refresh', 14)}Recover session</button><span class="pill err"><i class="dot"></i>Recovery needed</span></div></div>
+    </div><div class="hint">The blocker reason sits under the button as one amber line, not a paragraph.</div></div></div>
+    <div class="panel"><h3>Import dialog</h3><div class="app">${importDialog('cp2077').replace('class="dlg"', 'class="dlg" style="width:100%;box-shadow:none"')}</div></div>
+    <div class="panel"><h3>Steam launch setup</h3><div class="app" style="display:grid;gap:14px"><div class="card"><div class="lbl">First run</div>${steamBox({ ...cp, steamOk: false })}</div><div class="card"><div class="lbl">After confirming</div>${steamBox(cp)}</div><div class="hint" style="margin:0">The “Proton DLL diagnostics” checkbox moves into the Play ▾ menu.</div></div></div>
+    <div class="panel"><h3>Retained settings decision</h3><div class="app" style="display:grid;gap:12px">
+      <div class="note r">${I('warn', 14)}<div style="flex:1"><b style="display:block;color:var(--text);font-size:12.5px">Cyber Engine Tweaks settings are incompatible</b><span style="color:var(--muted)">Captured with CET 1.36; the schema changed in 1.37. Old settings are kept, not deleted.</span></div><button class="btn sm">Use defaults</button></div>
+      <div class="kv"><div><span>Mod Settings</span><span class="okc">${I('check', 13)}compatible</span></div><div><span>Native Settings UI</span><span class="okc">${I('check', 13)}compatible</span></div></div></div></div>
+    <div class="panel"><h3>Last session report</h3><div class="app"><div class="card"><div class="ch">Last session<span class="sp"></span><button class="btn ghost sm">${I('report', 13)}Export JSON</button></div>${lastSession(cp)}
+      <div class="fw-list" style="margin-top:10px"><div><span class="okc">${I('check', 13)}</span>Cyber Engine Tweaks<small>log: initialised 1.37.1</small></div><div><span class="okc">${I('check', 13)}</span>RED4ext<small>3 plugins loaded</small></div><div><span class="okc">${I('check', 13)}</span>ArchiveXL<small>28 archives</small></div><div><span class="wc">${I('warn', 13)}</span>redscript<small>initialisation unconfirmed</small></div><div><span class="dim">●</span>REDmod<small>validated cached deployment</small></div></div></div></div></div>
+    <div class="panel"><h3>Errors &amp; service</h3><div class="app" style="display:grid;gap:12px">
+      <div class="toast">${I('warn', 16)}<div style="flex:1"><b>Couldn’t import that archive</b><small>RAR5 solid archives need unrar ≥ 7.0. Nothing was written.</small></div><button class="btn ghost sm">Details</button><button class="btn ghost sm icon">${I('x', 13)}</button></div>
+      <div class="banner-off"><i class="dot"></i><div style="flex:1"><b>LGMod service is offline</b> <span class="muted">— your library is safe. Close the game before restarting lgmd.</span></div><button class="btn sm">Reconnect</button></div>
+      <div class="planbar" style="border:1px solid var(--line);border-radius:10px">${planBar(cp).replace(/^<div class="planbar">|<\/div>$/g, '')}</div></div></div>
+  </div>`;
+}
+function brandPage() {
+  const cand = (id, name, line, uses) => `<div class="panel cand"><div class="cand-top"><img src="brand/lgm-icon-${id}.svg" width="148" height="148" alt=""><div><span class="tag">${name}</span><p>${line}</p><ul>${uses.map(u => `<li>${u}</li>`).join('')}</ul></div></div>
+    <div class="sizes"><figure><img class="px" src="brand/lgm-favicon-${id}-16.svg" width="16" height="16" alt=""><figcaption>16 · pixel</figcaption></figure><figure><img class="px" src="brand/lgm-favicon-${id}-16.svg" width="32" height="32" alt=""><figcaption>16 @2×</figcaption></figure>
+      ${[24, 32, 48, 64].map(z => `<figure><img src="brand/lgm-icon-${id}.svg" width="${z}" height="${z}" alt=""><figcaption>${z}</figcaption></figure>`).join('')}</div>
+    <div style="display:flex;gap:2px;margin-top:16px"><div class="tabmock"><img class="px" src="brand/lgm-favicon-${id}-16.svg" alt="">LGMod · Library</div><div class="tabmock" style="background:#111513;color:#8a968f;width:150px">Other tab</div></div>
+    <div class="files" style="margin-top:14px">lgm-icon-${id}.svg · lgm-favicon-${id}-16.svg · favicon-${id}.ico · png/lgm-icon-${id}-{32…512}.png</div></div>`;
+  return `<section class="lay-head"><div><h2>Brand · Little Green Man</h2><p>Two simple app-icon candidates built from the same character. <b>Antenna was picked</b> and shipped in PR #1 (apps/desktop/assets/icon.svg); Beam is kept here for reference. The symbolic head is the in-app mark and tray icon.</p></div></section>
+  <div class="lockup" style="margin-bottom:18px"><div class="lk"><span class="lk-mark">${MARK}</span><b>LG<span>Mod</span></b></div><p>Beam mods into your games. <em>Original files untouched.</em></p>
+    <div class="mini-lk"><div>${MARK.replace('<svg', '<svg width="18"')}LGMod</div><div class="m">${MARK.replace('<svg', '<svg width="16"')}<span style="color:var(--text)">lgm<span style="color:var(--g)">d</span></span></div><div class="m"><span>$</span> lgm steam-hook</div>
+      <div class="m" style="margin-left:auto;gap:14px"><img src="brand/lgm-symbolic.svg" width="16" alt=""><img src="brand/lgm-symbolic.svg" width="24" alt=""><span class="light" style="padding:6px;border-radius:7px;background:#e9ece9;display:inline-flex"><img src="brand/lgm-symbolic.svg" width="20" style="filter:brightness(.3)" alt=""></span></div></div></div>
+  <div class="two" style="margin-top:0">
+    ${cand('beam', 'A · Beam', 'The little green man beaming mods down: tells the “projected, not copied” story at a glance.', ['Strongest at 48px and up (launcher, About, README)', '16px favicon keeps the beam as two tones'])}
+    ${cand('antenna', 'B · Antenna (shipped)', 'The symbolic outline on a dark tile: the same shape as the in-app mark and tray icon, so the whole set is one glyph.', ['Most consistent: app icon = sidebar mark = tray', 'Reads cleanly at every size, including 16px'])}
+  </div>
+  <div class="two"><div class="panel"><h3>Palette</h3><div class="swatches">
+      ${[['#7cf29a', 'LGM green', 'primary, focus'], ['#4fd377', 'Deep green', 'hover, glow'], ['#04170b', 'Green ink', 'text on green'], ['#060807', 'Void', 'app background'], ['#121815', 'Panel', 'raised surfaces'], ['#f0c661', 'Amber', 'attention only']].map(([c, n, u]) => `<div class="sw"><i style="background:${c}"></i><div>${n}<code>${c}</code><code>${u}</code></div></div>`).join('')}</div>
+      <p class="muted" style="font-size:12.5px;margin:14px 0 0">Green is reserved for “go”: the primary action, enabled toggles, ready states. Amber only for things that block Play; red only for failures and recovery.</p></div>
+    <div class="panel"><h3>Files</h3><div class="files"><b>docs/design/ui-concepts/brand/</b><br>lgm-icon-beam.svg · lgm-icon-antenna.svg · lgm-symbolic.svg (currentColor)<br>lgm-favicon-{beam,antenna}-16.svg · favicon-{beam,antenna}.ico (16 pixel + 32/48)<br><b>png/</b> lgm-icon-{beam,antenna}-{32,48,64,128,256,512}.png · lgm-symbolic-{16,24,32,48}.png<br><br><span class="dim">To ship the chosen icon:</span><br><span style="color:var(--g)">npx tauri icon docs/design/ui-concepts/brand/png/lgm-icon-&lt;pick&gt;-512.png</span></div></div></div>`;
+}
+
+/* ============ Render & interaction ============ */
+const PAGES = [['overview', 'Overview'], [1, '1 Shelf'], [2, '2 Split'], [3, '3 Hero'], [4, '4 Table'], [5, '5 Dock'], ['components', 'Components'], ['brand', 'Brand']];
+function render() {
+  const scroll = {}; document.querySelectorAll('[data-scroll]').forEach(e => scroll[e.dataset.scroll] = e.scrollTop);
+  document.getElementById('deck-nav').innerHTML = PAGES.map(([k, l], i) => `${i === 1 || i === 6 ? '<i></i>' : ''}<button class="${S.page == k ? 'on' : ''}" data-deck="page:${k}">${l}</button>`).join('');
+  const p = S.page;
+  document.getElementById('page').innerHTML = p === 'overview' ? overview() : p === 'components' ? components() : p === 'brand' ? brandPage() : layoutPage(+p);
+  document.querySelectorAll('[data-scroll]').forEach(e => { if (scroll[e.dataset.scroll]) e.scrollTop = scroll[e.dataset.scroll]; });
+  fit();
+}
+function fit() {
+  document.querySelectorAll('.stage .fwrap').forEach(fw => { const s = Math.min(1, fw.clientWidth / 1280); fw.style.height = 800 * s + 'px'; fw.firstElementChild.style.transform = `scale(${s})`; });
+  document.querySelectorAll('.thumb .tf').forEach(tf => { tf.firstElementChild.style.transform = `scale(${tf.clientWidth / 1280})`; });
+}
+addEventListener('resize', fit);
+
+const timers = {};
+function prepare(g) {
+  if (g.session) return;
+  clearInterval(timers[g.id]); g.plan = 'preparing'; g.progress = 0;
+  timers[g.id] = setInterval(() => {
+    g.progress = Math.min(100, g.progress + 3 + Math.floor(Math.random() * 8));
+    if (g.progress >= 100) { clearInterval(timers[g.id]); g.plan = 'prepared'; g.changes = 0; g.verified = false; g.planFiles = g.mods.filter(m => m.on).reduce((a, m) => a + m.files, 0) + 22; if (g.baseline === '—') g.baseline = '142.3 GB'; }
+    render();
+  }, 140);
+}
+function play(g) {
+  if (blocker(g)) return;
+  g.session = 'waiting'; render();
+  setTimeout(() => { g.session = 'running'; render();
+    setTimeout(() => { g.session = 'cleaning'; render();
+      setTimeout(() => { g.session = null; g.last = { tone: 'ok', title: 'Completed and cleaned up', when: 'Just now', detail: `${g.mods.filter(m => m.on && m.kind === 'Framework').length} frameworks initialised · 0 failed operations` }; render(); }, 1300);
+    }, 4500);
+  }, 1600);
+}
+function stale(g) { if (g.plan === 'preparing') { clearInterval(timers[g.id]); } g.plan = 'stale'; g.changes = (g.changes || 0) + 1; g.verified = false; }
+
+document.addEventListener('click', e => {
+  const deck = e.target.closest('[data-deck]');
+  if (deck) {
+    const [k, a, b] = deck.dataset.deck.split(':');
+    if (k === 'page') { S.page = isNaN(+a) ? a : +a; scrollTo({ top: 0 }); history.replaceState(null, '', '#' + a); }
+    if (k === 'view') { S.L[a].view = b; S.L[a].menu = null; S.L[a].drawer = false; history.replaceState(null, '', `#${a}-${b}`); }
+    return render();
+  }
+  if (typeof S.page !== 'number') return;
+  const st = S.L[S.page];
+  const el = e.target.closest('[data-act]');
+  if (!el) { if (st.menu) { st.menu = null; render(); } return; }
+  if (el.classList.contains('ovl') && e.target !== el) return; // clicks inside a dialog
+  const [k, a, b] = el.dataset.act.split(':');
+  const keepMenu = k === 'menu';
+  switch (k) {
+    case 'nav': st.view = a; st.drawer = false; break;
+    case 'game': st.game = a; if (st.view === 'mods') { if (G(a).support === 'none') st.view = 'library'; else { st.mod = G(a).mods[0]?.id; st.drawer = false; } } break;
+    case 'tab': st.view = 'mods'; st.drawer = false; if (G(st.game).support === 'none') st.game = supported()[0].id; st.seg = a === 'conflicts' ? 'conflicts' : st.seg === 'conflicts' ? 'all' : st.seg; if (!G(st.game).mods.some(x => x.id === st.mod)) st.mod = G(st.game).mods[0]?.id; break;
+    case 'modsfor': st.view = 'mods'; st.game = a; st.mod = G(a).mods[0]?.id; st.seg = 'all'; st.drawer = false; break;
+    case 'expand': st.game = a; st.expanded = st.expanded === a ? null : a; break;
+    case 'mod': st.mod = a; st.drawer = true; break;
+    case 'seg': st.seg = a; st.drawer = false; break;
+    case 'toggle': { const g = G(a), m = g.mods.find(x => x.id === b); if (!g.session) { m.on = !m.on; stale(g); } break; }
+    case 'menu': st.menu = st.menu === a ? null : a; break;
+    case 'prep': prepare(G(a)); break;
+    case 'cancel': clearInterval(timers[a]); G(a).plan = 'stale'; break;
+    case 'play': play(G(a)); break;
+    case 'inspect': G(a).session = 'inspect'; break;
+    case 'deact': { const g = G(a); g.session = 'cleaning'; setTimeout(() => { g.session = null; render(); }, 1000); break; }
+    case 'verify': { const g = G(a); g.verifying = true; setTimeout(() => { g.verifying = false; g.verified = true; render(); }, 900); break; }
+    case 'steamok': G(a).steamOk = true; break;
+    case 'steamedit': G(a).steamOk = false; if (S.page === 5) { st.modal = 'steam'; G(a).steamOk = true; } break;
+    case 'import': st.modal = 'import'; st.importFor = a; break;
+    case 'doimport': { const g = G(a); if (!g.mods.some(m => m.id === 'amm')) g.mods.push(mod('amm', 'Appearance Menu Mod', '2.8.1', 'Mod', 212, true, 'Appearance Menu Mod 2.8.1-790-2-8-1-1771249210.zip')); st.mod = 'amm'; st.modal = null; stale(g); break; }
+    case 'remove': { const g = G(a); g.mods = g.mods.filter(m => m.id !== b); st.mod = g.mods[0]?.id; st.drawer = false; stale(g); break; }
+    case 'close': st.modal = null; st.drawer = false; break;
+  }
+  if (!keepMenu) st.menu = null;
+  render();
+});
+document.addEventListener('change', e => {
+  const d = e.target.dataset.chg; if (!d) return;
+  const [, gid, i] = d.split(':'); const g = G(gid); g.conflicts[i].winner = e.target.value; stale(g); render();
+});
+// Steam art isn't committed; hide broken images and point at the script that copies it locally.
+document.addEventListener('error', (e) => {
+  const img = e.target;
+  if (img.tagName !== 'IMG' || !img.getAttribute('src')?.startsWith('art/')) return;
+  img.style.visibility = 'hidden';
+  if (document.getElementById('art-hint')) return;
+  const hint = document.createElement('div');
+  hint.id = 'art-hint';
+  hint.innerHTML = 'Game art not found. Run <code>./fetch-art.sh</code> in this folder to copy it from your local Steam cache.';
+  document.body.append(hint);
+}, true);
+
+function fromHash() {
+  const [p, v] = location.hash.slice(1).split('-');
+  if (!p) return;
+  S.page = isNaN(+p) ? p : +p;
+  if (v && S.L[p]) S.L[p].view = v;
+}
+fromHash();
+addEventListener('hashchange', () => { fromHash(); render(); });
+document.getElementById('deck-mark').innerHTML = MARK;
+render();
+</script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="beam" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7cf29a" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#7cf29a" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="#070a08"/>
+  <path d="M214 214H298L404 440H108Z" fill="url(#beam)"/>
+  <g transform="translate(256 150) scale(.46) translate(-256 -260)">
+    <path d="M256 92C352 92 416 156 416 240C416 316 354 380 300 414C286 423 272 428 256 428C240 428 226 423 212 414C158 380 96 316 96 240C96 156 160 92 256 92Z" fill="#7cf29a"/>
+    <path d="M146 232C190 220 234 250 240 296C196 302 152 274 146 232Z" fill="#06140b"/>
+    <path d="M366 232C322 220 278 250 272 296C316 302 360 274 366 232Z" fill="#06140b"/>
+  </g>
+  <rect x="236" y="268" width="40" height="40" rx="7" fill="#7cf29a" opacity=".9"/>
+  <rect x="190" y="332" width="34" height="34" rx="6" fill="#7cf29a" opacity=".55"/>
+  <rect x="282" y="352" width="30" height="30" rx="6" fill="#7cf29a" opacity=".4"/>
+  <path d="M96 444H416" stroke="#7cf29a" stroke-width="10" stroke-linecap="round" opacity=".7"/>
+</svg>
