@@ -385,6 +385,20 @@ impl ProjectionFs {
             .map(|policy| policy.rule(path, operation).is_some())
             .unwrap_or_else(|| self.manifest.is_writable(path))
     }
+    fn frozen_file(&self, node: &Node) -> bool {
+        node.kind == FileType::RegularFile
+            && matches!(node.layer, Layer::Base | Layer::Mod)
+            && !["write", "truncate", "unlink", "rename", "create"]
+                .iter()
+                .any(|operation| self.is_writable(&node.path, operation))
+    }
+    fn attr_ttl(&self, node: &Node) -> Duration {
+        if self.frozen_file(node) {
+            Duration::from_secs(60)
+        } else {
+            TTL
+        }
+    }
     fn authorize(&mut self, path: &Path, operation: &str) -> bool {
         let allowed = self.is_writable(path, operation);
         if !allowed {
@@ -616,7 +630,7 @@ impl Filesystem for ProjectionFs {
             return;
         };
         match self.nodes.get(&path) {
-            Some(node) => reply.entry(&TTL, &node.attr, 0),
+            Some(node) => reply.entry(&self.attr_ttl(node), &node.attr, 0),
             None => reply.error(ENOENT),
         }
     }
@@ -633,7 +647,7 @@ impl Filesystem for ProjectionFs {
             return;
         }
         match self.node_for_inode(ino) {
-            Some(node) => reply.attr(&TTL, &node.attr),
+            Some(node) => reply.attr(&self.attr_ttl(node), &node.attr),
             None => reply.error(ENOENT),
         }
     }
@@ -676,10 +690,7 @@ impl Filesystem for ProjectionFs {
                 // this projection. Keep their kernel pages across opens instead
                 // of repeatedly copying archives through userspace. Mutable
                 // paths and upper-layer files retain normal invalidation.
-                let cache_flags = if access == libc::O_RDONLY
-                    && matches!(node.layer, Layer::Base | Layer::Mod)
-                    && !self.is_writable(&node.path, "write")
-                {
+                let cache_flags = if access == libc::O_RDONLY && self.frozen_file(&node) {
                     fuser::consts::FOPEN_KEEP_CACHE
                 } else {
                     0
