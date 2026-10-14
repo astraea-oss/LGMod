@@ -86,6 +86,68 @@ pub fn discover_cyberpunk_from_roots(roots: &[PathBuf]) -> Result<Option<GameIns
     Ok(None)
 }
 
+/// Artwork the Steam client caches for its own library view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryArt {
+    Capsule,
+    Header,
+    Hero,
+    Logo,
+}
+
+impl LibraryArt {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "capsule" => Some(Self::Capsule),
+            "header" => Some(Self::Header),
+            "hero" => Some(Self::Hero),
+            "logo" => Some(Self::Logo),
+            _ => None,
+        }
+    }
+
+    fn file_stems(self) -> &'static [&'static str] {
+        match self {
+            Self::Capsule => &["library_600x900", "library_capsule"],
+            Self::Header => &["library_header", "header"],
+            Self::Hero => &["library_hero"],
+            Self::Logo => &["logo"],
+        }
+    }
+}
+
+/// Finds cached Steam library art. Current clients store it as
+/// `librarycache/<app>/[<hash>/]<name>.jpg`; older ones as `librarycache/<app>_<name>.jpg`.
+/// When several hashed revisions exist, the most recently written one wins.
+pub fn library_art(roots: &[PathBuf], app_id: &str, art: LibraryArt) -> Option<PathBuf> {
+    if app_id.is_empty() || !app_id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    for root in roots {
+        let cache = root.join("appcache/librarycache");
+        let app_dir = cache.join(app_id);
+        let revisions: Vec<PathBuf> = fs::read_dir(&app_dir)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default();
+        for stem in art.file_stems() {
+            for extension in ["jpg", "png"] {
+                let file = format!("{stem}.{extension}");
+                let newest = revisions
+                    .iter()
+                    .map(|revision| revision.join(&file))
+                    .chain([app_dir.join(&file), cache.join(format!("{app_id}_{file}"))])
+                    .filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path)))
+                    .filter(|(_, path)| path.is_file())
+                    .max_by_key(|(modified, _)| *modified);
+                if let Some((_, path)) = newest {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn steam_roots() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(root) = env::var_os("LGM_STEAM_ROOT") {
@@ -225,5 +287,31 @@ mod tests {
         .unwrap();
         let error = discover_cyberpunk_from_roots(&[temp.path().to_path_buf()]).unwrap_err();
         assert!(error.to_string().contains("unsafe Steam installdir"));
+    }
+
+    #[test]
+    fn finds_library_art_in_flat_and_hashed_caches() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let cache = root.join("appcache/librarycache");
+        fs::create_dir_all(cache.join("1091500/6399de67")).unwrap();
+        fs::write(
+            cache.join("1091500/6399de67/library_capsule.jpg"),
+            b"capsule",
+        )
+        .unwrap();
+        fs::write(cache.join("1091500/logo.png"), b"logo").unwrap();
+        fs::write(cache.join("1086940_library_hero.jpg"), b"hero").unwrap();
+        let roots = [root];
+
+        let capsule = library_art(&roots, "1091500", LibraryArt::Capsule).unwrap();
+        assert!(capsule.ends_with("1091500/6399de67/library_capsule.jpg"));
+        let logo = library_art(&roots, "1091500", LibraryArt::Logo).unwrap();
+        assert!(logo.ends_with("1091500/logo.png"));
+        let hero = library_art(&roots, "1086940", LibraryArt::Hero).unwrap();
+        assert!(hero.ends_with("1086940_library_hero.jpg"));
+        assert_eq!(library_art(&roots, "1091500", LibraryArt::Hero), None);
+        assert_eq!(library_art(&roots, "../1091500", LibraryArt::Logo), None);
+        assert_eq!(LibraryArt::parse("banner"), None);
     }
 }

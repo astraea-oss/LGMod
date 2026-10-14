@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="bg" cx=".5" cy=".42" r=".75">
+      <stop offset="0" stop-color="#122019"/>
+      <stop offset="1" stop-color="#060907"/>
+    </radialGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+    <g id="lgm" fill="none" stroke="#7cf29a">
+      <path d="M256 128C340 128 396 184 396 258C396 324 342 380 296 410C284 418 270 422 256 422C242 422 228 418 216 410C170 380 116 324 116 258C116 184 172 128 256 128Z" stroke-width="34" stroke-linejoin="round"/>
+      <path d="M204 134 174 70M308 134 338 70" stroke-width="26" stroke-linecap="round"/>
+      <g fill="#7cf29a" stroke="none">
+        <circle cx="170" cy="62" r="24"/><circle cx="342" cy="62" r="24"/>
+        <path d="M164 254C200 244 236 268 240 306C204 310 168 288 164 254Z"/>
+        <path d="M348 254C312 244 276 268 272 306C308 310 344 288 348 254Z"/>
+      </g>
+    </g>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#bg)"/>
+  <rect x="3" y="3" width="506" height="506" rx="113" fill="none" stroke="#7cf29a" stroke-opacity=".14" stroke-width="6"/>
+  <g transform="translate(256 268) scale(.8) translate(-256 -242)">
+    <use href="#lgm" opacity=".55" filter="url(#glow)"/>
+    <use href="#lgm"/>
+  </g>
+</svg>

@@ -1,6 +1,9 @@
 use std::{path::Path, process::Stdio, time::Duration};
 
-use lgm_core::paths::AppPaths;
+use lgm_core::{
+    paths::AppPaths,
+    steam::{self, LibraryArt},
+};
 use lgm_proto::{
     API_VERSION,
     daemon::{
@@ -43,6 +46,8 @@ struct GameSummary {
 #[serde(rename_all = "camelCase")]
 struct LibrarySnapshot {
     daemon: DaemonStatus,
+    /// The game whose mods, conflicts, plan and session this snapshot describes.
+    integration_app_id: String,
     games: Vec<GameSummary>,
     mods: Vec<ModSummary>,
     conflicts: Vec<ConflictSummary>,
@@ -210,6 +215,7 @@ async fn library_snapshot() -> LibrarySnapshot {
                 database_path: String::new(),
                 error: Some(error),
             },
+            integration_app_id: steam::CYBERPUNK_APP_ID.into(),
             games: Vec::new(),
             mods: Vec::new(),
             conflicts: Vec::new(),
@@ -339,6 +345,7 @@ async fn library_snapshot_inner() -> Result<LibrarySnapshot, String> {
             database_path: status.database_path,
             error: compatibility_error,
         },
+        integration_app_id: steam::CYBERPUNK_APP_ID.into(),
         games,
         mods,
         conflicts,
@@ -346,6 +353,21 @@ async fn library_snapshot_inner() -> Result<LibrarySnapshot, String> {
         session,
         settings,
     })
+}
+
+/// Returns Steam's cached library art (capsule, header, hero or logo) as raw image bytes.
+#[tauri::command]
+async fn game_art(app_id: String, kind: String) -> Result<tauri::ipc::Response, String> {
+    let art = LibraryArt::parse(&kind).ok_or_else(|| format!("unknown art kind {kind}"))?;
+    tokio::task::spawn_blocking(move || {
+        let path = steam::library_art(&steam::steam_roots(), &app_id, art)
+            .ok_or_else(|| format!("Steam has no cached {kind} art for {app_id}"))?;
+        std::fs::read(&path)
+            .map(tauri::ipc::Response::new)
+            .map_err(|error| format!("read {}: {error}", path.display()))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -793,6 +815,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             library_snapshot,
+            game_art,
             preview_archive,
             import_archive,
             start_import,
