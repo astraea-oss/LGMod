@@ -25,7 +25,10 @@ desktop_stage="$(mktemp "$applications_dir/.lgmod-desktop-XXXXXX")"
 # Generated installation metadata, not a project source rewrite.
 printf '[Desktop Entry]\nType=Application\nName=LGMod\nComment=Linux game mod manager\nExec="%s/bin/lgmod-desktop"\nIcon=%s/share/lgmod.png\nTerminal=false\nCategories=Game;Utility;\nStartupWMClass=LGMod\n' "$install_root" "$install_root" > "$desktop_stage"
 chmod 644 "$desktop_stage"
-if [[ -f "$desktop_file" ]]; then cp -p "$desktop_file" "$desktop_file.previous"; fi
+if [[ -f "$desktop_file" ]]; then
+  desktop_identity="$(sha256sum "$desktop_file" | cut -d ' ' -f 1)"
+  cp -pn "$desktop_file" "$desktop_file.previous-$desktop_identity"
+fi
 mv "$desktop_stage" "$desktop_file"
 command -v update-desktop-database >/dev/null && update-desktop-database "$applications_dir" || true
 echo "Installed LGMod locally. Open LGMod from your launcher. Review its new Steam launch command."

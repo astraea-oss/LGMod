@@ -17,8 +17,8 @@ fi
 # WebKitGTK can fail its first surface allocation on some Wayland compositors.
 # XWayland is a reliable development fallback and disabling DMA-BUF avoids the
 # corresponding GBM allocation failure on hybrid/virtual GPUs.
-if [[ "${XDG_SESSION_TYPE:-}" == "wayland" ]]; then
-  export GDK_BACKEND="${GDK_BACKEND:-x11}"
+if [[ ( "${XDG_SESSION_TYPE:-}" == "wayland" || -n "${WAYLAND_DISPLAY:-}" ) && -n "${DISPLAY:-}" && "${LGM_NATIVE_WAYLAND:-}" != "1" ]]; then
+  if [[ -z "${GDK_BACKEND:-}" || "$GDK_BACKEND" == "wayland" ]]; then export GDK_BACKEND=x11; fi
   export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
 fi
 

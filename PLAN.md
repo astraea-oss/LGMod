@@ -609,6 +609,11 @@ Cache management is exposed as `lgm cache status|gc`, with `--dry-run` support.
   deployment/cache-reuse checks, user-confirmed InfiniteWeight gameplay and
   isolated interruption/loadout-invalidation tests are recorded in
   [`docs/m2/redmod.md`](docs/m2/redmod.md); M2 as a whole is not yet accepted.
+  Recovery/update fixture coverage, clearer launch gating, GitHub checks and
+  Debian/tarball packaging are implemented. The
+  [2026-10-14 performance checkpoint](docs/performance.md) records lookup
+  throughput outside budget and incomplete paired game timings; these remain
+  explicit acceptance gates, not waived by successful builds.
 - **M3 — Nexus**: Nexus API v3 integration, secret-service-backed
   authentication, free-user `nxm://` browser handoff, Premium direct downloads,
   source-supported hash verification, progress, metadata caching, rate-limit

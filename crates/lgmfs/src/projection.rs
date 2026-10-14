@@ -1243,6 +1243,25 @@ mod tests {
     }
 
     #[test]
+    fn frozen_cache_is_limited_to_non_mutable_lower_layer_files() {
+        let (_temp, manifest) = fixture();
+        let projection = ProjectionFs::new(manifest.clone()).unwrap();
+        let readonly = &projection.nodes[Path::new("untouched.bin")];
+        assert!(projection.frozen_file(readonly));
+        assert_eq!(projection.attr_ttl(readonly), Duration::from_secs(60));
+        assert!(!projection.frozen_file(&projection.nodes[Path::new("")]));
+        let mut writable_manifest = manifest;
+        writable_manifest
+            .writable_roots
+            .push("archive/pc/content".into());
+        let writable = ProjectionFs::new(writable_manifest).unwrap();
+        let mod_file = &writable.nodes[Path::new("archive/pc/content/replaced.archive")];
+        assert_eq!(mod_file.layer, Layer::Mod);
+        assert!(!writable.frozen_file(mod_file));
+        assert_eq!(writable.attr_ttl(mod_file), TTL);
+    }
+
+    #[test]
     #[ignore = "requires a usable /dev/fuse"]
     fn live_framework_config_policy_logs_and_preserves_base() {
         let (temp, mut manifest) = fixture();

@@ -11,6 +11,10 @@ if ! command -v fusermount3 >/dev/null 2>&1; then
   exit 1
 fi
 
+# The workspace's packaged desktop embeds these assets during Rust checks.
+if [[ ! -d apps/desktop/node_modules ]]; then npm ci --prefix apps/desktop; fi
+npm run build --prefix apps/desktop
+
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

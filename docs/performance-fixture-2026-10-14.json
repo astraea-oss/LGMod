@@ -1,0 +1,44 @@
+{
+  "budgetPercent": 15,
+  "cache": "warm, no global cache flush",
+  "lookupThroughputLossPercent": 15.627734911116853,
+  "pairs": [
+    {
+      "nativeLookupSeconds": 0.095891707,
+      "nativeSequentialSeconds": 0.09486438,
+      "pair": 1,
+      "projectedLookupSeconds": 0.110932346,
+      "projectedSequentialSeconds": 0.092805023
+    },
+    {
+      "nativeLookupSeconds": 0.090303221,
+      "nativeSequentialSeconds": 0.095502812,
+      "pair": 2,
+      "projectedLookupSeconds": 0.11142044,
+      "projectedSequentialSeconds": 0.091689606
+    },
+    {
+      "nativeLookupSeconds": 0.094113278,
+      "nativeSequentialSeconds": 0.098978863,
+      "pair": 3,
+      "projectedLookupSeconds": 0.112752686,
+      "projectedSequentialSeconds": 0.092081461
+    },
+    {
+      "nativeLookupSeconds": 0.092689524,
+      "nativeSequentialSeconds": 0.096795668,
+      "pair": 4,
+      "projectedLookupSeconds": 0.111888345,
+      "projectedSequentialSeconds": 0.093701002
+    },
+    {
+      "nativeLookupSeconds": 0.094007949,
+      "nativeSequentialSeconds": 0.096956935,
+      "pair": 5,
+      "projectedLookupSeconds": 0.110378602,
+      "projectedSequentialSeconds": 0.091771725
+    }
+  ],
+  "passed": false,
+  "sequentialThroughputLossPercent": -5.119604911568465
+}

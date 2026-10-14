@@ -1,5 +1,7 @@
 {
   "version": 7,
+  "package": "lgmod.daemon.v1",
+  "services": ["Lgmd"],
   "messages": {
     "ResetSettingsRequest": {
       "1": {

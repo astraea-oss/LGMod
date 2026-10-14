@@ -9,11 +9,19 @@ function contract(text, version) {
   const messages = Object.fromEntries([...text.matchAll(/message\s+(\w+)\s*\{([^{}]*)\}/g)].map(([, name, body]) => [name, Object.fromEntries([...body.matchAll(/\b(repeated\s+)?([\w.]+)\s+(\w+)\s*=\s*(\d+)\s*;/g)].map(([, repeated, type, field, number]) => [number, {name:field, type, repeated:Boolean(repeated)}]))]));
   const rpcs = Object.fromEntries([...text.matchAll(/rpc\s+(\w+)\s*\(\s*(stream\s+)?([\w.]+)\s*\)\s*returns\s*\(\s*(stream\s+)?([\w.]+)\s*\)/g)].map(([, name, clientStream, input, serverStream, output]) => [name, {input,output,clientStream:Boolean(clientStream),serverStream:Boolean(serverStream)}]));
   assert(Object.keys(messages).length > 0 && Object.keys(rpcs).length > 0, "empty protocol contract");
-  return {version, messages, rpcs};
+  assert.equal(Object.keys(messages).length, [...text.matchAll(/\bmessage\s+\w+\s*\{/g)].length, "nested or duplicate messages require a contract-checker extension");
+  assert.equal(Object.keys(rpcs).length, [...text.matchAll(/\brpc\s+\w+\s*\(/g)].length, "duplicate RPC names require a contract-checker extension");
+  const services = [...text.matchAll(/\bservice\s+(\w+)\s*\{/g)].map(match=>match[1]);
+  assert.equal(services.length, 1, "multiple services require a contract-checker extension");
+  return {version, package:text.match(/\bpackage\s+([\w.]+)\s*;/)?.[1] || "", services, messages, rpcs};
 }
 function compatible(old, next) {
   assert(next.version >= old.version, "API version moved backwards");
   if (next.version > old.version) return;
+  // Older snapshots predate service/package recording; future ones cannot
+  // silently change the fully qualified gRPC route.
+  if (old.package !== undefined) assert.equal(next.package, old.package, "package changed without API bump");
+  if (old.services !== undefined) assert.deepEqual(next.services, old.services, "service changed without API bump");
   for (const [name, fields] of Object.entries(old.messages)) {
     assert(next.messages[name], `removed message ${name} without API bump`);
     for (const [number, field] of Object.entries(fields)) assert.deepEqual(next.messages[name][number], field, `changed ${name}.${number} without API bump`);
@@ -40,5 +48,7 @@ else {
   const changed = structuredClone(fixture); changed.messages.A[1].type = "uint32";
   assert.throws(() => compatible(fixture, changed)); changed.version = 2; compatible(fixture, changed);
   const removed = structuredClone(fixture); delete removed.rpcs.R; assert.throws(() => compatible(fixture, removed));
+  const renamed = structuredClone(fixture); renamed.package = "different.v1"; assert.throws(() => compatible(fixture, renamed));
+  assert.throws(() => contract("message A { message B { string x = 1; } } service S { rpc R(A) returns (A); }", 1));
   console.log(`API ${version} snapshot, compatibility and self-tests passed.`);
 }

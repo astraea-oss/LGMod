@@ -32,6 +32,6 @@ for deb in target/release/bundle/deb/*.deb; do
   [[ -f "$deb" ]] || continue
   install -m 644 "$deb" dist/
 done
-sha256sum dist/*.tar.gz dist/*.deb > dist/SHA256SUMS
+(cd dist && sha256sum ./*.tar.gz ./*.deb > SHA256SUMS)
 echo "Packaged builds and checksums: $repo_root/dist"
 # Keep staging as a recoverable, ignored build artifact for inspection.

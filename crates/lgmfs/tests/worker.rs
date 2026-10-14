@@ -163,6 +163,15 @@ fn killed_production_worker_recovers_by_identity_without_changing_base() {
         b"shader cache",
     )
     .unwrap();
+    fs::write(base.join("vkd3d-proton.cache.write"), b"root shader cache").unwrap();
+    fs::rename(
+        base.join("vkd3d-proton.cache.write"),
+        base.join("vkd3d-proton.cache"),
+    )
+    .unwrap();
+    let root_report = "Cyberpunk2077.exe-20261014-121001-320-324.txt";
+    fs::write(base.join(root_report), b"runtime diagnostics").unwrap();
+    assert!(fs::write(base.join("arbitrary.txt"), b"denied").is_err());
     fs::rename(
         base.join("bin/x64/vkd3d-proton.cache.write"),
         base.join("bin/x64/vkd3d-proton.cache"),
@@ -218,6 +227,12 @@ fn killed_production_worker_recovers_by_identity_without_changing_base() {
     assert!(!base.join("red4ext").exists());
     assert!(!base.join("r6").exists());
     assert!(!base.join("bin").exists());
+    assert!(!base.join("vkd3d-proton.cache").exists());
+    assert!(!base.join(root_report).exists());
+    assert_eq!(
+        fs::read(output.join("vkd3d-proton.cache")).unwrap(),
+        b"root shader cache"
+    );
     let snapshot_path = temp.path().join("state.json");
     lgm_core::state::seal(
         &output,

@@ -289,13 +289,21 @@ fn native_archive_entry(path: String, metadata: libc::stat) -> Result<RawEntry> 
 fn native_archive_entries(path: &Path) -> Result<Vec<RawEntry>> {
     let mut reader = native_archive_reader(path)?;
     let mut entries = Vec::new();
+    let mut declared_total = 0_u64;
     while let Some(header) = reader.next_header() {
         match header {
             ArchiveContents::StartOfEntry(path, metadata) => {
                 if entries.len() == MAX_ENTRIES {
                     bail!("archive has too many entries (maximum {MAX_ENTRIES})");
                 }
-                entries.push(native_archive_entry(path, metadata)?);
+                let entry = native_archive_entry(path, metadata)?;
+                declared_total = declared_total
+                    .checked_add(entry.size)
+                    .context("archive unpacked size overflow")?;
+                if entry.size > MAX_FILE_SIZE || declared_total > MAX_TOTAL_SIZE {
+                    bail!("7z/RAR archive exceeds import limits");
+                }
+                entries.push(entry);
             }
             ArchiveContents::Err(error) => return Err(error).context("read 7z/RAR directory"),
             _ => bail!("unexpected RAR directory event"),

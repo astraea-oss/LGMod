@@ -26,6 +26,20 @@ building): `libarchive` on Arch, or `libarchive-dev` on Debian/Ubuntu. No extern
 Packaged Linux builds and installation instructions: [docs/packaging.md](docs/packaging.md).
 Performance gates and measurements: [docs/performance.md](docs/performance.md).
 
+For full workspace checks, build the embedded frontend first:
+
+```sh
+npm ci --prefix apps/desktop
+npm run build --prefix apps/desktop
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+```
+
+Live FUSE/recovery fixtures additionally run through `./scripts/m2-redmod-check`
+and `cargo test --locked -p lgmfs -- --ignored`; these use disposable game trees,
+not your installed game. CI runs those checks and uploads Linux testing builds.
+
 The Library now performs real Steam discovery. Select **Add a mod** to inspect
 and import a `.zip`, `.7z` or `.rar` Cyberpunk mod: LGMod shows the mapped destinations
 before importing, then stores the payload under its private data directory. It

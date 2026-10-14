@@ -13,6 +13,16 @@ GTK3, WebKitGTK 4.1 and libarchive shared libraries; it is not a self-contained
 AppImage. CI builds on Ubuntu 22.04, not the developer's newer Arch system.
 Locally built artifacts support the local system and are not portability proof.
 
+The tarball manifest records its API version, source revision, dirty-checkout
+flag and payload hashes. CI artifacts come from a clean checkout. Checksums
+detect accidental corruption; they are not a publisher signature.
+
+On Wayland with XWayland available, the packaged desktop uses the same X11/
+DMA-BUF fallback, including when a global `GDK_BACKEND=wayland` is inherited.
+Use `LGM_NATIVE_WAYLAND=1` to opt into native Wayland; an explicit
+`WEBKIT_DISABLE_DMABUF_RENDERER` choice is respected. Window decorations
+remain disabled; packaging does not add a title bar.
+
 Debian/Ubuntu: install the downloaded `.deb` with your package manager. It declares
 the GTK/WebKit, libarchive and FUSE runtime dependencies. This is not installed
 automatically by the build process.

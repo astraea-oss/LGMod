@@ -292,30 +292,32 @@ impl WritePolicy {
                 &entry.content_sha256,
             );
         }
-        for name in [
-            "vkd3d-proton.cache",
-            "vkd3d-proton.cache.write",
-            "CrashInfo.json",
-        ] {
+        for directory in ["", "bin/x64/"] {
+            for name in [
+                "vkd3d-proton.cache",
+                "vkd3d-proton.cache.write",
+                "CrashInfo.json",
+            ] {
+                add(
+                    &format!("cp77-runtime-{directory}{name}"),
+                    &format!("{directory}{name}"),
+                    false,
+                    &[],
+                    "disposable",
+                    "cp77-runtime",
+                    "1",
+                );
+            }
             add(
-                &format!("cp77-runtime-{name}"),
-                &format!("bin/x64/{name}"),
-                false,
-                &[],
+                &format!("cp77-crash-reports-{directory}"),
+                directory.trim_end_matches('/'),
+                true,
+                &["txt"],
                 "disposable",
                 "cp77-runtime",
                 "1",
             );
         }
-        add(
-            "cp77-crash-reports",
-            "bin/x64",
-            true,
-            &["txt"],
-            "disposable",
-            "cp77-runtime",
-            "1",
-        );
         let mut inputs = BTreeMap::new();
         for entry in &generation.entries {
             let components = entry
@@ -340,7 +342,7 @@ impl WritePolicy {
             input.destinations.push(entry.destination.clone());
         }
         Self {
-            version: 4,
+            version: 5,
             game_build: generation.game_build_id.clone(),
             baseline: generation.baseline_identity_sha256.clone(),
             mount_prefix: prefix.into(),
@@ -450,7 +452,7 @@ impl WritePolicy {
                     return false;
                 }
             }
-            if r.id == "cp77-crash-reports" {
+            if r.id.starts_with("cp77-crash-reports") {
                 let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                     return false;
                 };
@@ -489,7 +491,7 @@ impl WritePolicy {
             .rules
             .iter()
             .filter_map(|r| {
-                if r.id == "cp77-crash-reports" {
+                if r.id.starts_with("cp77-crash-reports") {
                     return None;
                 }
                 let directory = if r.subtree {
@@ -541,7 +543,27 @@ mod tests {
             .collect(),
         };
         let policy = WritePolicy::cp77(&generation, Path::new("bin/x64"));
-        assert_eq!(policy.version, 4);
+        assert_eq!(policy.version, 5);
+        let root_policy = WritePolicy::cp77(&generation, Path::new(""));
+        for path in [
+            "vkd3d-proton.cache.write",
+            "vkd3d-proton.cache",
+            "Cyberpunk2077.exe-20261014-121001-320-324.txt",
+        ] {
+            assert!(root_policy.rule(Path::new(path), "create").is_some());
+            assert_eq!(
+                root_policy.rule(Path::new(path), "write").unwrap().category,
+                "disposable"
+            );
+        }
+        for path in [
+            "arbitrary.txt",
+            "vkd3d-proton.cache.bak",
+            "other/vkd3d-proton.cache.write",
+            "Cyberpunk2077.exe-other.txt",
+        ] {
+            assert!(root_policy.rule(Path::new(path), "create").is_none());
+        }
         let build = WritePolicy::redmod_build(&generation);
         assert!(
             build

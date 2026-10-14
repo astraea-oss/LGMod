@@ -215,6 +215,9 @@ fn runtime_generated(path: &Path) -> bool {
         path.to_str(),
         Some(
             "bin/x64/CrashInfo.json"
+                | "CrashInfo.json"
+                | "vkd3d-proton.cache"
+                | "vkd3d-proton.cache.write"
                 | "bin/x64/vkd3d-proton.cache"
                 | "bin/x64/vkd3d-proton.cache.write"
         )
