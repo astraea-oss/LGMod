@@ -69,9 +69,9 @@ jobs:
       - name: Inspect Debian helper layout and dependencies
         run: |
           dpkg-deb --contents dist/*.deb
-          mkdir target/deb-inspect
-          dpkg-deb --extract dist/*.deb target/deb-inspect
-          for binary in lgmod-desktop lgmd lgm lgmfs; do test -x "target/deb-inspect/usr/bin/$binary"; done
+          deb_inspect="$(mktemp -d)"
+          dpkg-deb --extract dist/*.deb "$deb_inspect"
+          for binary in lgmod-desktop lgmd lgm lgmfs; do test -x "$deb_inspect/usr/bin/$binary"; done
           dpkg-deb --field dist/*.deb Depends | grep -q fuse3
       - run: ./scripts/package-smoke dist/LGMod-*.tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
