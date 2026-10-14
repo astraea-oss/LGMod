@@ -254,14 +254,6 @@ code, pre, .mono { font-family: var(--mono); }
 .diagnostic-banner > div { flex: 1; min-width: 0; display: grid; gap: 4px; overflow-wrap: anywhere; }
 .diagnostic-banner strong { color: var(--red); }
 .diagnostic-banner small, .diagnostic-banner span { color: var(--muted); font-size: 12px; }
-/* Secondary information remains readable without changing the compact theme. */
-.group-label, .game-item-text small, .game-list-foot, .menu small,
-.segmented em, .tabs em, .badge, .card details code, .mini-row .mono,
-.command input, .setting-row small, .report-line small, .mod-head,
-.mod-row .mono, .conflict-badge, .mod-state, .conflict-row strong,
-.conflict-row small, .plan-bar .mono, .drawer-foot .mono, .drawer pre,
-.label, .field > span, .facts span, .source, .file-map > div,
-.framework-list small, .dialog .drawer-head small { font-size: 12px; }
 .framework-list > div { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 12.5px; }
 .framework-list > div:last-child { border-bottom: 0; }
 .framework-list small { margin-left: auto; overflow: hidden; color: var(--dim); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
@@ -277,6 +269,15 @@ code, pre, .mono { font-family: var(--mono); }
 .toast > div { flex: 1; min-width: 0; color: var(--text); }
 .toast strong { display: block; font-size: 13px; }
 .toast span { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+
+/* Secondary information remains readable without changing the compact theme. */
+.group-label, .game-item-text small, .game-list-foot, .menu small,
+.segmented em, .tabs em, .badge, .card details code, .mini-row .mono,
+.command input, .setting-row small, .report-line small, .mod-head,
+.mod-row .mono, .conflict-badge, .mod-state, .conflict-row strong,
+.conflict-row small, .plan-bar .mono, .drawer-foot .mono, .drawer pre,
+.label, .field > span, .facts span, .source, .file-map > div,
+.framework-list small, .dialog .drawer-head small { font-size: 12px; }
 
 @media (max-width: 1180px) {
   .game-meta { display: none; }
