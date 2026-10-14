@@ -4,8 +4,9 @@ The DLC executable is now installed and detected. Two-phase orchestration is
 implemented and verified with isolated production FUSE fixtures and a real
 Steam/GE-Proton11-7 deployment of InfiniteWeight. Fresh compilation, validated
 cache reuse, final gameplay projection construction and regular cleanup pass
-without launching Cyberpunk. In-game REDmod behaviour remains an acceptance
-gate. M2 is not complete.
+without launching Cyberpunk. The user subsequently confirmed InfiniteWeight's
+zero-weight effect in-game. Broader recovery/update acceptance remains; M2 is
+not complete.
 
 ## User flow
 
@@ -152,8 +153,8 @@ GE-Proton11-7 with InfiniteWeight v2.3 plus the existing framework loadout:
 
 The compiler's nonfatal opcode/control-flow warnings remain in the captured
 native log. Successful deployment and complete hashed output do not prove the
-semantic behaviour of compiled scripts; inventory weight and ordinary framework
-behaviour still need the user's in-game test.
+semantic behaviour of arbitrary compiled scripts. The user has now confirmed
+that inventory weight stayed at zero with InfiniteWeight enabled.
 
 ### Isolated regression coverage
 
@@ -163,14 +164,27 @@ fresh build transition, cached transition, producer observation/visibility,
 reservation continuity, failed-build quarantine and unchanged underlying bytes.
 They simulate compiler output and do **not** validate actual Windows deployment.
 
+Additional interruption cases kill the isolated build/gameplay workers, or
+stop between build unmount and publication, reopen the durable database and
+recover the missing projection. All three retain unconfirmed output as
+quarantined, publish no settings, release reservations, leave the underlying
+fixture unchanged and preserve the previously validated artifact cache. A
+running-game guard is also exercised. These simulate crash/reboot consequences;
+they do not reboot the PC or interrupt the user's real game.
+
+A registry-backed loadout test covers adding an unrelated archive or second
+REDmod, disabling/re-enabling mods, changing frozen order and importing updated
+payload bytes. Changed inputs reject the previous cache; restoring identical
+inputs permits reuse. Every preparation asserts that no full-baseline progress
+callback runs and that the baseline binding remains unchanged.
+
 Run the isolated checks with `./scripts/m2-redmod-check`. Workspace tests,
 live production-worker fixtures, frontend build and warnings-as-errors lint
 also passed at the initial fixture checkpoint. No real game/tool deployment, runtime install,
 Steam configuration change, enabled-loadout change or full game rescan was
 performed during implementation.
 
-Next: choose/import one REDmod-format archive, prepare, Play modded and inspect
-the report after normal exit. Verify one observable in-game effect. Repeat to
-check validated cache reuse. Unexpected real tool output paths or metadata
+Next: expanded real-game update/recovery and settings/loadout-change acceptance.
+Unexpected real tool output paths or metadata
 shapes must be reviewed from diagnostics before widening the contract. No
 routine test requires another full baseline scan.

@@ -1,0 +1,1072 @@
+{
+  "version": 7,
+  "messages": {
+    "ResetSettingsRequest": {
+      "1": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "owner",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "SettingsStatus": {
+      "1": {
+        "name": "decisions",
+        "type": "SettingsDecision",
+        "repeated": true
+      }
+    },
+    "SettingsDecision": {
+      "1": {
+        "name": "owner",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "name",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "state",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "reason",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "LaunchTicket": {
+      "1": {
+        "name": "session_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "token",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "registration_path",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "visibility_probe",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "proton_log_dir",
+        "type": "string",
+        "repeated": false
+      },
+      "6": {
+        "name": "redmod_build",
+        "type": "bool",
+        "repeated": false
+      },
+      "7": {
+        "name": "redmod_tool",
+        "type": "string",
+        "repeated": false
+      },
+      "8": {
+        "name": "game_root",
+        "type": "string",
+        "repeated": false
+      },
+      "9": {
+        "name": "redmod_order",
+        "type": "string",
+        "repeated": true
+      },
+      "10": {
+        "name": "modded",
+        "type": "bool",
+        "repeated": false
+      },
+      "11": {
+        "name": "deployment_only",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "ClaimLaunchRequest": {
+      "1": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "runtime_identity",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "CompleteRedmodBuildRequest": {
+      "1": {
+        "name": "session_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "token",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "exit_code",
+        "type": "int32",
+        "repeated": false
+      }
+    },
+    "PingRequest": {
+      "1": {
+        "name": "client_api_version",
+        "type": "uint32",
+        "repeated": false
+      },
+      "2": {
+        "name": "client_name",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "PingReply": {
+      "1": {
+        "name": "api_version",
+        "type": "uint32",
+        "repeated": false
+      },
+      "2": {
+        "name": "daemon_version",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "compatible",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "StatusRequest": {},
+    "StatusReply": {
+      "1": {
+        "name": "state",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "socket_path",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "database_path",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "started_unix_seconds",
+        "type": "uint64",
+        "repeated": false
+      }
+    },
+    "ListGamesRequest": {
+      "1": {
+        "name": "refresh",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "ListGamesReply": {
+      "1": {
+        "name": "games",
+        "type": "Game",
+        "repeated": true
+      }
+    },
+    "Game": {
+      "1": {
+        "name": "app_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "name",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "platform",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "install_path",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "build_id",
+        "type": "string",
+        "repeated": false
+      },
+      "6": {
+        "name": "runtime",
+        "type": "string",
+        "repeated": false
+      },
+      "7": {
+        "name": "state",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "PreviewArchiveRequest": {
+      "1": {
+        "name": "path",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "ArchivePreviewReply": {
+      "1": {
+        "name": "archive_path",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "suggested_name",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "format",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "sha256",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "archive_size",
+        "type": "uint64",
+        "repeated": false
+      },
+      "6": {
+        "name": "unpacked_size",
+        "type": "uint64",
+        "repeated": false
+      },
+      "7": {
+        "name": "entry_count",
+        "type": "uint32",
+        "repeated": false
+      },
+      "8": {
+        "name": "recognized_count",
+        "type": "uint32",
+        "repeated": false
+      },
+      "9": {
+        "name": "files",
+        "type": "ArchiveFile",
+        "repeated": true
+      },
+      "10": {
+        "name": "warnings",
+        "type": "string",
+        "repeated": true
+      },
+      "11": {
+        "name": "can_import",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "ArchiveFile": {
+      "1": {
+        "name": "source_path",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "destination",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "kind",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "size",
+        "type": "uint64",
+        "repeated": false
+      },
+      "5": {
+        "name": "recognized",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "ImportArchiveRequest": {
+      "1": {
+        "name": "path",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "expected_sha256",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "name",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "ImportArchiveReply": {
+      "1": {
+        "name": "mod",
+        "type": "Mod",
+        "repeated": false
+      }
+    },
+    "ListModsRequest": {
+      "1": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "ListModsReply": {
+      "1": {
+        "name": "mods",
+        "type": "Mod",
+        "repeated": true
+      }
+    },
+    "GetModRequest": {
+      "1": {
+        "name": "mod_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "ModFile": {
+      "1": {
+        "name": "source_path",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "destination",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "kind",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "content_sha256",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "size",
+        "type": "uint64",
+        "repeated": false
+      }
+    },
+    "GetModReply": {
+      "1": {
+        "name": "mod",
+        "type": "Mod",
+        "repeated": false
+      },
+      "2": {
+        "name": "files",
+        "type": "ModFile",
+        "repeated": true
+      },
+      "3": {
+        "name": "source",
+        "type": "ImportSource",
+        "repeated": false
+      }
+    },
+    "ImportSource": {
+      "1": {
+        "name": "kind",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "original_path",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "original_filename",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "archive_size",
+        "type": "uint64",
+        "repeated": false
+      },
+      "5": {
+        "name": "imported_at",
+        "type": "uint64",
+        "repeated": false
+      }
+    },
+    "SessionRequest": {
+      "1": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "ActivateRequest": {
+      "1": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "diagnostic_logging",
+        "type": "bool",
+        "repeated": false
+      },
+      "3": {
+        "name": "deployment_only",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "DeactivateRequest": {
+      "1": {
+        "name": "session_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "Session": {
+      "1": {
+        "name": "id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "generation_id",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "state",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "mount_root",
+        "type": "string",
+        "repeated": false
+      },
+      "6": {
+        "name": "worker_pid",
+        "type": "uint32",
+        "repeated": false
+      },
+      "7": {
+        "name": "error",
+        "type": "string",
+        "repeated": false
+      },
+      "8": {
+        "name": "present",
+        "type": "bool",
+        "repeated": false
+      },
+      "9": {
+        "name": "output_root",
+        "type": "string",
+        "repeated": false
+      },
+      "10": {
+        "name": "launch_state",
+        "type": "string",
+        "repeated": false
+      },
+      "11": {
+        "name": "launch_options",
+        "type": "string",
+        "repeated": false
+      },
+      "12": {
+        "name": "report_json",
+        "type": "string",
+        "repeated": false
+      },
+      "13": {
+        "name": "report_path",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "RenameModRequest": {
+      "1": {
+        "name": "mod_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "name",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "RemoveModRequest": {
+      "1": {
+        "name": "mod_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "Mod": {
+      "1": {
+        "name": "id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "name",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "enabled",
+        "type": "bool",
+        "repeated": false
+      },
+      "4": {
+        "name": "version_id",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "archive_hash",
+        "type": "string",
+        "repeated": false
+      },
+      "6": {
+        "name": "file_count",
+        "type": "uint32",
+        "repeated": false
+      }
+    },
+    "SetModEnabledRequest": {
+      "1": {
+        "name": "mod_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "enabled",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "SetModEnabledReply": {
+      "1": {
+        "name": "mod",
+        "type": "Mod",
+        "repeated": false
+      }
+    },
+    "ListConflictsRequest": {
+      "1": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "ConflictProvider": {
+      "1": {
+        "name": "mod_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "mod_name",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "Conflict": {
+      "1": {
+        "name": "destination",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "winner_mod_id",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "providers",
+        "type": "ConflictProvider",
+        "repeated": true
+      }
+    },
+    "ListConflictsReply": {
+      "1": {
+        "name": "conflicts",
+        "type": "Conflict",
+        "repeated": true
+      }
+    },
+    "SetConflictWinnerRequest": {
+      "1": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "destination",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "winner_mod_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "SetConflictWinnerReply": {
+      "1": {
+        "name": "conflict",
+        "type": "Conflict",
+        "repeated": false
+      }
+    },
+    "PrepareRequest": {
+      "1": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "PrepareReply": {
+      "1": {
+        "name": "generation_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "baseline_id",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "baseline_identity_sha256",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "game_build_id",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "baseline_file_count",
+        "type": "uint64",
+        "repeated": false
+      },
+      "6": {
+        "name": "baseline_total_size",
+        "type": "uint64",
+        "repeated": false
+      },
+      "7": {
+        "name": "entry_count",
+        "type": "uint32",
+        "repeated": false
+      },
+      "8": {
+        "name": "manifest_path",
+        "type": "string",
+        "repeated": false
+      },
+      "9": {
+        "name": "baseline_created",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "PreparationStatusRequest": {
+      "1": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "PreparationStatusReply": {
+      "1": {
+        "name": "prepared",
+        "type": "bool",
+        "repeated": false
+      },
+      "2": {
+        "name": "generation_id",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "baseline_id",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "baseline_identity_sha256",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "game_build_id",
+        "type": "string",
+        "repeated": false
+      },
+      "6": {
+        "name": "baseline_file_count",
+        "type": "uint64",
+        "repeated": false
+      },
+      "7": {
+        "name": "baseline_total_size",
+        "type": "uint64",
+        "repeated": false
+      },
+      "8": {
+        "name": "entry_count",
+        "type": "uint32",
+        "repeated": false
+      },
+      "9": {
+        "name": "state",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "VerifyGenerationRequest": {
+      "1": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "generation_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "VerifyGenerationReply": {
+      "1": {
+        "name": "valid",
+        "type": "bool",
+        "repeated": false
+      },
+      "2": {
+        "name": "generation_id",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "entry_count",
+        "type": "uint32",
+        "repeated": false
+      },
+      "4": {
+        "name": "checks",
+        "type": "string",
+        "repeated": true
+      },
+      "5": {
+        "name": "error",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "StartPrepareRequest": {
+      "1": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "redmod_order",
+        "type": "string",
+        "repeated": true
+      }
+    },
+    "GetOperationRequest": {
+      "1": {
+        "name": "operation_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "CancelOperationRequest": {
+      "1": {
+        "name": "operation_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "Operation": {
+      "1": {
+        "name": "id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "kind",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "state",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "completed_units",
+        "type": "uint64",
+        "repeated": false
+      },
+      "5": {
+        "name": "total_units",
+        "type": "uint64",
+        "repeated": false
+      },
+      "6": {
+        "name": "message",
+        "type": "string",
+        "repeated": false
+      },
+      "7": {
+        "name": "error",
+        "type": "string",
+        "repeated": false
+      },
+      "8": {
+        "name": "result_id",
+        "type": "string",
+        "repeated": false
+      },
+      "9": {
+        "name": "cancel_requested",
+        "type": "bool",
+        "repeated": false
+      }
+    }
+  },
+  "rpcs": {
+    "Ping": {
+      "input": "PingRequest",
+      "output": "PingReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "GetStatus": {
+      "input": "StatusRequest",
+      "output": "StatusReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "ListGames": {
+      "input": "ListGamesRequest",
+      "output": "ListGamesReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "PreviewArchive": {
+      "input": "PreviewArchiveRequest",
+      "output": "ArchivePreviewReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "ImportArchive": {
+      "input": "ImportArchiveRequest",
+      "output": "ImportArchiveReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "StartImport": {
+      "input": "ImportArchiveRequest",
+      "output": "Operation",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "ListMods": {
+      "input": "ListModsRequest",
+      "output": "ListModsReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "GetMod": {
+      "input": "GetModRequest",
+      "output": "GetModReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "RenameMod": {
+      "input": "RenameModRequest",
+      "output": "Mod",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "RemoveMod": {
+      "input": "RemoveModRequest",
+      "output": "Mod",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "SetModEnabled": {
+      "input": "SetModEnabledRequest",
+      "output": "SetModEnabledReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "ListConflicts": {
+      "input": "ListConflictsRequest",
+      "output": "ListConflictsReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "SetConflictWinner": {
+      "input": "SetConflictWinnerRequest",
+      "output": "SetConflictWinnerReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "Prepare": {
+      "input": "PrepareRequest",
+      "output": "PrepareReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "GetPreparationStatus": {
+      "input": "PreparationStatusRequest",
+      "output": "PreparationStatusReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "VerifyGeneration": {
+      "input": "VerifyGenerationRequest",
+      "output": "VerifyGenerationReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "StartPrepare": {
+      "input": "StartPrepareRequest",
+      "output": "Operation",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "GetOperation": {
+      "input": "GetOperationRequest",
+      "output": "Operation",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "WatchOperation": {
+      "input": "GetOperationRequest",
+      "output": "Operation",
+      "clientStream": false,
+      "serverStream": true
+    },
+    "CancelOperation": {
+      "input": "CancelOperationRequest",
+      "output": "Operation",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "GetActiveSession": {
+      "input": "SessionRequest",
+      "output": "Session",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "Activate": {
+      "input": "ActivateRequest",
+      "output": "Session",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "Deactivate": {
+      "input": "DeactivateRequest",
+      "output": "Session",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "Launch": {
+      "input": "ActivateRequest",
+      "output": "Session",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "ClaimLaunch": {
+      "input": "ClaimLaunchRequest",
+      "output": "LaunchTicket",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "CompleteRedmodBuild": {
+      "input": "CompleteRedmodBuildRequest",
+      "output": "LaunchTicket",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "GetSettingsStatus": {
+      "input": "SessionRequest",
+      "output": "SettingsStatus",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "ResetSettings": {
+      "input": "ResetSettingsRequest",
+      "output": "SettingsStatus",
+      "clientStream": false,
+      "serverStream": false
+    }
+  }
+}

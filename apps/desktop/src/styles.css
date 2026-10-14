@@ -80,6 +80,11 @@ h1 { margin-bottom: 5px; font-size: clamp(28px, 3vw, 38px); line-height: 1; }.su
 .modal-actions { display: flex; align-items: center; gap: 8px; padding-top: 18px; }.modal-actions > span { margin-right: auto; color: #58645d; font: 8px ui-monospace, monospace; }.modal-actions button { padding: 8px 13px; color: #9ba69f; border: 1px solid #344038; border-radius: 7px; background: #191f1b; cursor: pointer; }.modal-actions .install-action { color: #08160b; border: 0; background: var(--green); font-weight: 700; }.modal-actions .install-action:disabled { color: #68736c; background: #26302a; cursor: default; }
 .import-progress { display: grid; grid-template-columns: 1fr auto; gap: 5px 12px; margin-top: 14px; color: #aeb8b1; font-size: 9px; }.import-progress > span { color: #77837b; }.import-progress .progress-track { grid-column: 1 / -1; margin-top: 0; }
 .actions { flex-wrap: wrap; }
+.preparation-card.error, .session-report.error { border-color: #965046; background: #291812; }
+.preparation-card.error .preparation-light { background: #ff776e; box-shadow: none; }
+.preparation-card.pending .preparation-light { background: #d4bc7a; }
+.error-banner details { margin-top: 8px; overflow-wrap: anywhere; }
+.preparation-card details { margin-top: 8px; font-size: 11px; color: #9aafa1; }
 .steam-setup { margin-top: 16px; padding: 16px; border: 1px solid #29362d; border-radius: 12px; background: #101712; font-size: 11px; }
 .steam-setup p { color: #97a59b; line-height: 1.6; }
 .steam-setup > input { width: 100%; padding: 9px; box-sizing: border-box; color: #a9e7b7; background: #0b110d; border: 1px solid #344038; border-radius: 5px; font: 10px ui-monospace, monospace; }

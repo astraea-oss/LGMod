@@ -529,8 +529,9 @@ Cache management is exposed as `lgm cache status|gc`, with `--dry-run` support.
 - Contract tests cover protobuf ↔ Tauri bridge adapters and representative
   serialization round-trips.
 - GitHub Actions: rustfmt, clippy `-D warnings`, tests, builds,
-  `cargo deny check`; `buf` check for proto breaking changes; release workflow
-  (tarball now, AppImage later).
+  `cargo deny check`; versioned protobuf contract snapshot and breaking-change
+  check against the base revision; Linux Debian/tarball packaging and isolated
+  helper/installer smoke tests. AppImage remains deferred.
 - Per-milestone manual smoke checklist for the GUI, kept in `docs/`.
 
 ## Operations
@@ -602,11 +603,12 @@ Cache management is exposed as `lgm cache status|gc`, with `--dry-run` support.
   not deferred polish. The tested loadout now passes framework startup, CET
   persistence and Virtual Atelier gameplay; see the
   [2026-10-13 checkpoint](docs/m2/reliability-2026-10-13.md). M2 remains
-  incomplete: in-game REDmod behaviour, expanded recovery/update injection and
+  incomplete: expanded real-game recovery/update injection and
   real-game settings/loadout-change acceptance still require evidence.
   The two-phase REDmod implementation, fixture results and successful real
-  deployment/cache-reuse checks (without starting the game) are recorded in
-  [`docs/m2/redmod.md`](docs/m2/redmod.md); this is not a real-game acceptance claim.
+  deployment/cache-reuse checks, user-confirmed InfiniteWeight gameplay and
+  isolated interruption/loadout-invalidation tests are recorded in
+  [`docs/m2/redmod.md`](docs/m2/redmod.md); M2 as a whole is not yet accepted.
 - **M3 — Nexus**: Nexus API v3 integration, secret-service-backed
   authentication, free-user `nxm://` browser handoff, Premium direct downloads,
   source-supported hash verification, progress, metadata caching, rate-limit

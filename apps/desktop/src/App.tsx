@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useState } from "react";
+import { launchBlocker as explainLaunchBlocker, sessionView, reportView } from "./presentation.mjs";
 
 type DaemonStatus = {
   connected: boolean;
@@ -59,7 +60,7 @@ type SessionReport = {
   frameworks: { name: string; owner: string; state: string; evidence: string }[];
   failures: { failures: { path: string; operation: string; errno: number; rule: string; owner: string; count: number }[]; dropped: number };
   logs: { path: string; text: string }[];
-  redmod?: { phase: string; cache_reused: boolean; identity?: { order: string[] } };
+  redmod?: { phase: string; cache_reused: boolean; deployment_only?: boolean; identity?: { order: string[] } };
 };
 
 type ConflictSummary = {
@@ -207,6 +208,7 @@ function App() {
     try {
       const snapshot = await invoke<LibrarySnapshot>("library_snapshot");
       setStatus(snapshot.daemon);
+      if (!snapshot.daemon.connected || !snapshot.daemon.compatible) return;
       setGames(snapshot.games);
       setMods(snapshot.mods);
       setConflicts(snapshot.conflicts);
@@ -216,12 +218,6 @@ function App() {
       setSteamConfigured(window.localStorage.getItem("lgmod.steamLaunchOptions") === snapshot.session.launchOptions);
     } catch (error) {
       setStatus({ ...emptyStatus, state: "offline", error: String(error) });
-      setGames([]);
-      setMods([]);
-      setConflicts([]);
-      setPreparation(emptyPreparation);
-      setSession(emptySession);
-      setSettings([]);
     } finally {
       setLoading(false);
     }
@@ -281,7 +277,9 @@ function App() {
   let sessionReport: SessionReport | null = null;
   try { sessionReport = session.reportJson ? JSON.parse(session.reportJson) as SessionReport : null; } catch { /* Report errors are surfaced by the daemon. */ }
   const settingsBlocked = settings.some((decision) => decision.state === "incompatible" || decision.state === "error");
-  const launchBlocker = !healthy ? "The LGMod service needs attention." : busyAction !== null ? "Wait for the current operation to finish." : !preparation.prepared ? "Prepare the mod plan first." : settingsBlocked ? "Review incompatible retained settings below before launching." : !steamConfigured ? "Confirm Steam launch setup below to enable Play modded." : "";
+  const launchBlocker = explainLaunchBlocker({ healthy, busy: busyAction !== null, prepared: preparation.prepared, settingsBlocked, steamConfigured });
+  const sessionDisplay = sessionView(session);
+  const reportDisplay = sessionReport ? reportView(sessionReport) : null;
 
   const resetSettings = async (decision: SettingsDecision) => {
     if (!window.confirm(`Use default settings for ${decision.name}? Previous captured settings will be retained, not deleted.`)) return;
@@ -531,8 +529,8 @@ function App() {
         </header>
 
         {status.error && (
-          <div className="error-banner">
-            <span>!</span><div><strong>LGMod service is unavailable</strong><small>{status.error}</small></div>
+          <div className="error-banner" role="alert">
+            <span>!</span><div><strong>{status.compatible ? "LGMod service needs attention" : "LGMod service is unavailable or outdated"}</strong><small>Reconnect with Refresh. If you just updated, close the game before restarting the testing service. Your saved library has not been deleted.</small><details><summary>Technical details</summary><small>{status.error}</small></details></div>
           </div>
         )}
 
@@ -563,9 +561,10 @@ function App() {
 
             <div className="actions">
               <button className="primary-action enabled" onClick={() => void chooseArchive()} disabled={!healthy || inspecting || busyAction !== null || session.present}>{inspecting ? "Inspecting…" : "Add a mod"}</button>
-              <button className="prepare-action" onClick={() => void (session.present || preparation.prepared ? toggleActivation() : prepareMods())} disabled={!healthy || mods.length === 0 || busyAction !== null}>{busyAction === "prepare" ? "Preparing plan…" : busyAction === "activation" ? session.present ? "Deactivating…" : "Activating…" : session.present ? "Deactivate" : preparation.prepared ? "Activate mods" : "Prepare mods"}</button>
+              {!session.present && <button className="prepare-action" onClick={() => void prepareMods()} disabled={!healthy || mods.length === 0 || busyAction !== null}>{busyAction === "prepare" ? "Preparing plan…" : preparation.prepared ? "Prepare again" : "Prepare mods"}</button>}
+              {session.present && <button className="prepare-action" onClick={() => void toggleActivation()} disabled={!healthy || busyAction !== null || !sessionDisplay.canDeactivate}>{busyAction === "activation" ? "Cleaning up…" : session.state === "recovery_required" ? "Recover session" : "Deactivate"}</button>}
               {!session.present && <button className="prepare-action" onClick={() => void playModded()} disabled={Boolean(launchBlocker)}>{busyAction === "launch" ? "Starting…" : "Play modded"}</button>}
-              {!session.present && preparation.prepared && <button className="prepare-action" onClick={() => void prepareMods()} disabled={!healthy || busyAction !== null}>Prepare again</button>}
+              {!session.present && preparation.prepared && <button className="text-action" onClick={() => void toggleActivation()} disabled={!healthy || busyAction !== null}>Inspect projection without launching</button>}
               {!session.present && launchBlocker && <p className="launch-blocker" role="status">{launchBlocker}</p>}
               <div><strong>ZIP, 7z and RAR archives</strong><small>LGMod previews every destination before import</small></div>
             </div>
@@ -573,7 +572,7 @@ function App() {
         </article> : (
           <section className="no-games">
             <div className="empty-icon"><span>?</span></div>
-            <div><h3>Cyberpunk 2077 wasn’t found</h3><p>Refresh after Steam finishes installing the game.</p></div>
+            <div><h3>{healthy ? "Cyberpunk 2077 wasn’t found" : "Library cannot be refreshed yet"}</h3><p>{healthy ? "Refresh after Steam finishes installing the game." : "Reconnect the LGMod service to check your installed games."}</p></div>
           </section>
         )}
 
@@ -606,16 +605,17 @@ function App() {
           <button className="cancel-prepare" disabled={operation?.cancelRequested} onClick={() => void cancelCurrentOperation()}>{operation?.cancelRequested ? "Cancelling…" : "Cancel"}</button>
         </section>}
 
-        {session.present && <section className="preparation-card ready">
+        {session.present && <section className={`preparation-card ${sessionDisplay.tone}`}>
           <span className="preparation-light" />
-          <div><strong>{session.state === "recovery_required" ? "Session needs attention" : session.launchState === "redmod-build" ? "Deploying REDmod before gameplay…" : session.launchState === "running" ? "Cyberpunk is running" : session.launchState ? "Waiting for Cyberpunk…" : "Mod projection active"}</strong><small>{session.error || session.mountRoot}</small>{session.launchState && <small>Captured files: {session.outputRoot}</small>}</div>
-          <button className="cancel-prepare" disabled={busyAction !== null || ["requested", "claimed", "running", "redmod-build"].includes(session.launchState)} onClick={() => void toggleActivation()}>{session.state === "recovery_required" ? "Recover session" : "Deactivate"}</button>
+          <div><strong>{sessionDisplay.label}</strong><small>{sessionDisplay.hint}</small>{session.error && <small>{session.error}</small>}<details><summary>Projection and captured files</summary><small>{session.mountRoot}</small><small>{session.outputRoot}</small></details></div>
+          <button className="cancel-prepare" disabled={!healthy || busyAction !== null || !sessionDisplay.canDeactivate} onClick={() => void toggleActivation()}>{session.state === "recovery_required" ? "Recover session" : "Deactivate"}</button>
         </section>}
 
         {!session.present && session.launchOptions && <section className="steam-setup">
           <strong>Steam launch setup</strong>
           <p>In Steam, open Cyberpunk 2077 → Properties → Launch Options. Use this wrapper around %command% and keep any existing game arguments.</p>
           <input aria-label="Steam launch options" readOnly value={session.launchOptions} onFocus={(event) => event.target.select()} />
+          <button className="text-action" onClick={() => void navigator.clipboard.writeText(session.launchOptions).catch(() => setArchiveError("Automatic copy is unavailable. Select the command above and copy it manually."))}>Copy launch command</button>
           <label className="steam-confirmation"><input type="checkbox" checked={steamConfigured} onChange={(event) => {
             setSteamConfigured(event.target.checked);
             if (event.target.checked) window.localStorage.setItem("lgmod.steamLaunchOptions", session.launchOptions);
@@ -626,8 +626,8 @@ function App() {
 
         {settings.length > 0 && <section className="session-report"><h3>Retained settings</h3>{settings.map((decision) => <div className={`framework-health ${decision.state === "incompatible" || decision.state === "error" ? "failed" : ""}`} key={decision.owner}><strong>{decision.name}: {decision.state}</strong><small>{decision.reason}</small>{(decision.state === "compatible" || decision.state === "incompatible") && <button className="text-action" disabled={session.present || busyAction !== null} onClick={() => void resetSettings(decision)}>Use defaults (retain old settings)</button>}</div>)}</section>}
 
-        {sessionReport && <section className="session-report">
-          <header><h3>{session.present ? "Current session diagnostics" : "Last session report"}</h3><p>{sessionReport.summary}</p></header>
+        {sessionReport && reportDisplay && <section className={`session-report ${reportDisplay.tone}`}>
+          <header><h3>{session.present ? "Current session diagnostics" : "Last session report"}</h3><strong>{reportDisplay.title}</strong><p>{reportDisplay.detail}</p><p>{reportDisplay.next}</p></header>
           <p>Game process: {sessionReport.game_started ? "observed" : "not yet observed"} · Projection: {sessionReport.projection_visible ? "visible to the game" : "unconfirmed"} · Cleanup: {sessionReport.cleanup}</p>
           {sessionReport.redmod && <p>REDmod: {sessionReport.redmod.phase === "gameplay" ? sessionReport.redmod.cache_reused ? "validated cached deployment" : "deployment completed" : sessionReport.redmod.phase} · Order: {sessionReport.redmod.identity?.order.join(" → ") || "awaiting Steam runtime"}</p>}
           {sessionReport.frameworks.map((framework) => <div className={`framework-health ${framework.state}`} key={framework.name}><strong>{framework.name}: {framework.state === "unknown" ? "initialization unconfirmed" : framework.state}</strong><small>{framework.evidence}</small></div>)}

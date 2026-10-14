@@ -19,9 +19,12 @@ and opens LGMod. The desktop app starts and connects to the daemon
 automatically. Close the window or press `Ctrl+C` in the terminal to stop the
 development app.
 
-RAR decoding uses system libarchive (including its development headers when
+7z/RAR decoding uses system libarchive (including its development headers when
 building): `libarchive` on Arch, or `libarchive-dev` on Debian/Ubuntu. No external
 `unrar` command is needed.
+
+Packaged Linux builds and installation instructions: [docs/packaging.md](docs/packaging.md).
+Performance gates and measurements: [docs/performance.md](docs/performance.md).
 
 The Library now performs real Steam discovery. Select **Add a mod** to inspect
 and import a `.zip`, `.7z` or `.rar` Cyberpunk mod: LGMod shows the mapped destinations
@@ -61,8 +64,8 @@ by isolated integration fixtures; the expanded real-game recovery test remains.
 
 REDmod now has a two-phase build-to-gameplay path with private captured output,
 runtime/input-bound artifact caching and retained deployment diagnostics.
-Fixture verification and real InfiniteWeight deployment/cache reuse pass;
-in-game REDmod behaviour is still pending. Deployment-only checks validate the
+Fixture verification, real InfiniteWeight deployment/cache reuse and its
+user-confirmed zero-weight in-game effect pass. Deployment-only checks validate the
 real Steam/Proton build and cleanup without starting the game:
 `target/debug/lgm launch --deployment-only`.
 `target/debug/lgm redmod-status` checks the DLC tool without executing it.

@@ -1,0 +1,13 @@
+import {readFileSync, writeFileSync, readdirSync} from "node:fs";
+import {join} from "node:path";
+import {createHash} from "node:crypto";
+const root = process.argv[2];
+if (!root) throw Error("package root required");
+const hash = path => createHash("sha256").update(readFileSync(join(root, path))).digest("hex");
+const files = readdirSync(join(root, "bin")).sort().map(name => `bin/${name}`);
+files.push("share/lgmod.png", "LICENSE", "README.md", "install-local");
+const version = JSON.parse(readFileSync("apps/desktop/package.json", "utf8")).version;
+const apiVersion = Number(readFileSync("crates/lgm-proto/src/lib.rs", "utf8").match(/API_VERSION: u32 = (\d+)/)[1]);
+const manifest = {version, apiVersion, platform:"linux", files:Object.fromEntries(files.map(path => [path, hash(path)]))};
+writeFileSync(join(root, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+writeFileSync(join(root, "SHA256SUMS"), [...files, "manifest.json"].map(path => `${hash(path)}  ${path}\n`).join(""));

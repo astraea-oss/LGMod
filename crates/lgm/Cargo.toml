@@ -10,8 +10,8 @@ rust-version.workspace = true
 anyhow.workspace = true
 fs2.workspace = true
 clap = { version = "4.5", features = ["derive"] }
-lgm-core = { path = "../lgm-core" }
-lgm-proto = { path = "../lgm-proto" }
-lgmfs = { path = "../lgmfs" }
+lgm-core = { version = "0.1.0", path = "../lgm-core" }
+lgm-proto = { version = "0.1.0", path = "../lgm-proto" }
+lgmfs = { version = "0.1.0", path = "../lgmfs" }
 tokio.workspace = true
 tonic.workspace = true

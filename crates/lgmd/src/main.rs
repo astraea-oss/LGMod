@@ -1507,10 +1507,10 @@ fn deactivate_inner(
         lock.try_lock_exclusive()
             .context("REDmod wrapper is still building; wait for it to finish")?;
     }
-    if let Some((token, _, _)) = database.launch_record(session_id)? {
-        if redmod_producer_running(paths, session_id, &token)? {
-            bail!("REDmod tool is still running; refusing to unmount its view");
-        }
+    if let Some((token, _, _)) = database.launch_record(session_id)?
+        && redmod_producer_running(paths, session_id, &token)?
+    {
+        bail!("REDmod tool is still running; refusing to unmount its view");
     }
     if let Some((_, state, _)) = database.launch_record(session_id)?
         && matches!(state.as_str(), "requested" | "claimed" | "running")
@@ -2423,6 +2423,9 @@ mod tests {
             ("build-failed", false),
             ("build-denied", false),
             ("build-log-error", false),
+            ("build-interrupted", false),
+            ("transition-interrupted", false),
+            ("gameplay-interrupted", true),
         ] {
             let stored = database.generation(&generation_id).unwrap().unwrap();
             let input = ProjectionGeneration::read_verified(
@@ -2432,7 +2435,9 @@ mod tests {
             .unwrap();
             let identity = BuildIdentity::capture(
                 &input,
-                &if id == "build-log-error" {
+                &if id == "build-interrupted" || id == "transition-interrupted" {
+                    "5".repeat(64)
+                } else if id == "build-log-error" {
                     "4".repeat(64)
                 } else if id == "build-denied" {
                     "3".repeat(64)
@@ -2514,6 +2519,83 @@ mod tests {
             database.mark_session_mounted(id).unwrap();
             database.request_launch(id, "fixture-launch-token").unwrap();
             database.claim_launch(id).unwrap();
+            if id == "build-interrupted" || id == "transition-interrupted" {
+                let partial = Path::new("r6/cache/modded/final.redscripts");
+                fs::write(view.join(partial), b"incomplete compiler output").unwrap();
+                let valid_identity = BuildIdentity::capture(&input, &"1".repeat(64)).unwrap();
+                let valid_cache = paths
+                    .store_dir
+                    .join("_redmod")
+                    .join(valid_identity.key().unwrap());
+                lgm_core::redmod::validate_artifacts(&valid_cache, &valid_identity).unwrap();
+                if id == "transition-interrupted" {
+                    database.begin_redmod_transition(id).unwrap();
+                    let mut record = read_redmod_build(&directory.join("redmod.json"))
+                        .unwrap()
+                        .unwrap();
+                    record.phase = "transition".into();
+                    lgm_core::session_report::write_atomic(&directory.join("redmod.json"), &record)
+                        .unwrap();
+                } else {
+                    worker.kill().unwrap();
+                    worker.wait().unwrap();
+                }
+                // A reboot removes the projection. Model that with an exact,
+                // identity-checked regular unmount of this fixture only.
+                lgmfs::mountinfo::verify_lgm_mount(&view, id, "fixture-token").unwrap();
+                assert!(
+                    ProcessCommand::new("fusermount3")
+                        .args(["-u"])
+                        .arg(&view)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                if id == "transition-interrupted" {
+                    worker.wait().unwrap();
+                }
+                let restarted = Database::open(&paths.database).unwrap();
+                let abandoned = restarted.session(id).unwrap().unwrap();
+                assert!(!recover_absent_projection(&paths, &restarted, &abandoned, true).unwrap());
+                assert!(recover_absent_projection(&paths, &restarted, &abandoned, false).unwrap());
+                assert!(restarted.active_session("1091500").unwrap().is_none());
+                assert_eq!(
+                    restarted
+                        .latest_preparation("1091500")
+                        .unwrap()
+                        .unwrap()
+                        .state,
+                    "prepared"
+                );
+                assert!(!paths.store_dir.join("_redmod").join(&cache_key).exists());
+                lgm_core::redmod::validate_artifacts(&valid_cache, &valid_identity).unwrap();
+                let state: lgm_core::state::StateSnapshot =
+                    serde_json::from_reader(File::open(directory.join("state.json")).unwrap())
+                        .unwrap();
+                assert!(state.published_owners.is_empty());
+                assert!(
+                    state
+                        .files
+                        .iter()
+                        .all(|file| file.category == "quarantined")
+                );
+                assert_eq!(
+                    fs::read(output.join(partial)).unwrap(),
+                    b"incomplete compiler output"
+                );
+                assert!(
+                    lgmfs::reservation::ReservationStore::open(&paths.reservations_dir)
+                        .unwrap()
+                        .list()
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(fs::read(game.join("original.bin")).unwrap(), b"original");
+                assert!(!game.join("r6").exists());
+                steam_parent.kill().unwrap();
+                steam_parent.wait().unwrap();
+                continue;
+            }
             if !cache_attempt {
                 assert!(
                     complete_redmod_inner(
@@ -2646,6 +2728,67 @@ mod tests {
                 manifest_final.entries, stored_final.entries,
                 "final generation must pass registry verification on the next launch"
             );
+            if id == "gameplay-interrupted" {
+                let log = Path::new("r6/cache/fixture.log");
+                fs::write(game.join(log), b"unconfirmed gameplay diagnostic").unwrap();
+                lgmfs::mountinfo::verify_lgm_mount(&game, id, "fixture-token").unwrap();
+                // Kill only the worker created by this fixture's transition.
+                let pid = session.worker_pid.unwrap();
+                assert!(
+                    ProcessCommand::new("kill")
+                        .args(["-KILL", &pid.to_string()])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                assert!(
+                    ProcessCommand::new("fusermount3")
+                        .arg("-u")
+                        .arg(&game)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                let restarted = Database::open(&paths.database).unwrap();
+                let abandoned = restarted.session(id).unwrap().unwrap();
+                assert!(recover_absent_projection(&paths, &restarted, &abandoned, false).unwrap());
+                assert!(restarted.active_session("1091500").unwrap().is_none());
+                let state: lgm_core::state::StateSnapshot =
+                    serde_json::from_reader(File::open(directory.join("state.json")).unwrap())
+                        .unwrap();
+                assert!(state.published_owners.is_empty());
+                assert!(
+                    state
+                        .files
+                        .iter()
+                        .all(|file| file.category == "quarantined")
+                );
+                assert_eq!(
+                    fs::read(Path::new(&session.output_root).join(log)).unwrap(),
+                    b"unconfirmed gameplay diagnostic"
+                );
+                let identity = BuildIdentity::capture(&input, &"1".repeat(64)).unwrap();
+                lgm_core::redmod::validate_artifacts(
+                    &paths
+                        .store_dir
+                        .join("_redmod")
+                        .join(identity.key().unwrap()),
+                    &identity,
+                )
+                .unwrap();
+                assert!(
+                    lgmfs::reservation::ReservationStore::open(&paths.reservations_dir)
+                        .unwrap()
+                        .list()
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(fs::read(game.join("original.bin")).unwrap(), b"original");
+                assert!(!game.join("r6").exists());
+                steam_parent.kill().unwrap();
+                steam_parent.wait().unwrap();
+                continue;
+            }
             assert!(
                 read_redmod_build(&directory.join("redmod.json"))
                     .unwrap()
@@ -2669,6 +2812,137 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn redmod_loadout_changes_invalidate_cache_without_rescanning_baseline() {
+        use lgm_core::{
+            projection::ProjectionGeneration,
+            redmod::{BuildIdentity, publish_artifacts, validate_artifacts},
+        };
+        let (temp, paths, database, game, _) = recovery_fixture();
+        let tool = game.join("tools/redmod/bin/redMod.exe");
+        fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        fs::write(&tool, b"fixture tool: never executed").unwrap();
+        let import = |name: &str, files: &[(&str, &[u8])]| {
+            let archive = temp.path().join(format!("{name}.zip"));
+            let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+            for (path, bytes) in files {
+                zip.start_file(*path, SimpleFileOptions::default()).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            zip.finish().unwrap();
+            let preview = lgm_core::archive::preview_archive(&archive).unwrap();
+            import_archive_inner(&paths, &database, &archive, &preview.sha256, name).unwrap()
+        };
+        let prepare = |order: &[String]| {
+            let prepared =
+                prepare_inner_with_progress(&paths, &database, "1091500", order, |_, _, _| {
+                    panic!("loadout change must not hash the game baseline")
+                })
+                .unwrap();
+            assert!(!prepared.baseline_created);
+            let stored = database
+                .generation(&prepared.generation_id)
+                .unwrap()
+                .unwrap();
+            ProjectionGeneration::read_verified(
+                Path::new(&stored.manifest_path),
+                &stored.manifest_hash,
+            )
+            .unwrap()
+        };
+        let first = import(
+            "first",
+            &[
+                ("mods/first/info.json", br#"{"name":"first","version":"1"}"#),
+                ("mods/first/archives/payload.archive", b"version one"),
+            ],
+        );
+        let original = prepare(&[]);
+        let runtime = "1".repeat(64);
+        let original_identity = BuildIdentity::capture(&original, &runtime).unwrap();
+        let output = temp.path().join("compiled");
+        fs::create_dir_all(output.join("r6/cache/modded")).unwrap();
+        fs::write(
+            output.join("r6/cache/modded/mods.json"),
+            br#"{"mods":["first"]}"#,
+        )
+        .unwrap();
+        let cache =
+            publish_artifacts(&output, &paths.store_dir, &original_identity, &original).unwrap();
+        let assert_changed = |generation: &ProjectionGeneration| {
+            let identity = BuildIdentity::capture(generation, &runtime).unwrap();
+            assert_ne!(identity.key().unwrap(), original_identity.key().unwrap());
+            assert!(validate_artifacts(&cache, &identity).is_err());
+            validate_artifacts(&cache, &original_identity).unwrap();
+            assert_eq!(generation.baseline_id, original.baseline_id);
+            assert_eq!(
+                generation.baseline_identity_sha256,
+                original.baseline_identity_sha256
+            );
+        };
+        // An unrelated selected archive is part of the frozen build inputs.
+        let unrelated = import(
+            "unrelated",
+            &[("archive/pc/mod/unrelated.archive", b"additional payload")],
+        );
+        assert_changed(&prepare(&[]));
+        database.set_mod_enabled(&unrelated.id, false).unwrap();
+        let restored = prepare(&[]);
+        assert_eq!(
+            BuildIdentity::capture(&restored, &runtime).unwrap(),
+            original_identity
+        );
+        validate_artifacts(&cache, &original_identity).unwrap();
+
+        database.set_mod_enabled(&first.id, false).unwrap();
+        let disabled = prepare(&[]);
+        assert!(lgm_core::redmod::order(&disabled).unwrap().is_empty());
+        assert_changed(&disabled);
+        database.set_mod_enabled(&first.id, true).unwrap();
+        assert_eq!(
+            BuildIdentity::capture(&prepare(&[]), &runtime).unwrap(),
+            original_identity
+        );
+
+        let second = import(
+            "second",
+            &[(
+                "mods/second/info.json",
+                br#"{"name":"second","version":"1"}"#,
+            )],
+        );
+        let two_mods = prepare(&[]);
+        assert_changed(&two_mods);
+        assert_eq!(
+            lgm_core::redmod::order(&two_mods).unwrap(),
+            ["first", "second"]
+        );
+        let reordered = prepare(&["second".into(), "first".into()]);
+        assert_ne!(
+            BuildIdentity::capture(&two_mods, &runtime).unwrap(),
+            BuildIdentity::capture(&reordered, &runtime).unwrap()
+        );
+        database.set_mod_enabled(&second.id, false).unwrap();
+        assert_eq!(
+            BuildIdentity::capture(&prepare(&[]), &runtime).unwrap(),
+            original_identity
+        );
+
+        import(
+            "updated",
+            &[
+                ("mods/first/info.json", br#"{"name":"first","version":"2"}"#),
+                ("mods/first/archives/payload.archive", b"version two"),
+            ],
+        );
+        let updated = prepare(&[]);
+        assert_changed(&updated);
+        assert!(updated.entries.iter().any(|entry| entry.destination
+            == "mods/first/archives/payload.archive"
+            && fs::read(&entry.source).unwrap() == b"version two"));
+        assert_eq!(fs::read(game.join("original.bin")).unwrap(), b"original");
     }
 
     fn recovery_fixture() -> (TempDir, AppPaths, Database, PathBuf, String) {
@@ -2863,7 +3137,7 @@ mod tests {
 
     #[test]
     fn settings_survive_database_restart_and_unrelated_loadout_changes() {
-        let (temp, paths, database, _game, _) = recovery_fixture();
+        let (temp, paths, database, game, _) = recovery_fixture();
         let import = |database: &Database, name: &str, destination: &str| {
             use std::io::Write;
             let archive = temp.path().join(format!("{name}.zip"));
@@ -2984,6 +3258,56 @@ mod tests {
             "compatible"
         );
         assert!(output.join(layout).is_file());
+        // A Steam build change invalidates the old launch plan and settings;
+        // only this tiny disposable game is rescanned, never the real install.
+        let updated_game = GameInstallation {
+            app_id: "1091500".into(),
+            name: "fixture".into(),
+            platform: "steam".into(),
+            install_path: game.clone(),
+            build_id: "43".into(),
+            runtime: None,
+            state: GameState::Found,
+        };
+        assert!(
+            verify_generation_against(
+                &paths,
+                &database,
+                &changed.generation_id,
+                "1091500",
+                &updated_game
+            )
+            .is_err()
+        );
+        database.store_discovery(Some(&updated_game)).unwrap();
+        fs::write(game.join("original.bin"), b"updated game").unwrap();
+        let updated = prepare_inner(&paths, &database, "1091500").unwrap();
+        assert!(updated.baseline_created);
+        assert!(
+            !prepare_inner(&paths, &database, "1091500")
+                .unwrap()
+                .baseline_created
+        );
+        assert_eq!(
+            settings_status_inner(&paths, &database, "1091500")
+                .unwrap()
+                .decisions[0]
+                .state,
+            "incompatible"
+        );
+        database.reset_settings("1091500", &cet.id).unwrap();
+        assert!(
+            settings_status_inner(&paths, &database, "1091500")
+                .unwrap()
+                .decisions
+                .is_empty()
+        );
+        // Reset is a selection decision; captured evidence is not deleted.
+        assert!(output.join(layout).is_file());
+        assert_eq!(
+            fs::read(game.join("original.bin")).unwrap(),
+            b"updated game"
+        );
     }
 
     #[test]

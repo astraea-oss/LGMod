@@ -11,9 +11,9 @@ serde_json = "1.0"
 anyhow.workspace = true
 async-stream = "0.3"
 fs2.workspace = true
-lgm-core = { path = "../lgm-core" }
-lgm-proto = { path = "../lgm-proto" }
-lgmfs = { path = "../lgmfs" }
+lgm-core = { version = "0.1.0", path = "../lgm-core" }
+lgm-proto = { version = "0.1.0", path = "../lgm-proto" }
+lgmfs = { version = "0.1.0", path = "../lgmfs" }
 prost.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"

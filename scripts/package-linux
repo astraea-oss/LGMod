@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+if [[ "$(uname -s)" != Linux ]]; then echo "LGMod packages currently support Linux only." >&2; exit 1; fi
+build_target="$(rustc -vV | sed -n 's/^host: //p')"
+package_version="$(node -p 'JSON.parse(require("fs").readFileSync("apps/desktop/package.json", "utf8")).version')"
+cargo build --locked --release -p lgmd -p lgm -p lgmfs
+mkdir -p apps/desktop/src-tauri/binaries
+for helper in lgmd lgm lgmfs; do
+  install -m 755 "target/release/$helper" "apps/desktop/src-tauri/binaries/$helper-$build_target"
+done
+if [[ ! -d apps/desktop/node_modules ]]; then npm ci --prefix apps/desktop; fi
+cd apps/desktop
+# Bundle overrides are packaging-only; ordinary cargo tests/dev need no staged sidecars.
+npx --no-install tauri build --ci --config src-tauri/tauri.bundle.conf.json --bundles deb -- --locked
+cd "$repo_root"
+package_name="LGMod-$package_version-$build_target"
+package_stage="$(mktemp -d "$repo_root/target/lgmod-package-XXXXXX")"
+mkdir -p "$package_stage/$package_name/bin" "$package_stage/$package_name/share"
+for binary in lgmod-desktop lgmd lgm lgmfs; do
+  install -m 755 "target/release/$binary" "$package_stage/$package_name/bin/$binary"
+done
+install -m 644 apps/desktop/src-tauri/icons/icon.png "$package_stage/$package_name/share/lgmod.png"
+install -m 644 LICENSE "$package_stage/$package_name/LICENSE"
+install -m 644 docs/packaging.md "$package_stage/$package_name/README.md"
+install -m 755 scripts/install-local "$package_stage/$package_name/install-local"
+node scripts/package-manifest.mjs "$package_stage/$package_name"
+mkdir -p dist
+tar -C "$package_stage" -czf "dist/$package_name.tar.gz" "$package_name"
+for deb in target/release/bundle/deb/*.deb; do
+  [[ -f "$deb" ]] || continue
+  install -m 644 "$deb" dist/
+done
+sha256sum dist/*.tar.gz dist/*.deb > dist/SHA256SUMS
+echo "Packaged builds and checksums: $repo_root/dist"
+# Keep staging as a recoverable, ignored build artifact for inspection.

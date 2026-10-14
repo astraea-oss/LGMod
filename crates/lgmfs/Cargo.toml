@@ -10,7 +10,7 @@ rust-version.workspace = true
 anyhow.workspace = true
 clap = { version = "4.5", features = ["derive"] }
 fuser = { version = "0.16", default-features = false }
-lgm-core = { path = "../lgm-core" }
+lgm-core = { version = "0.1.0", path = "../lgm-core" }
 fs2.workspace = true
 libc.workspace = true
 serde.workspace = true

@@ -378,13 +378,15 @@ impl ProjectionFs {
             );
         }
     }
-    fn authorize(&mut self, path: &Path, operation: &str) -> bool {
-        let allowed = self
-            .manifest
+    fn is_writable(&self, path: &Path, operation: &str) -> bool {
+        self.manifest
             .policy
             .as_ref()
             .map(|policy| policy.rule(path, operation).is_some())
-            .unwrap_or_else(|| self.manifest.is_writable(path));
+            .unwrap_or_else(|| self.manifest.is_writable(path))
+    }
+    fn authorize(&mut self, path: &Path, operation: &str) -> bool {
+        let allowed = self.is_writable(path, operation);
         if !allowed {
             self.failure(path, operation, EROFS);
         }
@@ -670,8 +672,20 @@ impl Filesystem for ProjectionFs {
             .open(backing)
         {
             Ok(file) => {
+                // Frozen, non-writable lower-layer files do not change during
+                // this projection. Keep their kernel pages across opens instead
+                // of repeatedly copying archives through userspace. Mutable
+                // paths and upper-layer files retain normal invalidation.
+                let cache_flags = if access == libc::O_RDONLY
+                    && matches!(node.layer, Layer::Base | Layer::Mod)
+                    && !self.is_writable(&node.path, "write")
+                {
+                    fuser::consts::FOPEN_KEEP_CACHE
+                } else {
+                    0
+                };
                 let handle = self.register_handle(file, node.path, ino);
-                reply.opened(handle, 0);
+                reply.opened(handle, cache_flags);
             }
             Err(error) => {
                 self.failure(&node.path, "open", Self::errno(&error));

@@ -8,6 +8,7 @@ if [[ ! -r /dev/fuse || ! -w /dev/fuse ]] || ! command -v fusermount3 >/dev/null
 fi
 # Only temporary fixtures: no Steam/game launch, prefix change or real-game scan.
 cargo test -p lgm-core redmod
+cargo test -p lgmd redmod_loadout_changes
 cargo build -p lgmfs
 cargo test -p lgmd redmod_build_to_gameplay -- --ignored --nocapture
-echo "REDmod fixture checks passed. Real tool deployment and gameplay still require a controlled test."
+echo "REDmod recovery and cache fixtures passed. Real-game evidence and remaining gates: docs/m2/redmod.md"

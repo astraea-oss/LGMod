@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+archive="${1:?usage: package-smoke /path/to/LGMod.tar.gz}"
+smoke_root="$(mktemp -d)"
+tar -xzf "$archive" -C "$smoke_root"
+package_root="$(find "$smoke_root" -mindepth 1 -maxdepth 1 -type d -name 'LGMod-*' -print -quit)"
+[[ -n "$package_root" ]] || { echo "Missing package root" >&2; exit 1; }
+(cd "$package_root" && sha256sum -c SHA256SUMS)
+mkdir -m 700 "$smoke_root/runtime" "$smoke_root/data"
+export XDG_RUNTIME_DIR="$smoke_root/runtime" XDG_DATA_HOME="$smoke_root/data"
+"$package_root/install-local"
+desktop_file="$XDG_DATA_HOME/applications/org.astraea.lgmod.desktop"
+test -f "$desktop_file"
+installed_root="$(find "$XDG_DATA_HOME/lgmod-app" -mindepth 1 -maxdepth 1 -type d -print -quit)"
+test -x "$installed_root/bin/lgmod-desktop"
+(cd "$installed_root" && sha256sum -c SHA256SUMS)
+# A repeated install must verify/reuse the same complete immutable package.
+"$package_root/install-local"
+test "$(find "$XDG_DATA_HOME/lgmod-app" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 1
+"$package_root/bin/lgmd" > "$smoke_root/daemon.log" 2>&1 &
+daemon_pid=$!
+trap 'kill -TERM "$daemon_pid" 2>/dev/null || true; wait "$daemon_pid" 2>/dev/null || true' EXIT
+for attempt in $(seq 1 100); do [[ -S "$XDG_RUNTIME_DIR/lgmod/lgmd.sock" ]] && break; sleep .05; done
+"$package_root/bin/lgm" ping
+"$package_root/bin/lgm" mods
+"$package_root/bin/lgmfs" --help >/dev/null
+echo "Package CLI/daemon/worker smoke passed using disposable data. No game launch or user-data changes."

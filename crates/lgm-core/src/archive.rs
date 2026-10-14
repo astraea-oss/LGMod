@@ -9,7 +9,6 @@ use std::{
 use anyhow::{Context, Result, bail};
 use compress_tools::{ArchiveContents, ArchiveIterator};
 use serde::{Deserialize, Serialize};
-use sevenz_rust::{Password, SevenZReader};
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
@@ -83,7 +82,7 @@ pub fn preview_archive(path: &Path) -> Result<ArchivePreview> {
     let (format, entries) = match extension.as_str() {
         "zip" => ("zip", zip_entries(path)?),
         "7z" => ("7z", seven_zip_entries(path)?),
-        "rar" => ("rar", rar_entries(path)?),
+        "rar" => ("rar", native_archive_entries(path)?),
         _ => bail!("unsupported archive format; choose a .zip, .7z or .rar file"),
     };
     enforce_limits(&entries, metadata.len())?;
@@ -214,7 +213,7 @@ pub fn extract_archive_with_progress(
     let result = match preview.format.as_str() {
         "zip" => extract_zip(path, destination, &mappings, total, &mut progress),
         "7z" => extract_seven_zip(path, destination, &mappings, total, &mut progress),
-        "rar" => extract_rar(path, destination, &mappings, total, &mut progress),
+        "rar" => extract_native_archive(path, destination, &mappings, total, &mut progress),
         _ => bail!("unsupported archive format"),
     };
     let extracted = result.context("extract archive into private staging")?;
@@ -248,47 +247,32 @@ fn zip_entries(path: &Path) -> Result<Vec<RawEntry>> {
 }
 
 fn seven_zip_entries(path: &Path) -> Result<Vec<RawEntry>> {
-    let reader = SevenZReader::open(path, Password::empty()).context("read 7z directory")?;
-    if reader.archive().files.len() > MAX_ENTRIES {
-        bail!("archive has too many entries (maximum {MAX_ENTRIES})");
-    }
-    Ok(reader
-        .archive()
-        .files
-        .iter()
-        .map(|file| RawEntry {
-            path: file.name().to_owned(),
-            size: file.size,
-            compressed_size: file.compressed_size,
-            is_directory: file.is_directory,
-            // 7z anti-items represent deletions and must never become payload files.
-            is_link: file.is_anti_item,
-        })
-        .collect())
+    native_archive_entries(path).context("read 7z directory")
 }
 
 // Decode entries as bytes only: libarchive never gets a destination path and
 // cannot restore archive permissions, links or special files into the store.
-fn rar_reader(path: &Path) -> Result<ArchiveIterator<BufReader<File>>> {
+fn native_archive_reader(path: &Path) -> Result<ArchiveIterator<BufReader<File>>> {
     let mut file = File::open(path)?;
     let mut signature = [0_u8; 8];
     let count = file.read(&mut signature)?;
-    if !(count >= 7 && &signature[..7] == b"Rar!\x1a\x07\x00"
+    if !(count >= 6 && &signature[..6] == b"7z\xbc\xaf\x27\x1c"
+        || count >= 7 && &signature[..7] == b"Rar!\x1a\x07\x00"
         || count == 8 && &signature == b"Rar!\x1a\x07\x01\x00")
     {
-        bail!("file does not contain a supported RAR archive");
+        bail!("file does not contain a supported 7z or RAR archive");
     }
     use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(0))?;
-    ArchiveIterator::from_read(BufReader::new(file)).context("open RAR archive")
+    ArchiveIterator::from_read(BufReader::new(file)).context("open 7z/RAR archive")
 }
 
-fn rar_entry(path: String, metadata: libc::stat) -> Result<RawEntry> {
+fn native_archive_entry(path: String, metadata: libc::stat) -> Result<RawEntry> {
     normalize_archive_path(&path)?;
     let file_type = metadata.st_mode & libc::S_IFMT;
     let is_directory = file_type == libc::S_IFDIR;
     if !is_directory && file_type != libc::S_IFREG {
-        bail!("RAR archive contains a link or special file: {path}");
+        bail!("7z/RAR archive contains a link or special file: {path}");
     }
     let size = u64::try_from(metadata.st_size).context("invalid RAR entry size")?;
     Ok(RawEntry {
@@ -302,8 +286,8 @@ fn rar_entry(path: String, metadata: libc::stat) -> Result<RawEntry> {
     })
 }
 
-fn rar_entries(path: &Path) -> Result<Vec<RawEntry>> {
-    let mut reader = rar_reader(path)?;
+fn native_archive_entries(path: &Path) -> Result<Vec<RawEntry>> {
+    let mut reader = native_archive_reader(path)?;
     let mut entries = Vec::new();
     while let Some(header) = reader.next_header() {
         match header {
@@ -311,29 +295,29 @@ fn rar_entries(path: &Path) -> Result<Vec<RawEntry>> {
                 if entries.len() == MAX_ENTRIES {
                     bail!("archive has too many entries (maximum {MAX_ENTRIES})");
                 }
-                entries.push(rar_entry(path, metadata)?);
+                entries.push(native_archive_entry(path, metadata)?);
             }
-            ArchiveContents::Err(error) => return Err(error).context("read RAR directory"),
+            ArchiveContents::Err(error) => return Err(error).context("read 7z/RAR directory"),
             _ => bail!("unexpected RAR directory event"),
         }
     }
-    reader.close().context("close RAR directory")?;
+    reader.close().context("close 7z/RAR directory")?;
     Ok(entries)
 }
 
-type RarOutput = (String, PathBuf, BufWriter<File>);
-type RarExtractionEntry = (RawEntry, Option<RarOutput>, u64);
+type NativeOutput = (String, PathBuf, BufWriter<File>);
+type NativeExtractionEntry = (RawEntry, Option<NativeOutput>, u64);
 
-fn extract_rar(
+fn extract_native_archive(
     path: &Path,
     destination: &Path,
     mappings: &BTreeMap<String, String>,
     total: u64,
     progress: &mut dyn FnMut(u64, u64, &str) -> Result<()>,
 ) -> Result<Vec<ExtractedFile>> {
-    let mut reader = rar_reader(path)?;
+    let mut reader = native_archive_reader(path)?;
     let mut extracted = Vec::new();
-    let mut current: Option<RarExtractionEntry> = None;
+    let mut current: Option<NativeExtractionEntry> = None;
     let mut completed = 0_u64;
     let mut declared_total = 0_u64;
     let mut count = 0_usize;
@@ -341,18 +325,18 @@ fn extract_rar(
         match event {
             ArchiveContents::StartOfEntry(path, metadata) => {
                 if current.is_some() {
-                    bail!("RAR entry was not completed");
+                    bail!("7z/RAR entry was not completed");
                 }
-                let mut entry = rar_entry(path, metadata)?;
+                let mut entry = native_archive_entry(path, metadata)?;
                 count += 1;
                 declared_total = declared_total
                     .checked_add(entry.size)
-                    .context("RAR size overflow")?;
+                    .context("7z/RAR size overflow")?;
                 if count > MAX_ENTRIES
                     || entry.size > MAX_FILE_SIZE
                     || declared_total > MAX_TOTAL_SIZE
                 {
-                    bail!("RAR archive exceeds import limits");
+                    bail!("7z/RAR archive exceeds import limits");
                 }
                 entry.path = normalize_archive_path(&entry.path)?;
                 let output = if !entry.is_directory {
@@ -375,12 +359,12 @@ fn extract_rar(
             }
             ArchiveContents::DataChunk(bytes) => {
                 let (entry, output, written) =
-                    current.as_mut().context("RAR data without an entry")?;
+                    current.as_mut().context("7z/RAR data without an entry")?;
                 *written = written
                     .checked_add(bytes.len() as u64)
-                    .context("RAR size overflow")?;
+                    .context("7z/RAR size overflow")?;
                 if *written > entry.size || completed.saturating_add(*written) > MAX_TOTAL_SIZE {
-                    bail!("RAR entry exceeds its declared size: {}", entry.path);
+                    bail!("7z/RAR entry exceeds its declared size: {}", entry.path);
                 }
                 if let Some((_, _, writer)) = output {
                     writer.write_all(&bytes)?;
@@ -393,9 +377,12 @@ fn extract_rar(
             }
             ArchiveContents::EndOfEntry => {
                 let (entry, output, written) =
-                    current.take().context("RAR end without an entry")?;
+                    current.take().context("7z/RAR end without an entry")?;
                 if written != entry.size {
-                    bail!("RAR entry size does not match its header: {}", entry.path);
+                    bail!(
+                        "7z/RAR entry size does not match its header: {}",
+                        entry.path
+                    );
                 }
                 if let Some((mapped, output, mut writer)) = output {
                     writer.flush()?;
@@ -406,13 +393,13 @@ fn extract_rar(
                 completed += written;
                 progress(completed, total, &format!("Extracted {}", entry.path))?;
             }
-            ArchiveContents::Err(error) => return Err(error).context("decode RAR archive"),
+            ArchiveContents::Err(error) => return Err(error).context("decode 7z/RAR archive"),
         }
     }
     if current.is_some() || completed != total {
-        bail!("RAR archive ended before all previewed bytes were extracted");
+        bail!("7z/RAR archive ended before all previewed bytes were extracted");
     }
-    reader.close().context("close RAR archive")?;
+    reader.close().context("close 7z/RAR archive")?;
     Ok(extracted)
 }
 
@@ -461,50 +448,8 @@ fn extract_seven_zip(
     total: u64,
     progress: &mut dyn FnMut(u64, u64, &str) -> Result<()>,
 ) -> Result<Vec<ExtractedFile>> {
-    let mut reader = SevenZReader::open(path, Password::empty()).context("open 7z archive")?;
-    let mut extracted = Vec::new();
-    let mut callback_error = None;
-    let mut completed = 0_u64;
-    reader
-        .for_each_entries(|entry, stream| {
-            if callback_error.is_some() {
-                return Ok(false);
-            }
-            if entry.is_directory {
-                return Ok(true);
-            }
-            let result = (|| -> Result<()> {
-                if entry.is_anti_item {
-                    bail!("7z archive contains an anti-item: {}", entry.name());
-                }
-                let source_path = normalize_archive_path(entry.name())?;
-                let starting = completed;
-                let message = format!("Extracting {source_path}");
-                if let Some(destination_path) = mappings.get(&source_path).cloned() {
-                    let output = destination.join(&destination_path);
-                    write_stream(stream, &output, entry.size, &mut |written| {
-                        progress(starting.saturating_add(written), total, &message)
-                    })?;
-                    extracted.push(extracted_file(source_path, destination_path, &output)?);
-                } else {
-                    discard_stream(stream, entry.size, &mut |read| {
-                        progress(starting.saturating_add(read), total, &message)
-                    })?;
-                }
-                completed = completed.saturating_add(entry.size);
-                Ok(())
-            })();
-            if let Err(error) = result {
-                callback_error = Some(error);
-                return Ok(false);
-            }
-            Ok(true)
-        })
-        .context("decode 7z archive")?;
-    if let Some(error) = callback_error {
-        return Err(error);
-    }
-    Ok(extracted)
+    extract_native_archive(path, destination, mappings, total, progress)
+        .context("decode 7z archive")
 }
 
 fn write_stream(
@@ -530,18 +475,6 @@ fn write_stream(
     }
     writer.flush()?;
     writer.get_ref().sync_all()?;
-    Ok(())
-}
-
-fn discard_stream(
-    reader: &mut dyn Read,
-    expected_size: u64,
-    progress: &mut dyn FnMut(u64) -> Result<()>,
-) -> Result<()> {
-    let copied = copy_with_progress(reader, &mut std::io::sink(), expected_size, progress)?;
-    if copied != expected_size {
-        bail!("archive entry size changed while extracting");
-    }
     Ok(())
 }
 
@@ -862,6 +795,26 @@ mod tests {
     }
 
     #[test]
+    fn native_seven_zip_previews_extracts_and_rejects_traversal() {
+        let temp = TempDir::new().unwrap();
+        let archive = temp.path().join("fixture.7z");
+        fs::write(&archive, include_bytes!("../tests/fixtures/redmod.7z")).unwrap();
+        let preview = preview_archive(&archive).unwrap();
+        assert_eq!(preview.format, "7z");
+        assert_eq!(preview.recognized_count, 2);
+        let store = temp.path().join("store");
+        let extracted = extract_archive(&archive, &store, &preview.sha256).unwrap();
+        assert_eq!(extracted.files.len(), 2);
+        assert_eq!(
+            fs::read(store.join("mods/Fixture/info.json")).unwrap(),
+            b"{\"name\":\"Fixture\"}\n"
+        );
+        fs::write(&archive, include_bytes!("../tests/fixtures/traversal.7z")).unwrap();
+        assert!(preview_archive(&archive).is_err());
+        assert!(!temp.path().join("mods").exists());
+    }
+
+    #[test]
     #[ignore = "set LGM_TEST_RAR to a downloaded archive; extracts only into a temporary directory"]
     fn downloaded_rar_previews_and_extracts_without_installing() {
         let archive = PathBuf::from(std::env::var_os("LGM_TEST_RAR").expect("set LGM_TEST_RAR"));
@@ -884,7 +837,7 @@ mod tests {
             );
         }
         eprintln!(
-            "RAR verified: {} recognized files, {} unpacked bytes",
+            "7z/RAR verified: {} recognized files, {} unpacked bytes",
             preview.recognized_count, preview.unpacked_size
         );
     }
