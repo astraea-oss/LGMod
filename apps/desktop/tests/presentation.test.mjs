@@ -34,3 +34,14 @@ test("game status never reports ready before the plan, settings and Steam setup 
   assert.equal(gameStatus({ ...ready, session: { present: true, state: "recovery_required", launchState: "" } }).label, "Recovery needed");
   assert.equal(gameStatus({ ...ready, session: { present: true, state: "mounted", launchState: "running" } }).label, "Running");
 });
+test("diagnostic failures remain visible without blocking a corrective relaunch", () => {
+  const report = { summary: "startup failed", game_started: true, projection_visible: true, cleanup: "unmounted", frameworks: [{name: "CET", state: "failed", evidence: "loader error 998"}], failures: {failures: [], dropped: 0} };
+  assert.equal(reportView(report).tone, "error");
+  assert.match(reportView(report).title, /CET/);
+  const ready = { integrated: true, healthy: true, session: {present: false, state: "", launchState: ""}, preparing: false, prepared: true, settingsBlocked: false, steamConfigured: true, diagnosticsFailed: true };
+  assert.deepEqual(gameStatus(ready), {label: "Last session needs review", tone: "error"});
+  assert.equal(launchBlocker({...ready, busy: false}), "");
+  assert.deepEqual(gameStatus({...ready, session: {present: true, state: "mounted", launchState: "running"}}), {label: "Running · diagnostics failed", tone: "error"});
+  assert.equal(gameStatus({...ready, session: {present: true, state: "recovery_required", launchState: ""}}).label, "Recovery needed");
+  assert.equal(gameStatus({...ready, integrated: false}).tone, "idle");
+});

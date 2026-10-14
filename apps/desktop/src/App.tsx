@@ -366,6 +366,13 @@ function App() {
     return () => document.removeEventListener("keydown", dismiss);
   }, []);
 
+  useEffect(() => {
+    if (!modDetails) return;
+    const opener = document.activeElement;
+    document.querySelector<HTMLInputElement>(".drawer [name='mod-detail-name']")?.focus();
+    return () => { if (opener instanceof HTMLElement && opener.isConnected) opener.focus(); };
+  }, [modDetails?.mod.id]);
+
   const healthy = status.connected && status.compatible;
   let sessionReport: SessionReport | null = null;
   try { sessionReport = session.reportJson ? JSON.parse(session.reportJson) as SessionReport : null; } catch { /* Report errors are surfaced by the daemon. */ }
@@ -376,7 +383,7 @@ function App() {
   const game = games.find((item) => item.appId === selectedAppId) ?? games.find((item) => item.appId === integrationAppId) ?? games[0];
   const integrated = Boolean(game) && game.appId === integrationAppId;
   const statusFor = (item: GameSummary) => gameStatus({
-    integrated: item.appId === integrationAppId, healthy, session, preparing: busyAction === "prepare", prepared: preparation.prepared, settingsBlocked, steamConfigured,
+    integrated: item.appId === integrationAppId, healthy, session, preparing: busyAction === "prepare", prepared: preparation.prepared, settingsBlocked, steamConfigured, diagnosticsFailed: reportDisplay?.tone === "error",
   });
   const enabledCount = mods.filter((item) => item.enabled).length;
   const activeTab: GameTab = integrated ? tab : "overview";
@@ -729,9 +736,9 @@ function App() {
     ? <div className="empty"><strong>No mods yet</strong><span>ZIP, 7z and RAR archives — LGMod previews every destination before import.</span></div>
     : <div className="mod-table">
       <div className="mod-head"><span /><span>Name</span><span>Files</span><span>Archive</span><span>State</span></div>
-      {visibleMods.map((item) => <div className={`mod-row ${item.enabled ? "" : "off"} ${modDetails?.mod.id === item.id ? "selected" : ""}`} key={item.id} onClick={() => void inspectMod(item.id)}>
+      {visibleMods.map((item) => <div className={`mod-row ${item.enabled ? "" : "off"} ${modDetails?.mod.id === item.id ? "selected" : ""}`} key={item.id}>
         <span>{modToggle(item)}</span>
-        <span className="mod-name"><strong>{item.name}</strong>{conflictsFor(item.id) > 0 && <em className="conflict-badge" title="Shares files with another mod">{conflictsFor(item.id)} shared</em>}</span>
+        <button className="mod-name" onClick={() => void inspectMod(item.id)} aria-label={`View details for ${item.name}`} aria-haspopup="dialog"><strong>{item.name}</strong>{conflictsFor(item.id) > 0 && <em className="conflict-badge" title="Shares files with another mod">{conflictsFor(item.id)} shared</em>}</button>
         <span className="mono muted">{item.fileCount}</span>
         <span className="mono muted" title={item.archiveHash}>{item.archiveHash.slice(0, 10)}</span>
         <span className={`mod-state ${item.enabled ? "on" : ""}`}>{modState(item)}</span>
@@ -768,6 +775,11 @@ function App() {
         <dl className="game-meta"><div><dt>Runtime</dt><dd>{game.runtime || "Not detected"}</dd></div><div><dt>Build</dt><dd>{game.buildId || "—"}</dd></div>{integrated && <div><dt>Plan</dt><dd>{planSummary}</dd></div>}</dl>
       </div>
       {integrated && !session.present && launchBlocker && busyAction === null && <p className="blocker" role="status"><WarnIcon />{launchBlocker}</p>}
+      {integrated && reportDisplay?.tone === "error" && <section className="diagnostic-banner" role="status" aria-label={`${session.present ? "Current" : "Last"} session diagnostics`}>
+        <WarnIcon />
+        <div><small>{session.present ? "Current session" : "Last session"} · diagnostics need attention</small><strong>{reportDisplay.title}</strong><span>{reportDisplay.detail}</span><span>{reportDisplay.next}</span></div>
+        <button className="button small" onClick={() => setReportOpen(true)}>View report</button>
+      </section>}
       {integrated && <nav className="tab-row" aria-label={`${game.name} sections`}>
         <div className="tabs" role="tablist">
           {(["overview", "mods", "conflicts"] as const).map((key) => <button role="tab" key={key} aria-selected={activeTab === key} className={activeTab === key ? "active" : ""} onClick={() => openTab(key)}>
@@ -817,9 +829,9 @@ function App() {
         {page()}
       </main>
 
-      {modDetails && <aside className="drawer" aria-labelledby="mod-details-title">
+      {modDetails && <aside className="drawer" role="dialog" aria-modal="false" aria-labelledby="mod-details-title">
         <header className="drawer-head"><h2 id="mod-details-title">{modDetails.mod.name}</h2><button className="button icon ghost" onClick={() => setModDetails(null)} aria-label="Close"><CloseIcon /></button></header>
-        <label className="field"><span>Name</span><div className="field-row"><input value={detailName} maxLength={120} onChange={(event) => setDetailName(event.target.value)} /><button className="button" disabled={!detailName.trim() || detailName.trim() === modDetails.mod.name || busyAction === modDetails.mod.id} onClick={() => void saveModName()}>Save</button></div></label>
+        <label className="field"><span>Name</span><div className="field-row"><input name="mod-detail-name" value={detailName} maxLength={120} onChange={(event) => setDetailName(event.target.value)} /><button className="button" disabled={!detailName.trim() || detailName.trim() === modDetails.mod.name || busyAction === modDetails.mod.id} onClick={() => void saveModName()}>Save</button></div></label>
         <div className="facts">
           <div><span>State</span><strong className={modDetails.mod.enabled ? "ok-text" : ""}>{modDetails.mod.enabled ? "Enabled" : "Disabled"}</strong></div>
           <div><span>Files</span><strong>{modDetails.mod.fileCount} mapped</strong></div>

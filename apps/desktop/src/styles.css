@@ -15,7 +15,7 @@
   --line-strong: rgba(160, 200, 175, .17);
   --text: #e8eee9;
   --muted: #8a968f;
-  --dim: #5a655e;
+  --dim: #87958c;
   --green: #7cf29a;
   --green-ink: #04170b;
   --green-soft: rgba(124, 242, 154, .09);
@@ -183,12 +183,12 @@ code, pre, .mono { font-family: var(--mono); }
 .mod-table { padding-bottom: 8px; }
 .mod-head, .mod-row { display: grid; grid-template-columns: 44px minmax(0, 1fr) 64px 104px 92px; align-items: center; padding: 0 30px; }
 .mod-head { height: 32px; border-bottom: 1px solid var(--line); color: var(--dim); font-size: 11.5px; }
-.mod-row { height: 44px; border-bottom: 1px solid var(--line); cursor: pointer; }
+.mod-row { min-height: 44px; border-bottom: 1px solid var(--line); }
 .mod-row:hover { background: rgba(255, 255, 255, .018); }
 .mod-row.selected { background: var(--green-soft); box-shadow: inset 2px 0 0 var(--green); }
 .mod-row.off .mod-name strong { color: var(--muted); }
 .mod-row .mono { font-size: 11.5px; }
-.mod-name { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mod-name { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 40px; width: 100%; padding: 0 4px; border: 0; border-radius: 4px; background: none; text-align: left; cursor: pointer; }
 .mod-name strong { overflow: hidden; font-size: 12.5px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .conflict-badge { padding: 1px 6px; border-radius: 5px; background: rgba(240, 198, 97, .08); color: var(--amber); font-size: 10.5px; font-style: normal; white-space: nowrap; }
 .mod-state { color: var(--muted); font-size: 11.5px; text-align: right; }
@@ -249,6 +249,19 @@ code, pre, .mono { font-family: var(--mono); }
 .note.pending { background: rgba(240, 198, 97, .07); }
 .note.error { background: rgba(255, 122, 122, .08); }
 .note.error strong { color: var(--red); }
+.diagnostic-banner { display: flex; align-items: flex-start; gap: 12px; margin: 0 30px 16px; padding: 12px 14px; border: 1px solid rgba(255, 122, 122, .25); border-radius: 10px; background: rgba(255, 122, 122, .07); }
+.diagnostic-banner > .icon { flex: none; margin-top: 3px; color: var(--red); }
+.diagnostic-banner > div { flex: 1; min-width: 0; display: grid; gap: 4px; overflow-wrap: anywhere; }
+.diagnostic-banner strong { color: var(--red); }
+.diagnostic-banner small, .diagnostic-banner span { color: var(--muted); font-size: 12px; }
+/* Secondary information remains readable without changing the compact theme. */
+.group-label, .game-item-text small, .game-list-foot, .menu small,
+.segmented em, .tabs em, .badge, .card details code, .mini-row .mono,
+.command input, .setting-row small, .report-line small, .mod-head,
+.mod-row .mono, .conflict-badge, .mod-state, .conflict-row strong,
+.conflict-row small, .plan-bar .mono, .drawer-foot .mono, .drawer pre,
+.label, .field > span, .facts span, .source, .file-map > div,
+.framework-list small, .dialog .drawer-head small { font-size: 12px; }
 .framework-list > div { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 12.5px; }
 .framework-list > div:last-child { border-bottom: 0; }
 .framework-list small { margin-left: auto; overflow: hidden; color: var(--dim); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }

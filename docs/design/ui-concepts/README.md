@@ -9,6 +9,14 @@ Clickable mockups from the October 2026 desktop UI redesign. Open `index.html` d
 
 **Outcome:** layout 2 (rail + game list) and the Antenna icon were implemented in PR #1.
 
+## Implementation usability requirements
+
+- Failed framework startup, filesystem operations and recovery stay visible above every game tab, with a report link. Label historical failures as “Last session”; they are not a new launch blocker.
+- Mod names are native buttons. Enter/Space opens details, focus enters the drawer, and closing it returns focus to the opener.
+- Secondary information uses at least 12px text and readable muted greens. Preserve the compact rail, green primary actions and decoration-free native window.
+
+The HTML is a design reference with simulated sessions, not evidence of real game or framework health.
+
 ## Game art
 
 The mockups use Steam's cached library art. It belongs to the game publishers, so it isn't committed (`art/` is ignored). Run `./fetch-art.sh` to copy it from your local Steam install. Each game needs to have been opened in your Steam library at least once. Without the art, the mockups still work, with blank covers.

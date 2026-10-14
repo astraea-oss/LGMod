@@ -29,7 +29,7 @@ export function reportView(report) {
   return { tone: "ready", title: report.cleanup === "unmounted" ? "Session completed and cleaned up" : "Startup checks passed", detail: report.summary, next: "Framework initialization does not guarantee every mod's in-game behaviour." };
 }
 
-export function gameStatus({ integrated, healthy, session, preparing, prepared, settingsBlocked, steamConfigured }) {
+export function gameStatus({ integrated, healthy, session, preparing, prepared, settingsBlocked, steamConfigured, diagnosticsFailed = false }) {
   if (!integrated) return { label: "No integration yet", tone: "idle" };
   if (!healthy) return { label: "Service offline", tone: "error" };
   if (session.present) {
@@ -37,13 +37,14 @@ export function gameStatus({ integrated, healthy, session, preparing, prepared, 
     if (session.state === "preparing") return { label: "Preparing", tone: "pending" };
     if (session.state === "draining") return { label: "Cleaning up", tone: "pending" };
     if (session.launchState === "redmod-build") return { label: "Compiling REDmod", tone: "pending" };
-    if (session.launchState === "running") return { label: "Running", tone: "ready" };
+    if (session.launchState === "running") return { label: diagnosticsFailed ? "Running · diagnostics failed" : "Running", tone: diagnosticsFailed ? "error" : "ready" };
     if (["requested", "claimed"].includes(session.launchState)) return { label: "Waiting for Steam", tone: "pending" };
-    return { label: "Projection mounted", tone: "ready" };
+    return { label: diagnosticsFailed ? "Mounted · diagnostics failed" : "Projection mounted", tone: diagnosticsFailed ? "error" : "ready" };
   }
   if (preparing) return { label: "Preparing", tone: "pending" };
   if (!prepared) return { label: "Needs prepare", tone: "attention" };
   if (settingsBlocked) return { label: "Settings need review", tone: "attention" };
   if (!steamConfigured) return { label: "Steam setup needed", tone: "attention" };
+  if (diagnosticsFailed) return { label: "Last session needs review", tone: "error" };
   return { label: "Ready", tone: "ready" };
 }
