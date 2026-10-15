@@ -29,6 +29,44 @@ pub struct StateFile {
     pub size: u64,
 }
 
+/// Policy 5 adds disposable runtime outputs; it does not migrate settings.
+/// Only that reviewed forward transition may cross a policy-version boundary,
+/// and only with an identical owner settings contract in game-relative paths.
+pub fn settings_compatible(snapshot: &StateSnapshot, policy: &WritePolicy, owner: &str) -> bool {
+    let previous = &snapshot.policy;
+    if snapshot.version != 1
+        || !(previous.version == policy.version || (previous.version == 4 && policy.version == 5))
+        || previous.game_build != policy.game_build
+        || previous.baseline != policy.baseline
+        || !snapshot.published_owners.contains(owner)
+    {
+        return false;
+    }
+    let old: Vec<_> = previous
+        .rules
+        .iter()
+        .filter(|rule| rule.category == "settings" && rule.owner == owner)
+        .collect();
+    let current: Vec<_> = policy
+        .rules
+        .iter()
+        .filter(|rule| rule.category == "settings" && rule.owner == owner)
+        .collect();
+    !current.is_empty()
+        && old.len() == current.len()
+        && current.iter().all(|rule| {
+            old.iter().any(|prior| {
+                prior.id == rule.id
+                    && prior.compatibility == rule.compatibility
+                    && previous.mount_prefix.join(&prior.path)
+                        == policy.mount_prefix.join(&rule.path)
+                    && prior.subtree == rule.subtree
+                    && prior.extensions == rule.extensions
+                    && prior.operations == rule.operations
+            })
+        })
+}
+
 pub fn seal(
     output: &Path,
     destination: &Path,
@@ -108,28 +146,10 @@ pub fn replay(
         bail!("settings revision must not traverse a symlink");
     }
     let snapshot: StateSnapshot = serde_json::from_reader(File::open(report)?)?;
-    if snapshot.version != 1
-        || snapshot.policy.version != policy.version
-        || snapshot.policy.game_build != policy.game_build
-        || snapshot.policy.baseline != policy.baseline
-    {
-        return Ok(0);
-    }
     let owners = snapshot
         .published_owners
         .iter()
-        .filter(|owner| {
-            !selected.contains(*owner)
-                && policy.rules.iter().any(|rule| {
-                    rule.category == "settings"
-                        && &rule.owner == *owner
-                        && snapshot.policy.rules.iter().any(|previous| {
-                            previous.owner == rule.owner
-                                && previous.id == rule.id
-                                && previous.compatibility == rule.compatibility
-                        })
-                })
-        })
+        .filter(|owner| !selected.contains(*owner) && settings_compatible(&snapshot, policy, owner))
         .cloned()
         .collect::<BTreeSet<_>>();
     let mut count = 0;
@@ -217,6 +237,94 @@ mod tests {
             inputs: vec![],
         }
     }
+    #[test]
+    fn reviewed_disposable_policy_upgrade_preserves_only_identical_settings() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let source = temp.path().join("capture");
+        fs::create_dir_all(source.join("red4ext")).unwrap();
+        fs::write(source.join("red4ext/config.ini"), b"retained setting").unwrap();
+        let report = temp.path().join("state.json");
+        let mut previous = policy();
+        previous.version = 4;
+        seal(
+            &source,
+            &report,
+            &previous,
+            &BTreeSet::from(["framework".into()]),
+            true,
+        )
+        .unwrap();
+        let mut snapshot: StateSnapshot =
+            serde_json::from_reader(File::open(&report).unwrap()).unwrap();
+        let mut current = previous.clone();
+        current.version = 5;
+        let mut disposable = current.rules[0].clone();
+        disposable.id = "runtime-cache".into();
+        disposable.path = "vkd3d-proton.cache.write".into();
+        disposable.category = "disposable".into();
+        disposable.owner = "cp77-runtime".into();
+        current.rules.push(disposable);
+        assert!(settings_compatible(&snapshot, &current, "framework"));
+        let replayed = temp.path().join("replay");
+        assert_eq!(
+            replay(&source, &report, &replayed, &current, &mut BTreeSet::new()).unwrap(),
+            1
+        );
+        assert_eq!(
+            fs::read(replayed.join("red4ext/config.ini")).unwrap(),
+            b"retained setting"
+        );
+        for change in 0..9 {
+            let mut changed = current.clone();
+            match change {
+                0 => changed.rules[0].path = "red4ext/other.ini".into(),
+                1 => changed.rules[0].compatibility = "schema-2".into(),
+                2 => changed.rules[0].subtree = true,
+                3 => changed.rules[0].extensions.push("dll".into()),
+                4 => changed.rules[0].operations.push("rename".into()),
+                5 => changed.game_build = "changed".into(),
+                6 => changed.baseline = "changed".into(),
+                7 => changed.version = 6,
+                _ => {
+                    changed.rules.remove(0);
+                }
+            }
+            assert!(
+                !settings_compatible(&snapshot, &changed, "framework"),
+                "change {change}"
+            );
+            assert_eq!(
+                replay(
+                    &source,
+                    &report,
+                    &temp.path().join(format!("rejected-{change}")),
+                    &changed,
+                    &mut BTreeSet::new()
+                )
+                .unwrap(),
+                0
+            );
+        }
+        snapshot.policy.version = 3;
+        assert!(!settings_compatible(&snapshot, &current, "framework"));
+        snapshot.policy.version = 5;
+        assert!(!settings_compatible(&snapshot, &previous, "framework"));
+        snapshot.policy.version = 4;
+        snapshot.published_owners.clear();
+        assert!(!settings_compatible(&snapshot, &current, "framework"));
+        fs::write(source.join("red4ext/config.ini"), b"changed").unwrap();
+        assert!(
+            replay(
+                &source,
+                &report,
+                &temp.path().join("tampered"),
+                &current,
+                &mut BTreeSet::new()
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn revisions_survive_unrelated_changes_disable_and_reenable_and_detect_tampering() {
         let temp = tempfile::TempDir::new().unwrap();

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Toolchains installed through rustup may be absent from a GUI shell's PATH.
+if ! command -v cargo >/dev/null 2>&1 && [[ -n "${HOME:-}" && -d "$HOME/.cargo/bin" ]]; then export PATH="$HOME/.cargo/bin:$PATH"; fi
+for tool in npm cargo flock; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "Rebuilding LGMod requires $tool." >&2
+    exit 1
+  fi
+done
+mkdir -p "$repo_root/target"
+exec 9>"$repo_root/target/testing-rebuild.lock"
+if ! flock -n 9; then echo "Another LGMod rebuild is already running." >&2; exit 1; fi
+
+if [[ ! -d "$repo_root/apps/desktop/node_modules" ]]; then
+  npm ci --prefix "$repo_root/apps/desktop"
+fi
+npm run build --prefix "$repo_root/apps/desktop"
+cd "$repo_root"
+# Embed the frontend; this binary must work without the Vite development server.
+cargo build --locked --target-dir "$repo_root/target" \
+  -p lgmod-desktop -p lgmd -p lgm -p lgmfs \
+  --features lgmod-desktop/custom-protocol
+for binary in lgmod-desktop lgmd lgm lgmfs; do
+  if [[ ! -x "$repo_root/target/debug/$binary" ]]; then echo "Build did not produce $binary." >&2; exit 1; fi
+done
+echo "Testing build ready. Reopen LGMod from your launcher, or run ./scripts/launch-testing."
+echo "No app, daemon or game was restarted."

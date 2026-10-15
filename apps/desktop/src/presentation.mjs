@@ -7,6 +7,17 @@ export function launchBlocker({ healthy, busy, prepared, settingsBlocked, steamC
   return "";
 }
 
+export function overviewVisibility({ sessionPresent, importing, hasLaunchOptions, settingsCount, hasReport }) {
+  return {
+    session: sessionPresent,
+    import: importing,
+    plan: true,
+    steam: !sessionPresent && hasLaunchOptions,
+    settings: settingsCount > 0,
+    report: hasReport,
+  };
+}
+
 export function sessionView(session) {
   if (session.state === "recovery_required") return { label: "Recovery needed", tone: "error", canDeactivate: !["running", "redmod-build"].includes(session.launchState), hint: "Close the game, then recover this session. Captured output will be retained." };
   if (session.state === "preparing") return { label: "Preparing the projection", tone: "pending", canDeactivate: false, hint: "Do not start the game directly while setup is in progress." };
@@ -29,6 +40,25 @@ export function reportView(report) {
   return { tone: "ready", title: report.cleanup === "unmounted" ? "Session completed and cleaned up" : "Startup checks passed", detail: report.summary, next: "Framework initialization does not guarantee every mod's in-game behaviour." };
 }
 
+export function reportContext(report, session) {
+  const historical = !session.present;
+  const policy = Number.isInteger(report.policy_version) && report.policy_version > 0 ? report.policy_version : null;
+  const current = Number.isInteger(session.currentPolicyVersion) && session.currentPolicyVersion > 0 ? session.currentPolicyVersion : null;
+  const timestamp = session.reportSavedAt;
+  const date = Number.isFinite(timestamp) && timestamp > 0 ? new Date(timestamp * 1000) : null;
+  const savedAt = date && Number.isFinite(date.getTime())
+    ? `Report saved ${new Intl.DateTimeFormat(undefined, {year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "short"}).format(date)}`
+    : "Report date unavailable";
+  return {
+    label: historical ? "Last session · historical report" : "Current session",
+    savedAt,
+    policyLabel: `Report policy ${policy ?? "unknown"} · current build policy ${current ?? "unknown"}`,
+    note: historical && policy && current && policy < current
+      ? "Recorded with an older write policy. A newer policy is available, but this report is not a retest of it."
+      : historical ? "Retained evidence from the previous session, not a new failure detected while opening LGMod." : "Live session diagnostics; startup evidence may still be arriving.",
+  };
+}
+
 export function gameStatus({ integrated, healthy, session, preparing, prepared, settingsBlocked, steamConfigured, diagnosticsFailed = false }) {
   if (!integrated) return { label: "No integration yet", tone: "idle" };
   if (!healthy) return { label: "Service offline", tone: "error" };
@@ -47,4 +77,8 @@ export function gameStatus({ integrated, healthy, session, preparing, prepared, 
   if (!steamConfigured) return { label: "Steam setup needed", tone: "attention" };
   if (diagnosticsFailed) return { label: "Last session needs review", tone: "error" };
   return { label: "Ready", tone: "ready" };
+}
+export function sourceCandidates(source) {
+  if (!source.selectedFileId) return source.candidates;
+  return source.candidates.filter(candidate => candidate.fileId === source.selectedFileId);
 }

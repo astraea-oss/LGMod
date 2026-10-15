@@ -42,6 +42,87 @@ pub struct PreviewFile {
     pub size: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ArchiveMapping {
+    pub source_path: String,
+    /// Empty means explicitly exclude this entry.
+    pub destination: String,
+}
+
+pub fn preview_archive_mapped(path: &Path, mappings: &[ArchiveMapping]) -> Result<ArchivePreview> {
+    let mut preview = preview_archive(path)?;
+    apply_mappings(&mut preview, mappings)?;
+    Ok(preview)
+}
+
+pub fn apply_mappings(preview: &mut ArchivePreview, mappings: &[ArchiveMapping]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for mapping in mappings {
+        if !seen.insert(&mapping.source_path) {
+            bail!("duplicate source mapping: {}", mapping.source_path);
+        }
+        let file = preview
+            .files
+            .iter_mut()
+            .find(|file| file.source_path == mapping.source_path)
+            .context("mapping references a file absent from this archive")?;
+        file.destination = if mapping.destination.is_empty() {
+            None
+        } else {
+            let destination = normalize_archive_path(&mapping.destination)?;
+            if destination != mapping.destination
+                || cp77_destination(&destination).as_deref() != Some(&destination)
+            {
+                bail!(
+                    "destination must be a relative file inside a supported Cyberpunk mod root: {}",
+                    mapping.destination
+                );
+            }
+            Some(destination)
+        };
+        file.kind = file
+            .destination
+            .as_deref()
+            .map(cp77_kind)
+            .unwrap_or("unrecognized")
+            .into();
+    }
+    let mut destinations = std::collections::BTreeSet::new();
+    for file in &preview.files {
+        if let Some(destination) = &file.destination
+            && !destinations.insert(destination.to_ascii_lowercase())
+        {
+            bail!("multiple archive entries map to the same game file: {destination}");
+        }
+    }
+    // A file cannot also be the parent directory of another mapped file.
+    for destination in &destinations {
+        let mut parent = Path::new(destination).parent();
+        while let Some(path) = parent {
+            if destinations.contains(path.to_string_lossy().as_ref()) {
+                bail!("file/directory mapping collision: {destination}");
+            }
+            parent = path.parent();
+        }
+    }
+    preview.recognized_count = destinations.len();
+    preview.can_import = !destinations.is_empty();
+    preview.warnings.clear();
+    let ignored = preview.files.len() - preview.recognized_count;
+    if ignored > 0 {
+        preview.warnings.push(format!(
+            "{ignored} excluded or unrecognized file(s) will not be installed."
+        ));
+    }
+    if !preview.can_import {
+        preview
+            .warnings
+            .push("Map at least one file to a supported mod root before importing.".into());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct ExtractedArchive {
     pub sha256: String,
@@ -191,9 +272,19 @@ pub fn extract_archive_with_progress(
     path: &Path,
     destination: &Path,
     expected_sha256: &str,
+    progress: impl FnMut(u64, u64, &str) -> Result<()>,
+) -> Result<ExtractedArchive> {
+    extract_archive_mapped_with_progress(path, destination, expected_sha256, &[], progress)
+}
+
+pub fn extract_archive_mapped_with_progress(
+    path: &Path,
+    destination: &Path,
+    expected_sha256: &str,
+    overrides: &[ArchiveMapping],
     mut progress: impl FnMut(u64, u64, &str) -> Result<()>,
 ) -> Result<ExtractedArchive> {
-    let preview = preview_archive(path)?;
+    let preview = preview_archive_mapped(path, overrides)?;
     if preview.sha256 != expected_sha256 {
         bail!("archive changed after it was previewed");
     }
@@ -660,6 +751,92 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
     use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn manual_mapping_is_validated_and_used_by_extraction() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("flat.zip");
+        let mut zip = ZipWriter::new(File::create(&path).unwrap());
+        for name in ["flat.archive", "README.txt"] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(b"payload").unwrap();
+        }
+        zip.finish().unwrap();
+        let mapping = |destination: &str| ArchiveMapping {
+            source_path: "flat.archive".into(),
+            destination: destination.into(),
+        };
+        let mappings = [mapping("archive/pc/mod/flat.archive")];
+        let preview = preview_archive_mapped(&path, &mappings).unwrap();
+        assert_eq!(preview.recognized_count, 1);
+        let target = temp.path().join("staged");
+        let extracted = extract_archive_mapped_with_progress(
+            &path,
+            &target,
+            &preview.sha256,
+            &mappings,
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            extracted.files[0].destination,
+            "archive/pc/mod/flat.archive"
+        );
+        assert_eq!(
+            fs::read(target.join("archive/pc/mod/flat.archive")).unwrap(),
+            b"payload"
+        );
+        assert!(!target.join("README.txt").exists());
+        for bad in [
+            "../escape",
+            "/tmp/escape",
+            "bin/x64/Cyberpunk2077.exe",
+            "wrapper/r6/scripts/test.reds",
+            "r6/scripts/../config.ini",
+            "r6//scripts/test.reds",
+        ] {
+            assert!(
+                preview_archive_mapped(&path, &[mapping(bad)]).is_err(),
+                "{bad}"
+            );
+        }
+        let mut collision = mappings.to_vec();
+        collision.push(ArchiveMapping {
+            source_path: "README.txt".into(),
+            destination: "ARCHIVE/PC/MOD/FLAT.ARCHIVE".into(),
+        });
+        assert!(preview_archive_mapped(&path, &collision).is_err());
+        collision[1].destination = "archive/pc/mod/flat.archive/child".into();
+        assert!(preview_archive_mapped(&path, &collision).is_err());
+        assert!(
+            preview_archive_mapped(&path, &[mappings[0].clone(), mappings[0].clone()]).is_err()
+        );
+        assert!(
+            preview_archive_mapped(
+                &path,
+                &[ArchiveMapping {
+                    source_path: "missing".into(),
+                    destination: "r6/scripts/test.reds".into()
+                }]
+            )
+            .is_err()
+        );
+        assert!(
+            !preview_archive_mapped(&path, &[mapping("")])
+                .unwrap()
+                .can_import
+        );
+        assert!(
+            extract_archive_mapped_with_progress(
+                &path,
+                &temp.path().join("changed"),
+                "wrong hash",
+                &mappings,
+                |_, _, _| Ok(())
+            )
+            .is_err()
+        );
+    }
 
     // Minimal stored RAR4 fixture, generated here without redistributing a mod.
     fn stored_rar(path: &Path, entries: &[(&str, &[u8], u32)]) {

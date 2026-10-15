@@ -26,6 +26,12 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (9, include_str!("../migrations/0009_sessions.sql")),
     (10, include_str!("../migrations/0010_launches.sql")),
     (11, include_str!("../migrations/0011_settings_resets.sql")),
+    (12, include_str!("../migrations/0012_nexus_sources.sql")),
+    (13, include_str!("../migrations/0013_display_names.sql")),
+    (
+        14,
+        include_str!("../migrations/0014_legacy_archive_display_names.sql"),
+    ),
 ];
 
 #[derive(Clone, Debug)]
@@ -47,6 +53,15 @@ pub struct StoredMod {
     pub version_id: String,
     pub archive_hash: String,
     pub file_count: u32,
+    pub metadata: ModMetadata,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ModMetadata {
+    pub installed_at: u64,
+    pub source_version: String,
+    pub nexus_mod_id: u64,
+    pub archive_format: String,
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +77,7 @@ pub struct StoredModDetails {
     pub r#mod: StoredMod,
     pub files: Vec<StoredModFile>,
     pub source: Option<StoredImportSource>,
+    pub nexus: Option<crate::nexus::Source>,
 }
 
 pub struct StoredImportSource {
@@ -262,9 +278,9 @@ impl Database {
         let transaction = connection.transaction()?;
         let now = unix_seconds()?;
         transaction.execute(
-            "INSERT INTO mods(id, game_app_id, name, enabled, created_at, updated_at)
-             VALUES (?1, '1091500', ?2, 1, ?3, ?3)",
-            params![mod_id, name, now],
+            "INSERT INTO mods(id, game_app_id, name, enabled, created_at, updated_at, display_name_override)
+             VALUES (?1, '1091500', ?2, 1, ?3, ?3, ?4)",
+            params![mod_id, name, now, (source.path.file_stem().and_then(|s| s.to_str()) != Some(name)).then_some(name)],
         )?;
         transaction.execute(
             "INSERT INTO mod_versions(
@@ -331,7 +347,7 @@ impl Database {
              GROUP BY m.id, v.id
              ORDER BY m.created_at ASC, m.rowid ASC",
         )?;
-        Ok(statement
+        let mut mods = statement
             .query_map([app_id], |row| {
                 Ok(StoredMod {
                     id: row.get(0)?,
@@ -340,9 +356,14 @@ impl Database {
                     version_id: row.get(3)?,
                     archive_hash: row.get(4)?,
                     file_count: row.get(5)?,
+                    metadata: ModMetadata::default(),
                 })
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for item in &mut mods {
+            enrich_mod(&connection, item)?;
+        }
+        Ok(mods)
     }
 
     pub fn get_mod(&self, mod_id: &str) -> Result<Option<StoredModDetails>> {
@@ -364,13 +385,15 @@ impl Database {
                         version_id: row.get(3)?,
                         archive_hash: row.get(4)?,
                         file_count: row.get(5)?,
+                        metadata: ModMetadata::default(),
                     })
                 },
             )
             .optional()?;
-        let Some(stored) = stored else {
+        let Some(mut stored) = stored else {
             return Ok(None);
         };
+        enrich_mod(&connection, &mut stored)?;
         let mut statement = connection.prepare(
             "SELECT source_path, destination_path, kind, content_hash, size
              FROM files WHERE version_id = ?1 ORDER BY lower(destination_path)",
@@ -402,16 +425,82 @@ impl Database {
                 },
             )
             .optional()?;
+        let nexus_json: Option<String> = connection.query_row(
+            "SELECT source_json FROM nexus_sources WHERE version_id = ?1 AND archive_sha256 = ?2",
+            params![stored.version_id, stored.archive_hash], |row| row.get(0),
+        ).optional()?;
+        let nexus = nexus_json
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?;
         Ok(Some(StoredModDetails {
             r#mod: stored,
             files,
             source,
+            nexus,
         }))
+    }
+
+    pub fn archive_identity(&self, mod_id: &str) -> Result<(String, String, String)> {
+        self.lock()?
+            .query_row(
+                "SELECT v.id, v.archive_hash, v.archive_format FROM mod_versions v
+             JOIN mods m ON v.mod_id = m.id WHERE m.id = ?1 AND m.deleted_at IS NULL
+             AND m.game_app_id = '1091500'",
+                [mod_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .context("supported mod does not exist")
+    }
+
+    pub fn save_nexus_source(
+        &self,
+        mod_id: &str,
+        version_id: &str,
+        sha256: &str,
+        source: &crate::nexus::Source,
+    ) -> Result<()> {
+        let changed = self.lock()?.execute(
+            "INSERT INTO nexus_sources(version_id, archive_sha256, source_json)
+             SELECT v.id, v.archive_hash, ?4 FROM mod_versions v JOIN mods m ON v.mod_id = m.id
+             WHERE m.id = ?1 AND v.id = ?2 AND v.archive_hash = ?3 AND m.deleted_at IS NULL
+             ON CONFLICT(version_id) DO UPDATE SET source_json = excluded.source_json,
+                 archive_sha256 = excluded.archive_sha256",
+            params![mod_id, version_id, sha256, serde_json::to_string(source)?],
+        )?;
+        if changed != 1 {
+            bail!("mod changed while identifying its source; retry from mod details");
+        }
+        Ok(())
+    }
+
+    pub fn select_nexus_source(&self, mod_id: &str, file_id: u64) -> Result<crate::nexus::Source> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let (version_id, json): (String, String) = transaction
+            .query_row(
+                "SELECT n.version_id, n.source_json FROM nexus_sources n
+             JOIN mod_versions v ON n.version_id = v.id AND n.archive_sha256 = v.archive_hash
+             JOIN mods m ON v.mod_id = m.id WHERE m.id = ?1 AND m.deleted_at IS NULL",
+                [mod_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .context("identify this archive before choosing its source")?;
+        let mut source: crate::nexus::Source = serde_json::from_str(&json)?;
+        if file_id != 0 && !source.candidates.iter().any(|c| c.file_id == file_id) {
+            bail!("file is not a verified hash match for this archive");
+        }
+        source.selected_file_id = file_id;
+        transaction.execute(
+            "UPDATE nexus_sources SET source_json = ?2 WHERE version_id = ?1",
+            params![version_id, serde_json::to_string(&source)?],
+        )?;
+        transaction.commit()?;
+        Ok(source)
     }
 
     pub fn rename_mod(&self, mod_id: &str, name: &str) -> Result<StoredMod> {
         let changed = self.lock()?.execute(
-            "UPDATE mods SET name = ?2, updated_at = ?3
+            "UPDATE mods SET name = ?2, display_name_override = ?2, updated_at = ?3
              WHERE id = ?1 AND deleted_at IS NULL",
             params![mod_id, name, unix_seconds()?],
         )?;
@@ -469,7 +558,7 @@ impl Database {
                AND state = 'prepared'",
             [mod_id],
         )?;
-        connection
+        let mut stored = connection
             .query_row(
                 "SELECT m.id, m.name, m.enabled, v.id, v.archive_hash,
                         COUNT(f.destination_path)
@@ -487,10 +576,13 @@ impl Database {
                         version_id: row.get(3)?,
                         archive_hash: row.get(4)?,
                         file_count: row.get(5)?,
+                        metadata: ModMetadata::default(),
                     })
                 },
             )
-            .context("read updated mod")
+            .context("read updated mod")?;
+        enrich_mod(&connection, &mut stored)?;
+        Ok(stored)
     }
 
     pub fn list_conflicts(&self, app_id: &str) -> Result<Vec<StoredConflict>> {
@@ -832,6 +924,19 @@ impl Database {
                 unix_seconds()?,
             ],
         )?;
+        Ok(())
+    }
+
+    pub fn finish_operation_message(&self, id: &str, message: &str) -> Result<()> {
+        let changed = self.lock()?.execute(
+            "UPDATE operations SET state = 'succeeded', completed_units = total_units,
+                message = ?2, updated_at = ?3 WHERE id = ?1
+                AND state IN ('queued', 'running') AND cancel_requested = 0",
+            params![id, message, unix_seconds()?],
+        )?;
+        if changed != 1 {
+            bail!("operation cancelled or no longer active");
+        }
         Ok(())
     }
 
@@ -1242,6 +1347,83 @@ fn list_conflicts_with_connection(
     Ok(conflicts)
 }
 
+fn enrich_mod(connection: &Connection, item: &mut StoredMod) -> Result<()> {
+    item.name = mod_display_name(connection, item)?;
+    let (installed_at, archive_format, source): (u64, String, Option<String>) = connection
+        .query_row(
+            "SELECT m.created_at, v.archive_format, n.source_json FROM mods m
+         JOIN mod_versions v ON v.mod_id=m.id AND v.id=?2
+         LEFT JOIN nexus_sources n ON n.version_id=v.id AND n.archive_sha256=v.archive_hash
+         WHERE m.id=?1",
+            params![item.id, item.version_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+    let source = source
+        .map(|json| serde_json::from_str::<crate::nexus::Source>(&json))
+        .transpose()?;
+    let candidate = source.as_ref().and_then(|source| {
+        if source.selected_file_id != 0 {
+            source
+                .candidates
+                .iter()
+                .find(|c| c.file_id == source.selected_file_id)
+        } else if source.display_name().is_some() {
+            source.candidates.first()
+        } else {
+            None
+        }
+    });
+    item.metadata = ModMetadata {
+        installed_at,
+        archive_format,
+        nexus_mod_id: candidate.map_or(0, |c| c.mod_id),
+        // A shared mod identity does not prove a particular file version.
+        source_version: source
+            .as_ref()
+            .filter(|s| s.selected_file_id != 0)
+            .and(candidate)
+            .map_or_else(String::new, |c| c.version.clone()),
+    };
+    Ok(())
+}
+
+fn mod_display_name(connection: &Connection, item: &StoredMod) -> Result<String> {
+    let (custom, source, legacy): (Option<String>, Option<String>, bool) = connection.query_row(
+        "SELECT m.display_name_override, n.source_json,
+            m.updated_at <= CAST(strftime('%s', (SELECT applied_at FROM schema_migrations WHERE version=13)) AS INTEGER)
+            AND NOT EXISTS (SELECT 1 FROM import_sources WHERE version_id=?2)
+         FROM mods m
+         LEFT JOIN nexus_sources n ON n.version_id = ?2 AND n.archive_sha256 = ?3
+         WHERE m.id = ?1",
+        params![item.id, item.version_id, item.archive_hash],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let source = source
+        .map(|json| serde_json::from_str::<crate::nexus::Source>(&json))
+        .transpose()?;
+    if let Some(custom) = custom {
+        // Metadata may arrive after the legacy-name migration has run.
+        let archive_name = legacy
+            && custom == item.name
+            && source.as_ref().is_some_and(|source| {
+                source.candidates.iter().any(|candidate| {
+                    Path::new(&candidate.file_name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        == Some(custom.as_str())
+                })
+            });
+        if !archive_name {
+            return Ok(custom);
+        }
+    }
+    Ok(source
+        .as_ref()
+        .and_then(|s| s.display_name())
+        .unwrap_or(&item.name)
+        .to_owned())
+}
+
 fn apply_migrations(connection: &mut Connection) -> Result<()> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -1283,6 +1465,236 @@ mod tests {
     use lgm_core::archive::ExtractedFile;
     use lgm_core::steam::GameState;
     use tempfile::TempDir;
+
+    #[test]
+    fn nexus_display_names_upgrade_without_losing_originals_or_custom_names() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("lgmd.db");
+        let db = Database::open(&path).unwrap();
+        db.store_discovery(Some(&GameInstallation {
+            app_id: "1091500".into(),
+            name: "Cyberpunk".into(),
+            platform: "steam".into(),
+            install_path: "/games/fixture".into(),
+            build_id: "42".into(),
+            runtime: None,
+            state: GameState::Found,
+        }))
+        .unwrap();
+        let source = crate::nexus::Source {
+            md5: "b".repeat(32),
+            checked_at: 42,
+            selected_file_id: 1,
+            candidates: vec![crate::nexus::Candidate {
+                game_domain: "cyberpunk2077".into(),
+                mod_id: 7780,
+                file_id: 1,
+                mod_name: "Codeware".into(),
+                file_name: "Codeware-123-1-2.zip".into(),
+                version: "1.2".into(),
+            }],
+        };
+        for (id, name) in [
+            ("default", "Codeware-123-1-2"),
+            ("custom", "My custom label"),
+            ("legacy", "Codeware-123-1-2"),
+            ("late", "Codeware-123-1-2"),
+        ] {
+            db.register_import(
+                id,
+                &format!("v-{id}"),
+                name,
+                Path::new("/store/fixture"),
+                ManualImportSource {
+                    path: Path::new("/downloads/Codeware-123-1-2.zip"),
+                    archive_size: 10,
+                },
+                &ExtractedArchive {
+                    sha256: "a".repeat(64),
+                    format: "zip".into(),
+                    files: vec![],
+                },
+            )
+            .unwrap();
+            if id != "late" {
+                db.save_nexus_source(id, &format!("v-{id}"), &"a".repeat(64), &source)
+                    .unwrap();
+            }
+        }
+        // Existing version-12 installations have no explicit override column.
+        db.lock().unwrap().execute_batch("DELETE FROM import_sources WHERE version_id IN ('v-legacy','v-late'); ALTER TABLE mods DROP COLUMN display_name_override; DELETE FROM schema_migrations WHERE version>=13;").unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        let names: Vec<_> = db
+            .list_mods("1091500")
+            .unwrap()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Codeware",
+                "My custom label",
+                "Codeware",
+                "Codeware-123-1-2"
+            ]
+        );
+        db.save_nexus_source("late", "v-late", &"a".repeat(64), &source)
+            .unwrap();
+        assert_eq!(db.get_mod("late").unwrap().unwrap().r#mod.name, "Codeware");
+        let details = db.get_mod("default").unwrap().unwrap();
+        assert_eq!(details.r#mod.name, "Codeware");
+        assert!(details.r#mod.metadata.installed_at > 0);
+        assert_eq!(details.r#mod.metadata.archive_format, "zip");
+        assert_eq!(details.r#mod.metadata.source_version, "1.2");
+        assert_eq!(details.r#mod.metadata.nexus_mod_id, 7780);
+        assert_eq!(
+            details.source.unwrap().original_filename,
+            "Codeware-123-1-2.zip"
+        );
+        let original: String = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT name FROM mods WHERE id='default'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(original, "Codeware-123-1-2");
+        assert_eq!(
+            db.select_nexus_source("default", 0)
+                .unwrap()
+                .selected_file_id,
+            0
+        );
+        assert_eq!(
+            db.get_mod("default")
+                .unwrap()
+                .unwrap()
+                .nexus
+                .unwrap()
+                .selected_file_id,
+            0
+        );
+        assert_eq!(
+            db.rename_mod("default", "My new label").unwrap().name,
+            "My new label"
+        );
+        assert_eq!(
+            db.get_mod("default").unwrap().unwrap().r#mod.name,
+            "My new label"
+        );
+    }
+
+    #[test]
+    fn nexus_provenance_survives_upgrade_restart_and_explicit_selection() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("lgmd.db");
+        let database = Database::open(&path).unwrap();
+        // Simulate an existing version-11 database before the additive migration.
+        database
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE nexus_sources; DELETE FROM schema_migrations WHERE version = 12;",
+            )
+            .unwrap();
+        drop(database);
+        let database = Database::open(&path).unwrap();
+        database
+            .store_discovery(Some(&GameInstallation {
+                app_id: "1091500".into(),
+                name: "Cyberpunk 2077".into(),
+                platform: "steam".into(),
+                install_path: "/games/Cyberpunk".into(),
+                build_id: "42".into(),
+                runtime: None,
+                state: GameState::Found,
+            }))
+            .unwrap();
+        let sha256 = "a".repeat(64);
+        database
+            .register_import(
+                "mod",
+                "version",
+                "My custom name",
+                Path::new("/store/mod"),
+                ManualImportSource {
+                    path: Path::new("/downloads/original.zip"),
+                    archive_size: 10,
+                },
+                &ExtractedArchive {
+                    sha256: sha256.clone(),
+                    format: "zip".into(),
+                    files: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert!(database.get_mod("mod").unwrap().unwrap().nexus.is_none());
+        let mut source = crate::nexus::Source {
+            md5: "b".repeat(32),
+            checked_at: 42,
+            selected_file_id: 0,
+            candidates: vec![],
+        };
+        database
+            .save_nexus_source("mod", "version", &sha256, &source)
+            .unwrap();
+        assert!(
+            database
+                .get_mod("mod")
+                .unwrap()
+                .unwrap()
+                .nexus
+                .unwrap()
+                .candidates
+                .is_empty()
+        );
+        source.candidates = [1, 2]
+            .into_iter()
+            .map(|id| crate::nexus::Candidate {
+                game_domain: "cyberpunk2077".into(),
+                mod_id: 7780,
+                file_id: id,
+                mod_name: "Codeware".into(),
+                file_name: "Codeware.zip".into(),
+                version: "1.2".into(),
+            })
+            .collect();
+        database
+            .save_nexus_source("mod", "version", &sha256, &source)
+            .unwrap();
+        assert!(database.select_nexus_source("mod", 99).is_err());
+        assert_eq!(
+            database
+                .select_nexus_source("mod", 2)
+                .unwrap()
+                .selected_file_id,
+            2
+        );
+        assert!(
+            database
+                .save_nexus_source("mod", "stale-version", &sha256, &source)
+                .is_err()
+        );
+        assert!(
+            database
+                .save_nexus_source("mod", "version", &"c".repeat(64), &source)
+                .is_err()
+        );
+        drop(database);
+        let database = Database::open(&path).unwrap();
+        let details = database.get_mod("mod").unwrap().unwrap();
+        assert_eq!(details.nexus.unwrap().selected_file_id, 2);
+        assert_eq!(details.r#mod.name, "My custom name");
+        assert!(details.r#mod.enabled);
+        assert_eq!(details.source.unwrap().original_filename, "original.zip");
+        database.remove_mod("mod").unwrap();
+        assert!(database.select_nexus_source("mod", 1).is_err());
+        assert!(
+            database
+                .save_nexus_source("mod", "version", &sha256, &source)
+                .is_err()
+        );
+    }
 
     #[test]
     fn discovery_is_persisted_and_can_become_missing() {

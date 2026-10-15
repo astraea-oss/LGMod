@@ -22,7 +22,8 @@ remain fully reversible.
 | Stack            | Rust + Tauri (GUI), Rust daemon + CLI                 | Owner comfort; Rust is ideal for file/archive work |
 | Target games     | Cyberpunk 2077, Baldur's Gate 3, Minecraft (FF14 deferred) | Primary personal use cases; very different modding models |
 | Runtime focus    | Native Linux + Proton/Wine from the start             | Both matter for the chosen games |
-| Mod sources      | Manual/local archives + Nexus Mods API v3             | Manual import plus free-user browser handoff and Premium direct downloads |
+| Mod sources      | Manual/local archives + Nexus Mods (v1 REST, v2 GraphQL, selected v3) | v3 lacks download links, search and update feeds; free-user flows first, Premium later |
+| Nexus discovery UX | Use the user's web browser; defer in-app browse/search | Little added value for the current free-account workflow; reconsider only alongside tested Premium direct downloads and a clear benefit |
 | Deployment       | Immutable `ProjectionGeneration` + session-scoped FUSE view | Keeps the real game tree clean while making conflicts, switching, and rollback deterministic |
 | Architecture     | `lgmd` daemon + frontends (Tauri GUI, `lgm` CLI)      | Shared state across UIs; matches the LGM/`lgmd` branding |
 | IPC              | gRPC (tonic/prost) for daemon clients; typed Tauri bridge | Versioned `.proto` daemon API plus first-class progress streaming |
@@ -398,7 +399,7 @@ Non-negotiable rules for anything that touches game directories:
     into a shell command.
 - LGMod always computes a local SHA-256 content identity. Downloads are also
   checked against source metadata using whatever hash algorithm that source
-  actually supplies; the UI distinguishes source verification from a purely
+  actually supplies (MD5 for Nexus); the UI distinguishes source verification from a purely
   local integrity hash.
 - `lgmd` listens only on a Unix domain socket in the user's runtime dir —
   no TCP, no root. Frontend auth via socket peer credentials.
@@ -406,9 +407,10 @@ Non-negotiable rules for anything that touches game directories:
   descriptors and validates every virtual path component; backing-file access
   is descriptor-relative and constrained beneath its declared root. FUSE
   control options do not grant other users access to the mount.
-- Nexus credentials are stored in the desktop secret service/keyring, with an
-  explicitly selected mode-`0600` file fallback for systems without one; they
-  are never written to logs or debug bundles.
+- Nexus credentials (a user-supplied personal API key; an SSO key or OAuth
+  token once Nexus registers LGMod) are stored in the desktop secret
+  service/keyring, with an explicitly selected mode-`0600` file fallback for
+  systems without one; they are never written to logs or debug bundles.
 - LGMod never executes mod payloads. CET lua / RED4ext dlls / Minecraft jars
   run inside the game, not LGMod. The narrowly allowed process launches are
   trusted system/game integrations such as the `nxm://` browser handler and the
@@ -466,7 +468,10 @@ be verified.
   output by category, persistent-state compatibility decisions, and "check
   underlying tree" with observed/verified baseline status and recovery actions.
 - **Install flow** — drag-drop archives, a destination preview for ambiguous
-  layouts, Nexus browse/search, and per-file streaming progress.
+  layouts, Nexus browser-to-LGMod download handoff, source identification,
+  and per-file streaming progress. Discover mods in the user's web browser;
+  an in-app Nexus catalogue/search UI is not a v0.1 requirement. Validate
+  downloaded archives and show destination/conflict previews before import.
 - **Conflict report** — destination-path overlap with per-winner choice.
 - **Launch diagnostics** — separate game-process, projection-visibility, and
   per-framework health states; initialization without evidence is `Unknown`,
@@ -476,6 +481,11 @@ be verified.
   one-session Proton diagnostics have bounded retention and redact secrets.
 - **Settings** — store location, game paths, Nexus account/authentication,
   renderer fallback.
+  The [local usability pass](docs/local-usability.md) implements renderer
+  preferences, read-only storage/game paths and managed-folder shortcuts;
+  relocation and manual path overrides still need implementation. It also adds
+  native archive drops, validated destination edits and read-only sealed-output
+  browsing. Nexus account controls remain deferred with M3.
 
 CLI mirror: `lgm import|list|enable|disable|prepare|launch|activate|deactivate`,
 plus `verify|search|install`. `prepare` commits a generation without mounting
@@ -614,12 +624,49 @@ Cache management is exposed as `lgm cache status|gc`, with `--dry-run` support.
   [2026-10-14 performance checkpoint](docs/performance.md) records lookup
   throughput outside budget and incomplete paired game timings; these remain
   explicit acceptance gates, not waived by successful builds.
-- **M3 — Nexus**: Nexus API v3 integration, secret-service-backed
-  authentication, free-user `nxm://` browser handoff, Premium direct downloads,
-  source-supported hash verification, progress, metadata caching, rate-limit
-  header/`Retry-After` handling, and update checks. Signed download URLs are
-  acquired immediately before transfer, never persisted as reusable data, and
-  reacquired when a transfer resumes.
+- **M3 — Nexus**: no single Nexus API version covers a mod manager.
+  First slice: library-wide anonymous archive identification as a durable,
+  cancellable operation, persistent provenance
+  and source details are implemented; see
+  [`docs/m3/nexus-identification.md`](docs/m3/nexus-identification.md).
+  Accounts, downloads and update detection remain unimplemented. In-app Nexus
+  browsing/search is deliberately deferred, not the next implementation step:
+  the user's browser handles discovery better for the current free-account
+  workflow. Reconsider only when Premium direct downloads are available to
+  test and an integrated browser offers a clear benefit; Premium alone does
+  not make it a requirement.
+  API coverage: v3 is
+  mostly an author/publishing API with no download-link, search or update-feed
+  endpoints, so use v1 REST for account validation and download links, v2
+  GraphQL for search, metadata, MD5 lookup and archive contents, and v3 only
+  for file version chains and dependencies. Most useful v3 endpoints are
+  Experimental and v1 is labelled legacy: keep every call behind one isolated
+  client with per-endpoint contract tests. Work in order of value to a free
+  (non-Premium) account:
+  1. Anonymous (no login): identify manually imported archives by MD5 via v2
+     `fileHashes` (filter by game; one hash can match several files) and record
+     Nexus provenance in `sources`; cache metadata for identified files.
+     General search/catalogue UI and pre-download archive-content/conflict
+     previews are deferred with in-app browsing. Downloaded archives still
+     receive authoritative local destination and conflict validation.
+  2. Personal API key (pasted by the user, validated with v1
+     `users/validate.json`): free-user download through the website's "Mod
+     Manager Download" button, with LGMod as an opt-in, reversible
+     `x-scheme-handler/nxm` handler (`lgm nxm <url>` forwards to `lgmd`; only
+     one system handler can exist) and v1 `download_link.json` using the link's
+     `key`/`expires`; MD5 source verification; progress; update checks via v1
+     `updated.json` per game, refined by v3 file version chains.
+  3. Dependency and DLC suggestions from v3 materialized dependency ranges,
+     shown as advisory because only adopting authors publish them.
+  4. Deferred until a Premium account is available to test: Premium direct
+     downloads via v1 `download_link.json` without an `nxm://` link.
+  In parallel, ask the Nexus Community team to register LGMod for SSO or an
+  OAuth client; until then, API-key paste is the only login. Honour v1
+  `X-RL-*` headers (2,500/day then 100/hour per user, ~30 req/s burst) and
+  batch v2/v3 requests, whose limits are undocumented; do not rely on
+  `Retry-After`. Signed download URLs are acquired immediately before transfer,
+  never persisted as reusable data, and reacquired when a transfer resumes.
+  Collections, tracking/endorsements and author tools are out of M3 scope.
 - **M4 — v0.1 polish**: conflict report and
   captured-output UI, onboarding, performance validation, recovery docs, and a
   GitHub Release with binaries.
@@ -637,8 +684,9 @@ On a real Steam CP77 install under Proton:
 1. `lgmd` auto-starts on demand; GUI and CLI both connect over UDS.
 2. Manual archive import detects every supported canonical CP77 layout and
    requests a destination mapping when a layout is ambiguous.
-3. Install from Nexus with visible progress: Premium direct download works and
-   the free-user `nxm://` browser-handoff flow is supported.
+3. Install from Nexus with visible progress through the free-user `nxm://`
+   browser-handoff flow, and recognise manually downloaded Nexus archives by
+   hash. Premium direct download is not a v0.1 requirement.
 4. Enable → prepare → launch: a frozen FUSE generation appears over only
    the declared CP77 roots; Archive, REDmod, CET, RED4ext, TweakXL, and
    ArchiveXL mods load without mod files being written into the underlying game
@@ -700,7 +748,7 @@ On a real Steam CP77 install under Proton:
 | Persistent state or generated output outlives its owner/inputs | Scope state and whiteouts to compatible owners; require exact build identities and atomic artifact publication |
 | Concurrent sessions or absent mod mountpoints | Reserve installations and overlapping roots; project missing directories through approved existing ancestors or reject the layout |
 | WebKitGTK quirks across distros (Nvidia/DMABUF) | Ship `WEBKIT_DISABLE_DMABUF_RENDERER=1` fallback; prioritize Flatpak later |
-| Nexus API/auth/download-tier changes | Isolate the client, target the current stable API, test free `nxm://` and Premium flows, obey rate-limit headers, and never persist signed download URLs |
+| Nexus API/auth/download-tier changes | Assume legacy (v1) and Experimental (v3) endpoints can change; isolate the client with per-endpoint contract tests, test the free `nxm://` flow (Premium once an account is available), obey rate-limit headers, and never persist signed download URLs |
 | Game or Steam library disappears | Enter `Missing`/`NeedsReattach`; retain journals; never recreate or mutate the absent root |
 | FUSE view hidden by launcher container | Mount before launch and test native Steam plus Pressure Vessel in M0a; treat Flatpak Steam as unsupported until its host-service path is implemented |
 | FUSE unavailable or incompatible on a user system | Detect `/dev/fuse`, permissions, kernel support, and namespace visibility before activation; fail with a precise prerequisite report. Add materializer backends after v0.1 without changing generation resolution |

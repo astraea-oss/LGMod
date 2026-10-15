@@ -11,13 +11,20 @@ a private Unix socket, and a Tauri/React desktop app.
 From the repository root:
 
 ```sh
-./scripts/dev-desktop
+./scripts/rebuild-testing   # first build, or explicitly rebuild after changes
+./scripts/launch-testing    # start the existing build; no compilation
 ```
 
-The launcher installs frontend dependencies on the first run, builds `lgmd`,
-and opens LGMod. The desktop app starts and connects to the daemon
-automatically. Close the window or press `Ctrl+C` in the terminal to stop the
-development app.
+The testing launcher opens the built app directly, without Cargo, Node or Vite.
+It reports missing binaries rather than automatically rebuilding. The rebuild
+command installs frontend dependencies if needed and builds the embedded UI and
+all helpers together; it does not restart the app, daemon or game. Reopen LGMod
+after rebuilding. An incompatible running daemon still requires an idle service
+restart; never stop it during a game session or operation.
+
+For coding with live frontend reload and Rust watchers, use
+`./scripts/dev-desktop` explicitly. That development mode intentionally builds
+and starts Vite; it is no longer used by the desktop launcher.
 
 7z/RAR decoding uses system libarchive (including its development headers when
 building): `libarchive` on Arch, or `libarchive-dev` on Debian/Ubuntu. No external

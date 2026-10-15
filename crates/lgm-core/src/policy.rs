@@ -6,6 +6,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+pub const GAMEPLAY_POLICY_VERSION: u32 = 5;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WritePolicy {
@@ -342,7 +344,7 @@ impl WritePolicy {
             input.destinations.push(entry.destination.clone());
         }
         Self {
-            version: 5,
+            version: GAMEPLAY_POLICY_VERSION,
             game_build: generation.game_build_id.clone(),
             baseline: generation.baseline_identity_sha256.clone(),
             mount_prefix: prefix.into(),

@@ -50,6 +50,20 @@ enum Command {
     Mods,
     /// Show an imported mod and every mapped destination.
     Info { mod_id: String },
+    /// Identify a cached archive on Nexus by MD5 (sends its hash, not its contents).
+    Identify {
+        mod_id: String,
+        #[arg(long)]
+        refresh: bool,
+        /// Confirm one of the returned matching Nexus file IDs, without a lookup.
+        #[arg(long)]
+        file_id: Option<u64>,
+    },
+    /// Identify all installed mod archives in one durable, cancellable operation.
+    IdentifyAll {
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Rename an imported mod.
     Rename { mod_id: String, name: String },
     /// Remove a mod from the active registry while retaining cached content.
@@ -203,6 +217,7 @@ async fn main() -> Result<()> {
             }
             let operation = client
                 .start_import(ImportArchiveRequest {
+                    mappings: Vec::new(),
                     path: preview.archive_path,
                     expected_sha256: preview.sha256,
                     name: name.unwrap_or(preview.suggested_name),
@@ -287,11 +302,63 @@ async fn main() -> Result<()> {
             } else {
                 println!("  source: unavailable (legacy import)");
             }
+            if let Some(source) = details.nexus {
+                print_nexus_source(&source);
+            }
             for file in details.files {
                 println!(
                     "    {} -> {} [{}; {} bytes; {}]",
                     file.source_path, file.destination, file.kind, file.size, file.content_sha256
                 );
+            }
+        }
+        Command::Identify {
+            mod_id,
+            refresh,
+            file_id,
+        } => {
+            let source = if let Some(file_id) = file_id {
+                client
+                    .select_mod_source(lgm_proto::daemon::SelectModSourceRequest {
+                        mod_id,
+                        file_id,
+                    })
+                    .await?
+                    .into_inner()
+            } else {
+                client
+                    .identify_mod_source(lgm_proto::daemon::IdentifyModSourceRequest {
+                        mod_id,
+                        refresh,
+                    })
+                    .await?
+                    .into_inner()
+            };
+            print_nexus_source(&source);
+        }
+        Command::IdentifyAll { refresh } => {
+            let operation = client
+                .start_identify_sources(lgm_proto::daemon::IdentifySourcesRequest {
+                    game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                    refresh,
+                })
+                .await?
+                .into_inner();
+            println!("Nexus identification operation: {}", operation.id);
+            let mut stream = client
+                .watch_operation(GetOperationRequest {
+                    operation_id: operation.id,
+                })
+                .await?
+                .into_inner();
+            while let Some(operation) = stream.message().await? {
+                println!(
+                    "{} / {}: {}",
+                    operation.completed_units, operation.total_units, operation.message
+                );
+                if operation.state == "failed" {
+                    bail!("{}", operation.error);
+                }
             }
         }
         Command::Rename { mod_id, name } => {
@@ -820,6 +887,34 @@ async fn connect_or_start(paths: &AppPaths) -> Result<LgmdClient<tonic::transpor
             bail!("lgmd did not become ready at {}", paths.socket.display());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn print_nexus_source(source: &lgm_proto::daemon::NexusSource) {
+    println!(
+        "  Nexus MD5: {} (checked {})",
+        source.md5, source.checked_at
+    );
+    if source.candidates.is_empty() {
+        println!("  No matching Cyberpunk file; remains a manual import.");
+    } else if source.selected_file_id == 0 {
+        println!("  Ambiguous: confirm a source with identify <mod-id> --file-id <file-id>.");
+    }
+    for candidate in &source.candidates {
+        println!(
+            "  {} {} — mod {}, file {}{}\n    https://www.nexusmods.com/{}/mods/{}",
+            candidate.mod_name,
+            candidate.version,
+            candidate.mod_id,
+            candidate.file_id,
+            if candidate.file_id == source.selected_file_id {
+                " (recognised)"
+            } else {
+                ""
+            },
+            candidate.game_domain,
+            candidate.mod_id
+        );
     }
 }
 

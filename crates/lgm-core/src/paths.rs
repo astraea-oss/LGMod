@@ -74,7 +74,7 @@ impl AppPaths {
     }
 }
 
-fn secure_directory(path: &std::path::Path) -> Result<()> {
+pub(crate) fn secure_directory(path: &std::path::Path) -> Result<()> {
     if !path.exists() {
         fs::create_dir_all(path).with_context(|| format!("create {}", path.display()))?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;

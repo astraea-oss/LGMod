@@ -5,7 +5,7 @@ use tokio::net::UnixStream;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 
-pub const API_VERSION: u32 = 7;
+pub const API_VERSION: u32 = 12;
 
 // tonic's generated client methods return `tonic::Status` by value. That API is
 // generated upstream and cannot be changed locally without breaking the RPC

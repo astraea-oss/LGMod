@@ -9,10 +9,9 @@ use lgm_proto::{
     daemon::{
         ActivateRequest, CancelOperationRequest, DeactivateRequest, GetModRequest,
         GetOperationRequest, ImportArchiveRequest, ListConflictsRequest, ListGamesRequest,
-        ListModsRequest, PingRequest, PreparationStatusRequest, PreviewArchiveRequest,
-        RemoveModRequest, RenameModRequest, SessionRequest, SetConflictWinnerRequest,
-        SetModEnabledRequest, StartPrepareRequest, StatusRequest, VerifyGenerationRequest,
-        lgmd_client::LgmdClient,
+        ListModsRequest, PingRequest, PreparationStatusRequest, RemoveModRequest, RenameModRequest,
+        SessionRequest, SetConflictWinnerRequest, SetModEnabledRequest, StartPrepareRequest,
+        StatusRequest, VerifyGenerationRequest, lgmd_client::LgmdClient,
     },
 };
 use serde::Serialize;
@@ -79,6 +78,8 @@ struct SessionSummary {
     output_root: String,
     report_json: String,
     report_path: String,
+    report_saved_at: u64,
+    current_policy_version: u32,
 }
 
 #[derive(Serialize)]
@@ -90,6 +91,10 @@ struct ModSummary {
     version_id: String,
     archive_hash: String,
     file_count: u32,
+    installed_at: u64,
+    source_version: String,
+    nexus_mod_id: u64,
+    archive_format: String,
 }
 
 #[derive(Serialize)]
@@ -108,6 +113,47 @@ struct ModDetails {
     r#mod: ModSummary,
     files: Vec<ModFileSummary>,
     source: Option<ImportSourceSummary>,
+    nexus: Option<NexusSourceSummary>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NexusSourceSummary {
+    md5: String,
+    checked_at: u64,
+    selected_file_id: u64,
+    candidates: Vec<NexusCandidateSummary>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NexusCandidateSummary {
+    game_domain: String,
+    mod_id: u64,
+    file_id: u64,
+    mod_name: String,
+    file_name: String,
+    version: String,
+}
+
+fn nexus_summary(source: lgm_proto::daemon::NexusSource) -> NexusSourceSummary {
+    NexusSourceSummary {
+        md5: source.md5,
+        checked_at: source.checked_at,
+        selected_file_id: source.selected_file_id,
+        candidates: source
+            .candidates
+            .into_iter()
+            .map(|c| NexusCandidateSummary {
+                game_domain: c.game_domain,
+                mod_id: c.mod_id,
+                file_id: c.file_id,
+                mod_name: c.mod_name,
+                file_name: c.file_name,
+                version: c.version,
+            })
+            .collect(),
+    }
 }
 
 #[derive(Serialize)]
@@ -242,7 +288,7 @@ async fn library_snapshot_inner() -> Result<LibrarySnapshot, String> {
         .await
         .map_err(|error| error.to_string())?
         .into_inner();
-    let games = client
+    let mut games: Vec<GameSummary> = client
         .list_games(ListGamesRequest { refresh: true })
         .await
         .map_err(|error| error.to_string())?
@@ -259,6 +305,22 @@ async fn library_snapshot_inner() -> Result<LibrarySnapshot, String> {
             state: game.state,
         })
         .collect();
+    let registered = lgm_core::game_library::load(
+        &lgm_core::game_library::config_path().map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    for registration in registered {
+        if games.iter().any(|game| game.app_id == registration.app_id) {
+            continue;
+        }
+        // Cyberpunk is supplied exclusively by the daemon's verified discovery.
+        if registration.app_id == steam::CYBERPUNK_APP_ID {
+            continue;
+        }
+        if let Ok(game) = lgm_core::game_library::installation(&registration) {
+            games.push(game_summary(game));
+        }
+    }
     let mods = client
         .list_mods(ListModsRequest {
             game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
@@ -370,33 +432,222 @@ async fn game_art(app_id: String, kind: String) -> Result<tauri::ipc::Response, 
     .map_err(|error| error.to_string())?
 }
 
+fn rpc_mappings(
+    values: Vec<lgm_core::archive::ArchiveMapping>,
+) -> Vec<lgm_proto::daemon::ArchiveMapping> {
+    values
+        .into_iter()
+        .map(|value| lgm_proto::daemon::ArchiveMapping {
+            source_path: value.source_path,
+            destination: value.destination,
+        })
+        .collect()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopPreferences {
+    preferences: lgm_core::desktop_settings::DesktopSettings,
+    config_path: String,
+    data_path: String,
+    store_path: String,
+    archives_path: String,
+    outputs_path: String,
+    steam_roots: Vec<String>,
+    effective_backend: String,
+}
+
+fn game_summary(game: steam::GameInstallation) -> GameSummary {
+    GameSummary {
+        app_id: game.app_id,
+        name: game.name,
+        platform: game.platform,
+        install_path: game.install_path.display().to_string(),
+        build_id: game.build_id,
+        runtime: game.runtime.unwrap_or_default(),
+        state: game.state.as_str().into(),
+    }
+}
+
 #[tauri::command]
-async fn preview_archive(path: String) -> Result<ArchivePreview, String> {
+async fn add_game(path: String) -> Result<GameSummary, String> {
+    let (registration, game) =
+        tokio::task::spawn_blocking(move || lgm_core::game_library::identify(Path::new(&path)))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+    if game.app_id == steam::CYBERPUNK_APP_ID && game.state != steam::GameState::Found {
+        return Err("Cyberpunk's executable or archive directory is missing. Finish installing it in Steam first.".into());
+    }
     let paths = AppPaths::discover().map_err(|error| error.to_string())?;
     let mut client = connect_or_start(&paths).await?;
-    let preview = client
-        .preview_archive(PreviewArchiveRequest { path })
+    let ping = client
+        .ping(PingRequest {
+            client_api_version: API_VERSION,
+            client_name: "lgmod-desktop".into(),
+        })
         .await
         .map_err(|error| error.message().to_owned())?
         .into_inner();
+    if !ping.compatible {
+        return Err("Restart the idle daemon with the matching build before adding games.".into());
+    }
+    if let Some(existing) = client
+        .list_games(ListGamesRequest { refresh: false })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner()
+        .games
+        .into_iter()
+        .find(|item| item.app_id == game.app_id)
+    {
+        if existing.install_path != game.install_path.display().to_string() {
+            return Err("This game is already registered from a different installation. Add game does not replace an existing installation.".into());
+        }
+        return Ok(game_summary(game));
+    }
+    if game.app_id == steam::CYBERPUNK_APP_ID {
+        let session = client
+            .get_active_session(SessionRequest {
+                game_app_id: steam::CYBERPUNK_APP_ID.into(),
+            })
+            .await
+            .map_err(|error| error.message().to_owned())?
+            .into_inner();
+        if session.present {
+            return Err(
+                "Finish the current Cyberpunk session before registering an installation.".into(),
+            );
+        }
+        if let Some(existing) = steam::discover_cyberpunk().map_err(|error| error.to_string())?
+            && existing.install_path != game.install_path
+        {
+            return Err("Cyberpunk was detected elsewhere. Selecting a different installation requires a separate path-change workflow.".into());
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        lgm_core::game_library::register(&lgm_core::game_library::config_path()?, registration)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    Ok(game_summary(game))
+}
+
+#[tauri::command]
+fn desktop_preferences() -> Result<DesktopPreferences, String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let config = lgm_core::desktop_settings::settings_path().map_err(|error| error.to_string())?;
+    Ok(DesktopPreferences {
+        preferences: lgm_core::desktop_settings::load(&config)
+            .map_err(|error| error.to_string())?,
+        config_path: config.display().to_string(),
+        data_path: paths.data_dir.display().to_string(),
+        store_path: paths.store_dir.display().to_string(),
+        archives_path: paths.archives_dir.display().to_string(),
+        outputs_path: paths.outputs_dir.display().to_string(),
+        steam_roots: steam::steam_roots()
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
+        effective_backend: std::env::var("GDK_BACKEND").unwrap_or_else(|_| "automatic".into()),
+    })
+}
+
+#[tauri::command]
+fn save_desktop_preferences(
+    preferences: lgm_core::desktop_settings::DesktopSettings,
+) -> Result<(), String> {
+    let config = lgm_core::desktop_settings::settings_path().map_err(|error| error.to_string())?;
+    lgm_core::desktop_settings::save(&config, &preferences).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn retained_outputs() -> Result<Vec<lgm_core::retained::RetainedSession>, String> {
+    tokio::task::spawn_blocking(|| {
+        let paths = AppPaths::discover()?;
+        lgm_core::retained::inventory(&paths)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn preview_retained_file(
+    session_id: String,
+    path: String,
+) -> Result<lgm_core::retained::TextPreview, String> {
+    tokio::task::spawn_blocking(move || {
+        let paths = AppPaths::discover()?;
+        lgm_core::retained::preview(&paths, &session_id, &path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn open_managed_folder(kind: String) -> Result<(), String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let target = match kind.as_str() {
+        "data" => paths.data_dir,
+        "store" => paths.store_dir,
+        "archives" => paths.archives_dir,
+        "outputs" => paths.outputs_dir,
+        _ => return Err("unknown managed folder".into()),
+    };
+    std::process::Command::new("xdg-open")
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn preview_archive(
+    path: String,
+    mappings: Option<Vec<lgm_core::archive::ArchiveMapping>>,
+) -> Result<ArchivePreview, String> {
+    let preview = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let mut preview = lgm_core::archive::preview_archive(Path::new(&path))
+            .map_err(|error| error.to_string())?;
+        if let Some(mappings) = mappings {
+            lgm_core::archive::apply_mappings(&mut preview, &mappings)
+                .map_err(|error| error.to_string())?;
+        } else if let Err(error) = lgm_core::archive::apply_mappings(&mut preview, &[]) {
+            // Keep ambiguous alternatives visible so the user can exclude/remap them.
+            preview.can_import = false;
+            preview
+                .warnings
+                .push(format!("Edit destinations before importing: {error}"));
+        }
+        Ok(preview)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
     Ok(ArchivePreview {
-        archive_path: preview.archive_path,
+        archive_path: preview.archive_path.display().to_string(),
         suggested_name: preview.suggested_name,
         format: preview.format,
         sha256: preview.sha256,
         archive_size: preview.archive_size,
         unpacked_size: preview.unpacked_size,
-        entry_count: preview.entry_count,
-        recognized_count: preview.recognized_count,
+        entry_count: preview.entry_count as u32,
+        recognized_count: preview.recognized_count as u32,
         files: preview
             .files
             .into_iter()
             .map(|file| ArchiveFilePreview {
                 source_path: file.source_path,
-                destination: file.destination,
+                recognized: file.destination.is_some(),
+                destination: file.destination.unwrap_or_default(),
                 kind: file.kind,
                 size: file.size,
-                recognized: file.recognized,
             })
             .collect(),
         warnings: preview.warnings,
@@ -409,11 +660,13 @@ async fn import_archive(
     path: String,
     expected_sha256: String,
     name: String,
+    mappings: Option<Vec<lgm_core::archive::ArchiveMapping>>,
 ) -> Result<ModSummary, String> {
     let paths = AppPaths::discover().map_err(|error| error.to_string())?;
     let mut client = connect_or_start(&paths).await?;
     let imported = client
         .import_archive(ImportArchiveRequest {
+            mappings: rpc_mappings(mappings.unwrap_or_default()),
             path,
             expected_sha256,
             name,
@@ -432,11 +685,13 @@ async fn start_import(
     path: String,
     expected_sha256: String,
     name: String,
+    mappings: Option<Vec<lgm_core::archive::ArchiveMapping>>,
 ) -> Result<OperationSummary, String> {
     let paths = AppPaths::discover().map_err(|error| error.to_string())?;
     let mut client = connect_or_start(&paths).await?;
     let operation = client
         .start_import(ImportArchiveRequest {
+            mappings: rpc_mappings(mappings.unwrap_or_default()),
             path,
             expected_sha256,
             name,
@@ -458,6 +713,7 @@ async fn get_mod(mod_id: String) -> Result<ModDetails, String> {
         .map_err(|error| error.message().to_owned())?
         .into_inner();
     Ok(ModDetails {
+        nexus: details.nexus.map(nexus_summary),
         r#mod: mod_summary(
             details
                 .r#mod
@@ -482,6 +738,105 @@ async fn get_mod(mod_id: String) -> Result<ModDetails, String> {
             imported_at: source.imported_at,
         }),
     })
+}
+
+#[tauri::command]
+async fn identify_nexus_source(
+    mod_id: String,
+    refresh: bool,
+) -> Result<NexusSourceSummary, String> {
+    let paths = AppPaths::discover().map_err(|e| e.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let source = client
+        .identify_mod_source(lgm_proto::daemon::IdentifyModSourceRequest { mod_id, refresh })
+        .await
+        .map_err(|e| e.message().to_owned())?
+        .into_inner();
+    Ok(nexus_summary(source))
+}
+
+#[tauri::command]
+async fn identify_nexus_sources(refresh: bool) -> Result<OperationSummary, String> {
+    let paths = AppPaths::discover().map_err(|e| e.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let operation = client
+        .start_identify_sources(lgm_proto::daemon::IdentifySourcesRequest {
+            game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+            refresh,
+        })
+        .await
+        .map_err(|e| e.message().to_owned())?
+        .into_inner();
+    Ok(operation_summary(operation))
+}
+
+#[tauri::command]
+async fn select_nexus_source(mod_id: String, file_id: u64) -> Result<NexusSourceSummary, String> {
+    let paths = AppPaths::discover().map_err(|e| e.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let source = client
+        .select_mod_source(lgm_proto::daemon::SelectModSourceRequest { mod_id, file_id })
+        .await
+        .map_err(|e| e.message().to_owned())?
+        .into_inner();
+    Ok(nexus_summary(source))
+}
+
+#[tauri::command]
+async fn open_nexus_mod(mod_id: String, file_id: u64) -> Result<(), String> {
+    let paths = AppPaths::discover().map_err(|e| e.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let source = client
+        .get_mod(GetModRequest { mod_id })
+        .await
+        .map_err(|e| e.message().to_owned())?
+        .into_inner()
+        .nexus
+        .ok_or("identify this archive first")?;
+    let candidate = source
+        .candidates
+        .iter()
+        .find(|c| c.file_id == file_id && c.game_domain == "cyberpunk2077" && c.mod_id > 0)
+        .ok_or("file is not a recognised Nexus match")?;
+    let url = format!(
+        "https://www.nexusmods.com/cyberpunk2077/mods/{}?tab=files&file_id={}",
+        candidate.mod_id, candidate.file_id
+    );
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("open Nexus in browser: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_mod_nexus_page(mod_id: String) -> Result<(), String> {
+    let paths = AppPaths::discover().map_err(|e| e.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let item = client
+        .get_mod(GetModRequest { mod_id })
+        .await
+        .map_err(|e| e.message().to_owned())?
+        .into_inner()
+        .r#mod
+        .ok_or("mod not found")?;
+    if item.nexus_mod_id == 0 {
+        return Err("This mod has no confirmed Nexus mod identity".into());
+    }
+    std::process::Command::new("xdg-open")
+        .arg(format!(
+            "https://www.nexusmods.com/cyberpunk2077/mods/{}",
+            item.nexus_mod_id
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("open Nexus page: {e}"))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -703,6 +1058,10 @@ fn mod_summary(value: lgm_proto::daemon::Mod) -> ModSummary {
         version_id: value.version_id,
         archive_hash: value.archive_hash,
         file_count: value.file_count,
+        installed_at: value.installed_at,
+        source_version: value.source_version,
+        nexus_mod_id: value.nexus_mod_id,
+        archive_format: value.archive_format,
     }
 }
 
@@ -753,6 +1112,12 @@ fn operation_summary(value: lgm_proto::daemon::Operation) -> OperationSummary {
 }
 
 fn session_summary(value: lgm_proto::daemon::Session) -> SessionSummary {
+    let report_saved_at = std::fs::metadata(&value.report_path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
     SessionSummary {
         id: value.id,
         generation_id: value.generation_id,
@@ -766,6 +1131,8 @@ fn session_summary(value: lgm_proto::daemon::Session) -> SessionSummary {
         output_root: value.output_root,
         report_json: value.report_json,
         report_path: value.report_path,
+        report_saved_at,
+        current_policy_version: lgm_core::policy::GAMEPLAY_POLICY_VERSION,
     }
 }
 
@@ -816,10 +1183,21 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             library_snapshot,
             game_art,
+            add_game,
+            desktop_preferences,
+            save_desktop_preferences,
+            open_managed_folder,
+            retained_outputs,
+            preview_retained_file,
             preview_archive,
             import_archive,
             start_import,
             get_mod,
+            identify_nexus_source,
+            identify_nexus_sources,
+            select_nexus_source,
+            open_nexus_mod,
+            open_mod_nexus_page,
             rename_mod,
             remove_mod,
             set_mod_enabled,

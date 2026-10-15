@@ -1,7 +1,9 @@
 {
-  "version": 7,
+  "version": 12,
   "package": "lgmod.daemon.v1",
-  "services": ["Lgmd"],
+  "services": [
+    "Lgmd"
+  ],
   "messages": {
     "ResetSettingsRequest": {
       "1": {
@@ -344,6 +346,23 @@
         "name": "game_app_id",
         "type": "string",
         "repeated": false
+      },
+      "5": {
+        "name": "mappings",
+        "type": "ArchiveMapping",
+        "repeated": true
+      }
+    },
+    "ArchiveMapping": {
+      "1": {
+        "name": "source_path",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "destination",
+        "type": "string",
+        "repeated": false
       }
     },
     "ImportArchiveReply": {
@@ -415,6 +434,101 @@
       "3": {
         "name": "source",
         "type": "ImportSource",
+        "repeated": false
+      },
+      "4": {
+        "name": "nexus",
+        "type": "NexusSource",
+        "repeated": false
+      }
+    },
+    "IdentifyModSourceRequest": {
+      "1": {
+        "name": "mod_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "refresh",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "IdentifySourcesRequest": {
+      "1": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "refresh",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "SelectModSourceRequest": {
+      "1": {
+        "name": "mod_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "file_id",
+        "type": "uint64",
+        "repeated": false
+      }
+    },
+    "NexusSource": {
+      "1": {
+        "name": "md5",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "checked_at",
+        "type": "uint64",
+        "repeated": false
+      },
+      "3": {
+        "name": "selected_file_id",
+        "type": "uint64",
+        "repeated": false
+      },
+      "4": {
+        "name": "candidates",
+        "type": "NexusCandidate",
+        "repeated": true
+      }
+    },
+    "NexusCandidate": {
+      "1": {
+        "name": "game_domain",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "mod_id",
+        "type": "uint64",
+        "repeated": false
+      },
+      "3": {
+        "name": "file_id",
+        "type": "uint64",
+        "repeated": false
+      },
+      "4": {
+        "name": "mod_name",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "file_name",
+        "type": "string",
+        "repeated": false
+      },
+      "6": {
+        "name": "version",
+        "type": "string",
         "repeated": false
       }
     },
@@ -591,6 +705,26 @@
       "6": {
         "name": "file_count",
         "type": "uint32",
+        "repeated": false
+      },
+      "7": {
+        "name": "installed_at",
+        "type": "uint64",
+        "repeated": false
+      },
+      "8": {
+        "name": "source_version",
+        "type": "string",
+        "repeated": false
+      },
+      "9": {
+        "name": "nexus_mod_id",
+        "type": "uint64",
+        "repeated": false
+      },
+      "10": {
+        "name": "archive_format",
+        "type": "string",
         "repeated": false
       }
     },
@@ -947,6 +1081,24 @@
     "GetMod": {
       "input": "GetModRequest",
       "output": "GetModReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "IdentifyModSource": {
+      "input": "IdentifyModSourceRequest",
+      "output": "NexusSource",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "StartIdentifySources": {
+      "input": "IdentifySourcesRequest",
+      "output": "Operation",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "SelectModSource": {
+      "input": "SelectModSourceRequest",
+      "output": "NexusSource",
       "clientStream": false,
       "serverStream": false
     },

@@ -1263,6 +1263,98 @@ mod tests {
 
     #[test]
     #[ignore = "requires a usable /dev/fuse"]
+    fn live_cp77_runtime_writes_are_captured_without_base_changes() {
+        let (temp, mut manifest) = fixture();
+        fs::create_dir_all(manifest.base_root.join("bin/x64")).unwrap();
+        let generation = lgm_core::projection::ProjectionGeneration {
+            version: 1,
+            id: "runtime-regression".into(),
+            game_app_id: "1091500".into(),
+            game_build_id: "fixture".into(),
+            base_root: manifest.base_root.clone(),
+            baseline_id: "fixture".into(),
+            baseline_identity_sha256: "fixture".into(),
+            entries: vec![],
+            redmod_order: vec![],
+        };
+        manifest.policy = Some(lgm_core::policy::WritePolicy::cp77(
+            &generation,
+            Path::new(""),
+        ));
+        manifest.diagnostics = Some(temp.path().join("failures.json"));
+        let projection = ProjectionFs::new(manifest.clone()).unwrap();
+        let session = fuser::spawn_mount2(
+            projection,
+            &manifest.base_root,
+            &[
+                MountOption::FSName("lgmod:runtime-regression:test".into()),
+                MountOption::DefaultPermissions,
+            ],
+        )
+        .unwrap();
+        for prefix in ["", "bin/x64/"] {
+            let diagnostic = format!("{prefix}Cyberpunk2077.exe-20261014-121001-320-324.txt");
+            let staging = format!("{prefix}vkd3d-proton.cache.write");
+            let cache = format!("{prefix}vkd3d-proton.cache");
+            fs::write(manifest.base_root.join(&diagnostic), b"diagnostic").unwrap();
+            fs::write(manifest.base_root.join(&staging), b"cache data").unwrap();
+            fs::rename(
+                manifest.base_root.join(&staging),
+                manifest.base_root.join(&cache),
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read(manifest.base_root.join(&cache)).unwrap(),
+                b"cache data"
+            );
+            assert_eq!(
+                fs::read(manifest.output_root.join(&diagnostic)).unwrap(),
+                b"diagnostic"
+            );
+            assert_eq!(
+                fs::read(manifest.output_root.join(&cache)).unwrap(),
+                b"cache data"
+            );
+        }
+        if let Ok(bytes) = fs::read(temp.path().join("failures.json")) {
+            let report: lgm_core::diagnostics::FailureReport =
+                serde_json::from_slice(&bytes).unwrap();
+            assert!(report.failures.is_empty());
+            assert_eq!(report.dropped, 0);
+        }
+        assert!(fs::write(manifest.base_root.join("arbitrary.txt"), b"denied").is_err());
+        assert!(
+            fs::write(
+                manifest.base_root.join("bin/x64/Cyberpunk2077.exe"),
+                b"denied"
+            )
+            .is_err()
+        );
+        drop(session);
+        for prefix in ["", "bin/x64/"] {
+            for name in [
+                "Cyberpunk2077.exe-20261014-121001-320-324.txt",
+                "vkd3d-proton.cache.write",
+                "vkd3d-proton.cache",
+            ] {
+                assert!(!manifest.base_root.join(format!("{prefix}{name}")).exists());
+            }
+        }
+        assert_eq!(
+            fs::read(manifest.base_root.join("untouched.bin")).unwrap(),
+            b"untouched-base"
+        );
+        assert!(!manifest.base_root.join("arbitrary.txt").exists());
+        assert!(
+            !manifest
+                .base_root
+                .join("bin/x64/Cyberpunk2077.exe")
+                .exists()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a usable /dev/fuse"]
     fn live_framework_config_policy_logs_and_preserves_base() {
         let (temp, mut manifest) = fixture();
         let rules = ["", ".tmp", ".bak"]

@@ -1,11 +1,14 @@
 pub mod archive;
 pub mod baseline;
+pub mod desktop_settings;
 pub mod diagnostics;
+pub mod game_library;
 pub mod output;
 pub mod paths;
 pub mod policy;
 pub mod projection;
 pub mod redmod;
+pub mod retained;
 pub mod session_report;
 pub mod state;
 pub mod steam;

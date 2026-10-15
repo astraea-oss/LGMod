@@ -35,6 +35,8 @@ use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status, transport::Server};
 
 mod database;
+mod nexus;
+mod source_operation;
 
 use database::Database;
 use uuid::Uuid;
@@ -151,12 +153,14 @@ impl Lgmd for DaemonService {
         let paths = self.paths.clone();
         let database = self.database.clone();
         let stored = tokio::task::spawn_blocking(move || {
-            import_archive_inner(
+            import_archive_inner_with_progress(
                 &paths,
                 &database,
                 &PathBuf::from(request.path),
                 &request.expected_sha256,
                 &name,
+                &archive_mappings(request.mappings),
+                |_, _, _| Ok(()),
             )
         })
         .await
@@ -190,6 +194,7 @@ impl Lgmd for DaemonService {
                 &PathBuf::from(request.path),
                 &request.expected_sha256,
                 &name,
+                &archive_mappings(request.mappings),
                 |completed, total, message| {
                     if database.operation_cancel_requested(&operation_id)? {
                         bail!("operation cancelled");
@@ -236,6 +241,7 @@ impl Lgmd for DaemonService {
             .map_err(|error| Status::internal(format!("read mod: {error}")))?
             .ok_or_else(|| Status::not_found("mod does not exist"))?;
         Ok(Response::new(GetModReply {
+            nexus: details.nexus.map(nexus_source_message),
             r#mod: Some(stored_mod_message(details.r#mod)),
             files: details
                 .files
@@ -256,6 +262,101 @@ impl Lgmd for DaemonService {
                 imported_at: source.imported_at,
             }),
         }))
+    }
+
+    async fn identify_mod_source(
+        &self,
+        request: Request<lgm_proto::daemon::IdentifyModSourceRequest>,
+    ) -> Result<Response<lgm_proto::daemon::NexusSource>, Status> {
+        let request = request.into_inner();
+        let _permit = nexus::LOOKUP_LOCK
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("another Nexus lookup is in progress"))?;
+        let (version_id, sha256, format) = self
+            .database
+            .archive_identity(&request.mod_id)
+            .map_err(|e| Status::not_found(e.to_string()))?;
+        let previous = self
+            .database
+            .get_mod(&request.mod_id)
+            .map_err(|e| Status::internal(e.to_string()))?
+            .and_then(|details| details.nexus);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if let Some(source) = previous.as_ref() {
+            let age = now.saturating_sub(source.checked_at);
+            if age < 60 || (!request.refresh && age < 24 * 60 * 60) {
+                return Ok(Response::new(nexus_source_message(source.clone())));
+            }
+        }
+        let root = self.paths.archives_dir.clone();
+        nexus::reserve_lookup(now).map_err(|e| Status::resource_exhausted(e.to_string()))?;
+        let hash = sha256.clone();
+        let md5 = tokio::task::spawn_blocking(move || nexus::archive_md5(&root, &hash, &format))
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        let candidates = nexus::lookup(&md5)
+            .await
+            .map_err(|e| Status::unavailable(e.to_string()))?;
+        let selected_file_id = nexus::selected_match(previous.as_ref(), &candidates);
+        let source = nexus::Source {
+            md5,
+            checked_at: now,
+            selected_file_id,
+            candidates,
+        };
+        self.database
+            .save_nexus_source(&request.mod_id, &version_id, &sha256, &source)
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        Ok(Response::new(nexus_source_message(source)))
+    }
+
+    async fn start_identify_sources(
+        &self,
+        request: Request<lgm_proto::daemon::IdentifySourcesRequest>,
+    ) -> Result<Response<Operation>, Status> {
+        let request = request.into_inner();
+        if request.game_app_id != lgm_core::steam::CYBERPUNK_APP_ID {
+            return Err(Status::invalid_argument("unsupported game"));
+        }
+        let permit = nexus::LOOKUP_LOCK
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("another Nexus lookup is in progress"))?;
+        let id = Uuid::new_v4().to_string();
+        let operation = self
+            .database
+            .create_operation(&id, "identify_sources", &request.game_app_id)
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        let paths = self.paths.clone();
+        let database = self.database.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(error) =
+                source_operation::run(paths, database.clone(), &id, request.refresh).await
+            {
+                let cancelled = database.operation_cancel_requested(&id).unwrap_or(false);
+                let _ = database.fail_operation(&id, &error.to_string(), cancelled);
+            }
+        });
+        Ok(Response::new(stored_operation_message(operation)))
+    }
+
+    async fn select_mod_source(
+        &self,
+        request: Request<lgm_proto::daemon::SelectModSourceRequest>,
+    ) -> Result<Response<lgm_proto::daemon::NexusSource>, Status> {
+        let _permit = nexus::LOOKUP_LOCK
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("another Nexus lookup is in progress"))?;
+        let request = request.into_inner();
+        let source = self
+            .database
+            .select_nexus_source(&request.mod_id, request.file_id)
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        Ok(Response::new(nexus_source_message(source)))
     }
 
     async fn rename_mod(
@@ -839,16 +940,7 @@ fn settings_status_inner(
                 .iter()
                 .filter(|rule| &rule.owner == owner && rule.category == "settings")
                 .collect::<Vec<_>>();
-            let compatible = snapshot.policy.version == policy.version
-                && snapshot.policy.game_build == policy.game_build
-                && snapshot.policy.baseline == policy.baseline
-                && rules.iter().all(|rule| {
-                    snapshot.policy.rules.iter().any(|previous| {
-                        previous.id == rule.id
-                            && previous.owner == rule.owner
-                            && previous.compatibility == rule.compatibility
-                    })
-                });
+            let compatible = lgm_core::state::settings_compatible(&snapshot, &policy, owner);
             let (state, reason) = if rules.is_empty() {
                 (
                     "disabled",
@@ -1880,6 +1972,19 @@ fn validate_mod_name(value: &str) -> Result<String, String> {
     Ok(name.to_owned())
 }
 
+fn archive_mappings(
+    values: Vec<lgm_proto::daemon::ArchiveMapping>,
+) -> Vec<lgm_core::archive::ArchiveMapping> {
+    values
+        .into_iter()
+        .map(|value| lgm_core::archive::ArchiveMapping {
+            source_path: value.source_path,
+            destination: value.destination,
+        })
+        .collect()
+}
+
+#[cfg(test)]
 fn import_archive_inner(
     paths: &AppPaths,
     database: &Database,
@@ -1893,6 +1998,7 @@ fn import_archive_inner(
         archive,
         expected_sha256,
         name,
+        &[],
         |_, _, _| Ok(()),
     )
 }
@@ -1903,6 +2009,7 @@ fn import_archive_inner_with_progress(
     archive: &Path,
     expected_sha256: &str,
     name: &str,
+    mappings: &[lgm_core::archive::ArchiveMapping],
     mut progress: impl FnMut(u64, u64, &str) -> Result<()>,
 ) -> Result<database::StoredMod> {
     let mod_id = Uuid::new_v4().to_string();
@@ -1913,10 +2020,11 @@ fn import_archive_inner_with_progress(
     let result = (|| -> Result<database::StoredMod> {
         progress(0, 0, "Validating archive")?;
         let mut extraction_total = 0_u64;
-        let extracted = lgm_core::archive::extract_archive_with_progress(
+        let extracted = lgm_core::archive::extract_archive_mapped_with_progress(
             archive,
             &staging,
             expected_sha256,
+            mappings,
             |completed, total, message| {
                 extraction_total = total;
                 progress(completed, total, message)
@@ -1951,14 +2059,10 @@ fn import_archive_inner_with_progress(
             &extracted,
         )?;
         registered = true;
-        Ok(database::StoredMod {
-            id: mod_id.clone(),
-            name: name.into(),
-            enabled: true,
-            version_id: version_id.clone(),
-            archive_hash: extracted.sha256,
-            file_count: extracted.files.len() as u32,
-        })
+        Ok(database
+            .get_mod(&mod_id)?
+            .context("imported mod missing")?
+            .r#mod)
     })();
     if result.is_err() && !registered {
         if staging.exists() {
@@ -1990,6 +2094,26 @@ fn cache_archive(paths: &AppPaths, source: &Path, sha256: &str, format: &str) ->
     Ok(())
 }
 
+fn nexus_source_message(source: nexus::Source) -> lgm_proto::daemon::NexusSource {
+    lgm_proto::daemon::NexusSource {
+        md5: source.md5,
+        checked_at: source.checked_at,
+        selected_file_id: source.selected_file_id,
+        candidates: source
+            .candidates
+            .into_iter()
+            .map(|c| lgm_proto::daemon::NexusCandidate {
+                game_domain: c.game_domain,
+                mod_id: c.mod_id,
+                file_id: c.file_id,
+                mod_name: c.mod_name,
+                file_name: c.file_name,
+                version: c.version,
+            })
+            .collect(),
+    }
+}
+
 fn stored_mod_message(value: database::StoredMod) -> Mod {
     Mod {
         id: value.id,
@@ -1998,6 +2122,10 @@ fn stored_mod_message(value: database::StoredMod) -> Mod {
         version_id: value.version_id,
         archive_hash: value.archive_hash,
         file_count: value.file_count,
+        installed_at: value.metadata.installed_at,
+        source_version: value.metadata.source_version,
+        nexus_mod_id: value.metadata.nexus_mod_id,
+        archive_format: value.metadata.archive_format,
     }
 }
 
@@ -2386,6 +2514,46 @@ mod tests {
     use lgm_core::steam::{GameInstallation, GameState};
     use tempfile::TempDir;
     use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[tokio::test]
+    async fn mapped_import_rpc_records_the_reviewed_destination() {
+        let (temp, paths, database, game, _) = recovery_fixture();
+        let archive = temp.path().join("flat.zip");
+        let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+        zip.start_file("flat.archive", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"mapped payload").unwrap();
+        zip.finish().unwrap();
+        let preview = lgm_core::archive::preview_archive(&archive).unwrap();
+        let service = DaemonService {
+            paths: Arc::new(paths),
+            database: Arc::new(database),
+            started_unix_seconds: 0,
+        };
+        let imported = service
+            .import_archive(Request::new(ImportArchiveRequest {
+                path: archive.display().to_string(),
+                expected_sha256: preview.sha256,
+                name: "Mapped fixture".into(),
+                game_app_id: "1091500".into(),
+                mappings: vec![lgm_proto::daemon::ArchiveMapping {
+                    source_path: "flat.archive".into(),
+                    destination: "archive/pc/mod/mapped.archive".into(),
+                }],
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .r#mod
+            .unwrap();
+        let details = service.database.get_mod(&imported.id).unwrap().unwrap();
+        assert_eq!(
+            details.files[0].destination,
+            "archive/pc/mod/mapped.archive"
+        );
+        assert_eq!(fs::read(game.join("original.bin")).unwrap(), b"original");
+        assert!(!game.join("archive").exists());
+    }
 
     #[test]
     #[ignore = "requires /dev/fuse, fusermount3 and a built target/debug/lgmfs; isolated fixture only"]
@@ -3172,10 +3340,14 @@ mod tests {
         fs::write(output.join(layout), b"[Window][CET]\nPos=123,456\n").unwrap();
         let session_dir = paths.sessions_dir.join("healthy");
         fs::create_dir(&session_dir).unwrap();
+        // Existing users have policy-4 snapshots. A disposable-only policy-5
+        // update must preserve both status compatibility and real replay.
+        let mut retained_policy = policy.clone();
+        retained_policy.version = 4;
         lgm_core::state::seal(
             &output,
             &session_dir.join("state.json"),
-            &policy,
+            &retained_policy,
             &std::collections::BTreeSet::from([cet.id.clone()]),
             true,
         )

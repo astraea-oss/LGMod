@@ -38,6 +38,8 @@ impl GameState {
 }
 
 pub fn discover_cyberpunk() -> Result<Option<GameInstallation>> {
+    // Reject malformed explicit configuration instead of silently switching installs.
+    crate::game_library::load(&crate::game_library::config_path()?)?;
     discover_cyberpunk_from_roots(&steam_roots())
 }
 
@@ -72,7 +74,7 @@ pub fn discover_cyberpunk_from_roots(roots: &[PathBuf]) -> Result<Option<GameIns
         } else {
             GameState::Incomplete
         };
-        let runtime = proton_version(library);
+        let runtime = proton_version(library, CYBERPUNK_APP_ID);
         return Ok(Some(GameInstallation {
             app_id,
             name: vdf_value(&manifest, "name").unwrap_or_else(|| "Cyberpunk 2077".into()),
@@ -160,6 +162,11 @@ pub fn steam_roots() -> Vec<PathBuf> {
             home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
         ]);
     }
+    if let Ok(path) = crate::game_library::config_path()
+        && let Ok(games) = crate::game_library::load(&path)
+    {
+        candidates.extend(games.into_iter().map(|game| game.library_path));
+    }
     unique_existing(candidates)
 }
 
@@ -188,7 +195,7 @@ fn unique_existing(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
-fn validate_install_dir(value: &str) -> Result<()> {
+pub(crate) fn validate_install_dir(value: &str) -> Result<()> {
     let path = Path::new(value);
     if path.components().count() != 1
         || !matches!(path.components().next(), Some(Component::Normal(_)))
@@ -198,11 +205,11 @@ fn validate_install_dir(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn proton_version(library: &Path) -> Option<String> {
+pub(crate) fn proton_version(library: &Path, app_id: &str) -> Option<String> {
     let config = fs::read_to_string(
         library
             .join("steamapps/compatdata")
-            .join(CYBERPUNK_APP_ID)
+            .join(app_id)
             .join("config_info"),
     )
     .ok()?;
@@ -213,7 +220,7 @@ fn proton_version(library: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn vdf_value(contents: &str, key: &str) -> Option<String> {
+pub(crate) fn vdf_value(contents: &str, key: &str) -> Option<String> {
     contents.lines().find_map(|line| vdf_line_value(line, key))
 }
 

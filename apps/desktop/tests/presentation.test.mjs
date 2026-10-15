@@ -1,7 +1,74 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { launchBlocker, sessionView, reportView, gameStatus } from "../src/presentation.mjs";
+import { launchBlocker, sessionView, reportView, reportContext, gameStatus, overviewVisibility, sourceCandidates } from "../src/presentation.mjs";
+
+test("a selected Nexus source hides alternatives until its selection is revoked", () => {
+  const candidates = [{fileId: 1}, {fileId: 2}];
+  assert.deepEqual(sourceCandidates({selectedFileId: 2, candidates}), [{fileId: 2}]);
+  assert.deepEqual(sourceCandidates({selectedFileId: 0, candidates}), candidates);
+  assert.deepEqual(sourceCandidates({selectedFileId: 0, candidates: []}), []);
+});
+
+test("native drag hover cannot cover the app or initiate an archive import", () => {
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  assert(!app.includes("dropActive"));
+  assert(!app.includes("drop-overlay"));
+  assert(!css.includes(".drop-overlay"));
+  const listener = app.slice(app.indexOf("onDragDropEvent(event =>"), app.indexOf("}).then(dispose", app.indexOf("onDragDropEvent(event =>")));
+  assert.match(listener, /if \(stopped \|\| event.payload.type !== "drop"\) return;/);
+  assert(listener.indexOf('event.payload.type !== "drop"') < listener.indexOf("const allowed"));
+  assert(listener.includes("paths.length !== 1"));
+  assert(listener.includes("void loadArchive(paths[0])"));
+});
+
+test("game toolbar is compact and has only one library service indicator", () => {
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  const toolbar = app.slice(app.indexOf('<nav className="tab-row"'), app.indexOf('</nav>}', app.indexOf('<nav className="tab-row"')));
+  assert(toolbar.includes('"Output"'));
+  assert(!toolbar.includes("Captured output"));
+  assert(!toolbar.includes("<em"));
+  assert(toolbar.includes('aria-label="Filter mods"'));
+  assert.match(css, /\.tab-row\s*\{[^}]*flex-wrap:\s*nowrap/);
+  assert.match(app, /section === "settings" && <span className=\{`service-light/);
+});
+
+test("overview retains useful information without a miniature mod list", () => {
+  const ready = {sessionPresent: false, importing: false, hasLaunchOptions: true, settingsCount: 4, hasReport: true};
+  assert.deepEqual(overviewVisibility(ready), {session: false, import: false, plan: true, steam: true, settings: true, report: true});
+  assert.equal("mods" in overviewVisibility(ready), false);
+  const active = overviewVisibility({...ready, sessionPresent: true, importing: true});
+  assert.equal(active.session, true);
+  assert.equal(active.import, true);
+  assert.equal(active.steam, false);
+  assert.equal(active.plan, true);
+  const fresh = overviewVisibility({...ready, hasLaunchOptions: false, settingsCount: 0, hasReport: false});
+  assert.equal(fresh.plan, true);
+  assert.equal(fresh.steam, false);
+  assert.equal(fresh.settings, false);
+  assert.equal(fresh.report, false);
+});
+
+test("historical reports show their date and policy without claiming a successful retest", () => {
+  const session = {present: false, reportSavedAt: 1791976201, currentPolicyVersion: 5};
+  const info = reportContext({policy_version: 4}, session);
+  assert.match(info.label, /historical/);
+  assert.match(info.savedAt, /2026/);
+  assert.equal(info.policyLabel, "Report policy 4 · current build policy 5");
+  assert.match(info.note, /older write policy/);
+  assert.match(info.note, /not a retest/);
+  assert.doesNotMatch(reportContext({policy_version: 5}, session).note, /older write policy/);
+  assert.doesNotMatch(reportContext({policy_version: 6}, session).note, /older write policy/);
+  const live = reportContext({policy_version: 4}, {...session, present: true});
+  assert.equal(live.label, "Current session");
+  assert.match(live.note, /Live session/);
+  const missing = reportContext({}, {present: false, reportSavedAt: 0});
+  assert.equal(missing.savedAt, "Report date unavailable");
+  assert.equal(missing.policyLabel, "Report policy unknown · current build policy unknown");
+  assert.equal(reportContext({}, {present: false, reportSavedAt: Infinity}).savedAt, "Report date unavailable");
+});
 test("secondary theme text has readable contrast on every base surface", () => {
   const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
   const color = name => css.match(new RegExp(`--${name}: (#[a-f0-9]{6});`))[1];

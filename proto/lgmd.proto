@@ -11,6 +11,9 @@ service Lgmd {
   rpc StartImport(ImportArchiveRequest) returns (Operation);
   rpc ListMods(ListModsRequest) returns (ListModsReply);
   rpc GetMod(GetModRequest) returns (GetModReply);
+  rpc IdentifyModSource(IdentifyModSourceRequest) returns (NexusSource);
+  rpc StartIdentifySources(IdentifySourcesRequest) returns (Operation);
+  rpc SelectModSource(SelectModSourceRequest) returns (NexusSource);
   rpc RenameMod(RenameModRequest) returns (Mod);
   rpc RemoveMod(RemoveModRequest) returns (Mod);
   rpc SetModEnabled(SetModEnabledRequest) returns (SetModEnabledReply);
@@ -121,6 +124,12 @@ message ImportArchiveRequest {
   string expected_sha256 = 2;
   string name = 3;
   string game_app_id = 4;
+  repeated ArchiveMapping mappings = 5;
+}
+
+message ArchiveMapping {
+  string source_path = 1;
+  string destination = 2;
 }
 
 message ImportArchiveReply {
@@ -151,6 +160,25 @@ message GetModReply {
   Mod mod = 1;
   repeated ModFile files = 2;
   ImportSource source = 3;
+  NexusSource nexus = 4;
+}
+
+message IdentifyModSourceRequest { string mod_id = 1; bool refresh = 2; }
+message IdentifySourcesRequest { string game_app_id = 1; bool refresh = 2; }
+message SelectModSourceRequest { string mod_id = 1; uint64 file_id = 2; }
+message NexusSource {
+  string md5 = 1;
+  uint64 checked_at = 2;
+  uint64 selected_file_id = 3;
+  repeated NexusCandidate candidates = 4;
+}
+message NexusCandidate {
+  string game_domain = 1;
+  uint64 mod_id = 2;
+  uint64 file_id = 3;
+  string mod_name = 4;
+  string file_name = 5;
+  string version = 6;
 }
 
 message ImportSource {
@@ -207,6 +235,10 @@ message Mod {
   string version_id = 4;
   string archive_hash = 5;
   uint32 file_count = 6;
+  uint64 installed_at = 7;
+  string source_version = 8;
+  uint64 nexus_mod_id = 9;
+  string archive_format = 10;
 }
 
 message SetModEnabledRequest {
