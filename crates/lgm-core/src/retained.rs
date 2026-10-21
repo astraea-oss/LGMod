@@ -85,7 +85,23 @@ fn read_manifest(paths: &AppPaths, id: &str) -> Result<StateSnapshot> {
 }
 
 pub fn inventory(paths: &AppPaths) -> Result<Vec<RetainedSession>> {
+    inventory_scoped(paths, None)
+}
+
+pub fn inventory_for_sessions(paths: &AppPaths, ids: &[String]) -> Result<Vec<RetainedSession>> {
+    inventory_scoped(paths, Some(ids))
+}
+
+fn inventory_scoped(paths: &AppPaths, ids: Option<&[String]>) -> Result<Vec<RetainedSession>> {
     let mut sessions = fs::read_dir(&paths.sessions_dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    if let Some(ids) = ids {
+        sessions.retain(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|id| ids.iter().any(|allowed| allowed == id))
+        });
+    }
     sessions
         .sort_by_key(|entry| std::cmp::Reverse(entry.metadata().and_then(|m| m.modified()).ok()));
     let mut result = Vec::new();
@@ -269,6 +285,10 @@ mod tests {
         };
         write_atomic(&directory.join("state.json"), &state).unwrap();
         let report = SessionReport {
+            crash: None,
+            graceful_shutdown: false,
+            exit_status: None,
+            worker_attempts: vec![],
             session_id: id.into(),
             generation_id: "test".into(),
             game_started: false,
@@ -284,6 +304,24 @@ mod tests {
             redmod: None,
         };
         write_atomic(&directory.join("report.json"), &report).unwrap();
+    }
+
+    #[test]
+    fn scoped_inventory_never_reads_foreign_session_manifests() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = paths(temp.path());
+        seal_fixture(&paths, "owned");
+        seal_fixture(&paths, "foreign");
+        fs::write(
+            paths.sessions_dir.join("foreign/state.json"),
+            b"invalid private manifest",
+        )
+        .unwrap();
+        let inventory = inventory_for_sessions(&paths, &["owned".into()]).unwrap();
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].id, "owned");
+        assert!(inventory[0].sealed && inventory[0].error.is_none());
+        assert!(inventory_for_sessions(&paths, &[]).unwrap().is_empty());
     }
 
     #[test]

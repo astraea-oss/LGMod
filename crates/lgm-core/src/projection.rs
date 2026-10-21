@@ -183,9 +183,24 @@ impl ProjectionGeneration {
     }
 
     pub fn verify_sources_beneath(&self, store_root: &Path) -> Result<()> {
+        self.verify_sources_beneath_with_progress(store_root, |_, _, _| Ok(()))
+    }
+
+    pub fn verify_sources_beneath_with_progress(
+        &self,
+        store_root: &Path,
+        mut progress: impl FnMut(u64, u64, &str) -> Result<()>,
+    ) -> Result<()> {
         let store_root = store_root
             .canonicalize()
             .context("resolve immutable store root")?;
+        let total = self.entries.iter().try_fold(0_u64, |total, entry| {
+            total
+                .checked_add(entry.size)
+                .context("mod verification size overflow")
+        })?;
+        let mut completed = 0_u64;
+        progress(0, total, "")?;
         for entry in &self.entries {
             let relative = entry.source.strip_prefix(&store_root).with_context(|| {
                 format!(
@@ -207,15 +222,21 @@ impl ProjectionGeneration {
             if !metadata.is_file() || metadata.len() != entry.size {
                 bail!("stored source metadata changed: {}", entry.source.display());
             }
-            if hash_file(&entry.source)? != entry.content_sha256 {
+            progress(completed, total, &entry.destination)?;
+            if crate::baseline::hash_file_with_progress(&entry.source, |bytes| {
+                progress(completed.saturating_add(bytes), total, &entry.destination)
+            })? != entry.content_sha256
+            {
                 bail!("stored source hash changed: {}", entry.source.display());
             }
+            completed = completed.saturating_add(entry.size);
         }
+        progress(completed, total, "")?;
         Ok(())
     }
 }
 
-fn validate_destination(value: &str) -> Result<()> {
+pub fn validate_destination(value: &str) -> Result<()> {
     let path = Path::new(value);
     if value.is_empty() || path.is_absolute() {
         bail!("invalid projection destination: {value}");
@@ -232,6 +253,65 @@ fn validate_destination(value: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn source_verification_reports_chunk_progress_and_still_rejects_tampering() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("mod.archive");
+        let bytes = vec![7_u8; 3 * 1024 * 1024];
+        fs::write(&source, &bytes).unwrap();
+        let generation = ProjectionGeneration {
+            version: VERSION,
+            id: "fixture".into(),
+            game_app_id: "1091500".into(),
+            game_build_id: "42".into(),
+            base_root: temp.path().into(),
+            baseline_id: "baseline".into(),
+            baseline_identity_sha256: "a".repeat(64),
+            redmod_order: vec![],
+            entries: vec![ProjectionGenerationEntry {
+                destination: "archive/pc/mod/mod.archive".into(),
+                source: source.clone(),
+                mod_id: "mod".into(),
+                mod_name: "Mod".into(),
+                content_sha256: format!("{:x}", Sha256::digest(&bytes)),
+                size: bytes.len() as u64,
+            }],
+        };
+        let mut samples = Vec::new();
+        generation
+            .verify_sources_beneath_with_progress(temp.path(), |completed, total, _| {
+                samples.push((completed, total));
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            samples
+                .iter()
+                .any(|(completed, total)| *completed > 0 && completed < total)
+        );
+        assert!(samples.windows(2).all(|p| p[0].0 <= p[1].0));
+        assert_eq!(
+            samples.last(),
+            Some(&(bytes.len() as u64, bytes.len() as u64))
+        );
+        assert!(
+            generation
+                .verify_sources_beneath_with_progress(temp.path(), |_, _, _| bail!(
+                    "cancel verification"
+                ))
+                .unwrap_err()
+                .to_string()
+                .contains("cancel")
+        );
+        fs::write(&source, vec![8_u8; bytes.len()]).unwrap();
+        assert!(
+            generation
+                .verify_sources_beneath(temp.path())
+                .unwrap_err()
+                .to_string()
+                .contains("hash changed")
+        );
+    }
     use tempfile::TempDir;
 
     #[test]

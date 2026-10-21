@@ -1,0 +1,364 @@
+//! Frozen native Prism session contract shared by daemon and independent worker.
+use crate::{baseline::ObservedBaseline, prism::PrismInstance};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileProjection {
+    pub destination: PathBuf,
+    pub source: Option<PathBuf>,
+    pub sha256: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RootProjection {
+    pub root: PathBuf,
+    pub baseline: ObservedBaseline,
+    pub files: Vec<FileProjection>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Plan {
+    pub session_id: String,
+    pub token: String,
+    pub instance: PrismInstance,
+    pub metadata_sha256: String,
+    pub roots: Vec<RootProjection>,
+    pub store_root: PathBuf,
+    pub reservation_dir: PathBuf,
+    pub session_dir: PathBuf,
+    pub prism_executable: PathBuf,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Process {
+    pub pid: u32,
+    pub start_ticks: u64,
+    pub boot_id: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    pub id: String,
+    pub state: String,
+    pub detail: String,
+    pub worker: Option<Process>,
+    pub launcher: Option<Process>,
+    pub game: Option<Process>,
+    pub visibility_confirmed: bool,
+    #[serde(default)]
+    pub launch_requested: bool,
+    pub updated_at: u64,
+    pub exit_code: Option<i32>,
+    pub plan_sha256: String,
+}
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+pub fn process(pid: u32) -> Result<Process> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let tail = stat.rsplit_once(") ").context("Invalid process stat")?.1;
+    Ok(Process {
+        pid,
+        start_ticks: tail
+            .split_whitespace()
+            .nth(19)
+            .context("Missing process start time")?
+            .parse()?,
+        boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+            .trim()
+            .into(),
+    })
+}
+pub fn alive(expected: &Process) -> bool {
+    if !process(expected.pid).is_ok_and(|p| p == *expected) {
+        return false;
+    }
+    // A zombie leader can still have live threads: wait for every thread.
+    let Ok(tasks) = fs::read_dir(format!("/proc/{}/task", expected.pid)) else {
+        return true;
+    };
+    tasks.filter_map(Result::ok).any(|task| {
+        fs::read_to_string(task.path().join("stat"))
+            .ok()
+            .and_then(|s| s.rsplit_once(") ").map(|(_, s)| !s.starts_with(['Z', 'X'])))
+            .unwrap_or(true)
+    })
+}
+pub fn java_processes(game_directory: &Path) -> Result<Vec<Process>> {
+    let target = game_directory.canonicalize()?;
+    let mut result = Vec::new();
+    for entry in fs::read_dir("/proc")?.filter_map(Result::ok) {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.uid() != unsafe { libc::geteuid() } {
+            continue;
+        }
+        let exe = match fs::read_link(entry.path().join("exe")) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        if !exe.file_name().is_some_and(|n| n == "java" || n == "javaw") {
+            continue;
+        }
+        let command = fs::read(entry.path().join("cmdline"))
+            .context("Cannot inspect a Java process; close it before continuing")?;
+        let args = command
+            .split(|b| *b == 0)
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect::<Vec<_>>();
+        let argument = args
+            .windows(2)
+            .find_map(|p| (p[0] == "--gameDir").then_some(p[1].as_str()))
+            .or_else(|| args.iter().find_map(|s| s.strip_prefix("--gameDir=")));
+        let directory = argument
+            .map(PathBuf::from)
+            .or_else(|| fs::read_link(entry.path().join("cwd")).ok());
+        if directory.and_then(|p| p.canonicalize().ok()).as_ref() == Some(&target) {
+            let p = process(pid)?;
+            if alive(&p) {
+                result.push(p);
+            }
+        }
+    }
+    Ok(result)
+}
+pub fn metadata_hash(instance: &PrismInstance) -> Result<String> {
+    // Prism updates playtime/last-launch/runtime bookkeeping in instance.cfg
+    // during a normal launch. Freeze integration identity and requested loader
+    // metadata, not the unrelated launcher-owned bookkeeping bytes.
+    let current = crate::prism::read_instance(&instance.instance_directory, &instance.instance_id)?;
+    metadata_fingerprint(&current)
+}
+fn metadata_fingerprint(current: &PrismInstance) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(&(
+        &current.game_id,
+        &current.instance_directory,
+        &current.game_directory,
+        &current.minecraft_version,
+        &current.loader,
+        &current.java_override,
+        &current.uuid,
+        &current.warnings,
+    ))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+impl Plan {
+    pub fn verify_metadata(&self) -> Result<()> {
+        let current = crate::prism::read_instance(
+            &self.instance.instance_directory,
+            &self.instance.instance_id,
+        )
+        .context("Cannot read Prism instance metadata")?;
+        if metadata_fingerprint(&current)? == self.metadata_sha256 {
+            return Ok(());
+        }
+        let expected = &self.instance;
+        let mut changes = Vec::new();
+        if current.game_id != expected.game_id || current.uuid != expected.uuid {
+            changes.push("instance identity".to_owned());
+        }
+        if current.instance_directory != expected.instance_directory
+            || current.game_directory != expected.game_directory
+        {
+            changes.push("instance/game directory".to_owned());
+        }
+        if current.minecraft_version != expected.minecraft_version {
+            changes.push(format!(
+                "Minecraft version ({} → {})",
+                expected.minecraft_version, current.minecraft_version
+            ));
+        }
+        if current.loader != expected.loader {
+            changes.push("mod loader or loader version".to_owned());
+        }
+        if current.java_override != expected.java_override {
+            changes.push("manual Java override".to_owned());
+        }
+        if current.warnings != expected.warnings {
+            changes.push("instance metadata warnings".to_owned());
+        }
+        if changes.is_empty() {
+            changes.push("frozen metadata fingerprint".to_owned());
+        }
+        bail!("Prism instance metadata changed: {}", changes.join(", "));
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let id: crate::game_id::GameId = self.instance.game_id.as_str().parse()?;
+        if id.platform() != "prism"
+            || id.local_id() != self.instance.instance_id
+            || self.session_id.is_empty()
+            || self.token.is_empty()
+        {
+            bail!("Invalid Prism session identity");
+        }
+        let game = self
+            .instance
+            .game_directory
+            .as_ref()
+            .context("Missing game directory")?
+            .canonicalize()?;
+        let store = self.store_root.canonicalize()?;
+        self.verify_metadata()
+            .context("Prepare this instance again")?;
+        if self.roots.is_empty() {
+            bail!("Session has no projection roots");
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for root in &self.roots {
+            if !["mods", "resourcepacks", "shaderpacks"]
+                .iter()
+                .any(|name| root.root == game.join(name))
+                || !seen.insert(&root.root)
+            {
+                bail!("Unapproved or duplicate Minecraft projection root");
+            }
+            if root.root.symlink_metadata()?.file_type().is_symlink() {
+                bail!("Projection root is a symlink");
+            }
+            if root.baseline.root != root.root || !root.baseline.verify()?.is_clean() {
+                bail!("Underlying instance files changed; prepare again");
+            }
+            let mut destinations = std::collections::BTreeSet::new();
+            for file in &root.files {
+                crate::projection::validate_destination(
+                    file.destination.to_str().context("Non-UTF8 destination")?,
+                )?;
+                if file.destination.components().count() != 1
+                    || !destinations.insert(&file.destination)
+                {
+                    bail!("Invalid or duplicate pack destination");
+                }
+                if let Some(source) = &file.source {
+                    if !source.starts_with(&store)
+                        || source.canonicalize()? != *source
+                        || source.symlink_metadata()?.file_type().is_symlink()
+                    {
+                        bail!("Source escapes immutable store");
+                    }
+                    if crate::baseline::hash_file(source)? != file.sha256 {
+                        bail!("Stored payload changed");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> (tempfile::TempDir, Plan) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("example");
+        fs::create_dir_all(root.join("minecraft")).unwrap();
+        fs::write(root.join("instance.cfg"), "[General]\nname=Example\n").unwrap();
+        fs::write(root.join("mmc-pack.json"), br#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.21.1"},{"uid":"net.neoforged","version":"21.1.231"}]}"#).unwrap();
+        let instance = crate::prism::discover(temp.path())
+            .unwrap()
+            .instances
+            .remove(0);
+        let plan = Plan {
+            session_id: "fixture".into(),
+            token: "fixture".into(),
+            metadata_sha256: metadata_hash(&instance).unwrap(),
+            instance,
+            roots: vec![],
+            store_root: temp.path().join("store"),
+            reservation_dir: temp.path().join("reservations"),
+            session_dir: temp.path().join("session"),
+            prism_executable: "/fixture/prism".into(),
+        };
+        (temp, plan)
+    }
+    #[test]
+    fn automatic_java_selection_and_cached_runtime_updates_keep_the_plan_valid() {
+        let (_temp, plan) = fixture();
+        let cfg = plan.instance.instance_directory.join("instance.cfg");
+        for java in [
+            "/prism/java/runtime-delta/bin/java",
+            "/prism/java/updated-runtime/bin/java",
+        ] {
+            fs::write(&cfg, format!("[General]\nname=Example\nOverrideJavaLocation=true\nJavaPath={java}\nAutomaticJava=true\nJavaVersion=21.0.7\nJavaSignature=cache\nlastLaunchTime=1792535226572\n")).unwrap();
+            plan.verify_metadata().unwrap();
+            assert_eq!(metadata_hash(&plan.instance).unwrap(), plan.metadata_sha256);
+        }
+    }
+    #[test]
+    fn genuine_changes_report_the_actual_fields_without_guessing_loader_failure() {
+        let (_temp, mut plan) = fixture();
+        let cfg = plan.instance.instance_directory.join("instance.cfg");
+        fs::write(
+            &cfg,
+            "[General]\nOverrideJavaLocation=true\nJavaPath=/manual/java\nAutomaticJava=false\n",
+        )
+        .unwrap();
+        let message = plan.verify_metadata().unwrap_err().to_string();
+        assert!(message.contains("manual Java override"));
+        assert!(!message.contains("loader"));
+        plan.instance = crate::prism::discover(plan.instance.instance_directory.parent().unwrap())
+            .unwrap()
+            .instances
+            .remove(0);
+        plan.metadata_sha256 = metadata_hash(&plan.instance).unwrap();
+        fs::write(
+            &cfg,
+            "[General]\nOverrideJavaLocation=true\nJavaPath=/different/java\nAutomaticJava=false\n",
+        )
+        .unwrap();
+        assert!(
+            plan.verify_metadata()
+                .unwrap_err()
+                .to_string()
+                .contains("manual Java override")
+        );
+        fs::write(
+            &cfg,
+            "[General]\nOverrideJavaLocation=true\nJavaPath=/manual/java\nAutomaticJava=false\n",
+        )
+        .unwrap();
+        fs::write(plan.instance.instance_directory.join("mmc-pack.json"), br#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.21.2"},{"uid":"net.neoforged","version":"21.1.232"}]}"#).unwrap();
+        let message = plan.verify_metadata().unwrap_err().to_string();
+        assert!(message.contains("Minecraft version (1.21.1 → 1.21.2)"));
+        assert!(message.contains("mod loader or loader version"));
+        assert!(!message.contains("Java"));
+    }
+    #[test]
+    fn prism_playtime_updates_do_not_invalidate_loader_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let instance = temp.path().join("example");
+        fs::create_dir_all(instance.join("minecraft")).unwrap();
+        fs::write(instance.join("instance.cfg"), "[General]\nname=Example\n").unwrap();
+        fs::write(
+            instance.join("mmc-pack.json"),
+            br#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.21.1"}]}"#,
+        )
+        .unwrap();
+        let instance = crate::prism::discover(temp.path())
+            .unwrap()
+            .instances
+            .remove(0);
+        let hash = metadata_hash(&instance).unwrap();
+        fs::write(instance.instance_directory.join("instance.cfg"),"[General]\nname=Renamed\nlastLaunchTime=123456\ntotalTimePlayed=999\nJavaPath=/cached/java\nOverrideJavaLocation=false\n").unwrap();
+        assert_eq!(metadata_hash(&instance).unwrap(), hash);
+        fs::write(
+            instance.instance_directory.join("mmc-pack.json"),
+            br#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.21.2"}]}"#,
+        )
+        .unwrap();
+        assert_ne!(metadata_hash(&instance).unwrap(), hash);
+    }
+}

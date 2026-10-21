@@ -2,10 +2,18 @@ syntax = "proto3";
 
 package lgmod.daemon.v1;
 
+// API 17 adds the isolated Minecraft workspace endpoint.
+// All app_id/game_app_id/game_id ownership fields use canonical
+// steam:<appid> or prism:<instance-folder> values. Bare numeric Steam IDs are
+// not valid request identities. Historical field names retain their wire tags.
+
 service Lgmd {
   rpc Ping(PingRequest) returns (PingReply);
   rpc GetStatus(StatusRequest) returns (StatusReply);
   rpc ListGames(ListGamesRequest) returns (ListGamesReply);
+  rpc ListPrismInstances(ListPrismInstancesRequest) returns (ListPrismInstancesReply);
+  rpc MinecraftWorkspace(MinecraftWorkspaceRequest) returns (MinecraftWorkspaceReply);
+  rpc ListGameSessions(SessionRequest) returns (GameSessionsReply);
   rpc PreviewArchive(PreviewArchiveRequest) returns (ArchivePreviewReply);
   rpc ImportArchive(ImportArchiveRequest) returns (ImportArchiveReply);
   rpc StartImport(ImportArchiveRequest) returns (Operation);
@@ -17,6 +25,11 @@ service Lgmd {
   rpc RenameMod(RenameModRequest) returns (Mod);
   rpc RemoveMod(RemoveModRequest) returns (Mod);
   rpc SetModEnabled(SetModEnabledRequest) returns (SetModEnabledReply);
+  rpc SetAllModsEnabled(SetAllModsEnabledRequest) returns (ListModsReply);
+  rpc ListModConfigurations(ListModsRequest) returns (ModConfigurations);
+  rpc SaveModConfiguration(SaveModConfigurationRequest) returns (ModConfiguration);
+  rpc ApplyModConfiguration(ModConfigurationRequest) returns (ListModsReply);
+  rpc DeleteModConfiguration(ModConfigurationRequest) returns (ModConfigurations);
   rpc ListConflicts(ListConflictsRequest) returns (ListConflictsReply);
   rpc SetConflictWinner(SetConflictWinnerRequest) returns (SetConflictWinnerReply);
   rpc Prepare(PrepareRequest) returns (PrepareReply);
@@ -35,7 +48,29 @@ service Lgmd {
   rpc GetSettingsStatus(SessionRequest) returns (SettingsStatus);
   rpc ResetSettings(ResetSettingsRequest) returns (SettingsStatus);
 }
+
+// Instance-scoped actions: inspect, import, enable, remove, save_configuration,
+// apply_configuration, delete_configuration, refresh_versions, prepare, launch, recover.
+// Response uses the versioned shared Minecraft DTO serialized as JSON; paths,
+// ownership and all mutations are validated exclusively by the daemon.
+message MinecraftWorkspaceRequest {
+  string game_id = 1;
+  string instances_directory = 2;
+  string action = 3;
+  string path = 4;
+  string mod_id = 5;
+  bool enabled = 6;
+  string name = 7;
+  string payload_kind = 8;
+  bool override_warnings = 9;
+}
+message MinecraftWorkspaceReply { string workspace_json = 1; }
 message ResetSettingsRequest { string game_app_id = 1; string owner = 2; }
+message SetAllModsEnabledRequest { string game_app_id = 1; bool enabled = 2; }
+message SaveModConfigurationRequest { string game_app_id = 1; string name = 2; }
+message ModConfigurationRequest { string game_app_id = 1; string configuration_id = 2; }
+message ModConfiguration { string id = 1; string name = 2; uint64 created_at = 3; uint32 mod_count = 4; uint32 enabled_count = 5; }
+message ModConfigurations { repeated ModConfiguration configurations = 1; }
 message SettingsStatus { repeated SettingsDecision decisions = 1; }
 message SettingsDecision { string owner = 1; string name = 2; string state = 3; string reason = 4; }
 
@@ -83,7 +118,33 @@ message ListGamesReply {
   repeated Game games = 1;
 }
 
+// Discovery-only records. Never reuse Steam app IDs or CP77 mutation requests.
+message ListPrismInstancesRequest { string instances_directory = 1; }
+message ListPrismInstancesReply {
+  string instances_directory = 1;
+  repeated PrismInstance instances = 2;
+  repeated PrismDiscoveryIssue issues = 3;
+}
+message PrismInstance {
+  string game_id = 1;
+  string instance_id = 2;
+  string name = 3;
+  string instance_directory = 4;
+  string game_directory = 5;
+  string minecraft_version = 6;
+  string loader = 7;
+  string loader_version = 8;
+  string java_override = 9;
+  repeated string warnings = 10;
+  bool can_import = 11;
+  bool can_launch = 12;
+  // Unix seconds from Prism's persisted Minecraft start time; zero is unknown.
+  uint64 last_played = 13;
+}
+message PrismDiscoveryIssue { string instance_id = 1; string detail = 2; }
+
 message Game {
+  // Canonical namespaced GameId. The historic field name is retained.
   string app_id = 1;
   string name = 2;
   string platform = 3;
@@ -91,10 +152,26 @@ message Game {
   string build_id = 5;
   string runtime = 6;
   string state = 7;
+  GameCapabilities capabilities = 8;
+}
+
+message GameCapabilities {
+  string family = 1;
+  string launch_mode = 2;
+  bool can_import = 3;
+  bool can_manage_mods = 4;
+  bool can_prepare = 5;
+  bool can_activate = 6;
+  bool can_launch = 7;
+  bool can_settings = 8;
+  bool can_conflicts = 9;
+  bool can_nexus = 10;
+  bool can_load_order = 11;
 }
 
 message PreviewArchiveRequest {
   string path = 1;
+  string game_id = 2;
 }
 
 message ArchivePreviewReply {
@@ -192,6 +269,7 @@ message ImportSource {
 message SessionRequest {
   string game_app_id = 1;
 }
+message GameSessionsReply { repeated string session_ids = 1; }
 
 message ActivateRequest {
   string game_app_id = 1;
@@ -239,6 +317,7 @@ message Mod {
   string source_version = 8;
   uint64 nexus_mod_id = 9;
   string archive_format = 10;
+  string nexus_category = 11;
 }
 
 message SetModEnabledRequest {

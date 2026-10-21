@@ -1,0 +1,60 @@
+.minecraft-library{min-width:0;min-height:100%;font-size:13px}
+.mc-cover{display:block;width:36px;height:36px;flex:none;border-radius:6px;overflow:hidden}
+.mc-banner{position:relative;display:flex;align-items:center;height:146px;overflow:hidden;padding:24px 30px;border-bottom:1px solid var(--line);background:linear-gradient(90deg,#0b1510,#102219)}
+.mc-landscape{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:50% 56%;pointer-events:none}
+.mc-banner:after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,rgba(6,10,7,.72),transparent 75%),linear-gradient(0deg,var(--bg),transparent 85%);pointer-events:none}
+.mc-banner h1{position:relative;z-index:1;min-width:0;font-size:28px;font-weight:650;line-height:1.2;overflow-wrap:anywhere}
+.mc-toolbar{display:flex;align-items:center;gap:9px;padding:20px 26px 14px;min-width:0;flex-wrap:nowrap}
+.mc-toolbar .search{flex:1;min-width:80px;max-width:360px;height:32px}
+.mc-toolbar .search input{min-width:0;width:100%}
+.mc-toolbar .button{flex:none;white-space:nowrap}
+.mc-toolbar .spacer{flex:.5}
+
+.mc-loader-filter{max-width:130px}
+.mc-filters{display:flex;align-items:center;gap:3px;padding:0 26px 16px;white-space:nowrap;overflow-x:auto}
+.mc-filters>button{padding:4px 10px;border:1px solid transparent;border-radius:7px;background:none;color:var(--muted);font-size:11px;cursor:pointer}
+.mc-filters>button.active{background:var(--green-soft);color:var(--green);border-color:rgba(124,242,154,.15)}
+.mc-group{max-width:120px;padding:4px 7px;border:0;background:transparent;color:var(--muted);font:inherit;font-size:11px}
+.mc-table-wrap{padding:0 18px 16px;min-width:0}
+.mc-table{table-layout:fixed;width:100%;border-collapse:collapse;font-size:12px}
+.mc-table th,.mc-table td{height:61px;padding:0 6px;border-bottom:1px solid var(--line);text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mc-table th{height:34px;color:var(--muted);font-weight:400;font-size:11px;overflow:visible}
+.mc-table th>button{display:flex;align-items:center;gap:5px;max-width:100%;padding:0;border:0;background:none;color:inherit;font:inherit;white-space:nowrap;cursor:pointer}
+.mc-table th[aria-sort="ascending"],.mc-table th[aria-sort="descending"]{color:var(--text)}
+.mc-table tbody tr:nth-child(even){background:rgba(148,202,158,.025)}
+.mc-table tbody tr:hover{background:rgba(124,242,154,.035)}
+.mc-table .mc-pin-column{width:35px}.mc-table .mc-actions-column{width:46px}
+.mc-pin.pinned{color:var(--green)}.mc-pin:not(.pinned){color:var(--dim)}
+.mc-instance{display:flex;align-items:center;gap:10px;padding:0;width:100%;min-width:0;border:0;background:none;text-align:left;color:var(--text);cursor:pointer}
+.mc-instance>span{min-width:0}.mc-instance strong,.mc-instance small{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.mc-instance strong{font-size:12px;font-weight:550}.mc-instance:hover strong{color:var(--green)}.mc-instance small{font-size:10px;color:var(--muted);margin-top:3px}
+.mc-status{display:inline-block;padding:2px 6px;border:1px solid var(--line-strong);border-radius:5px;font-size:10px;color:var(--muted)}
+.mc-status.warning{color:var(--amber);border-color:rgba(240,198,97,.25);background:rgba(240,198,97,.04)}
+.mc-column-options,.mc-row-menu{position:relative;display:inline-block}
+.mc-row-menu summary,.mc-column-options summary{list-style:none;display:grid;place-items:center;width:27px;height:28px;border-radius:6px;cursor:pointer;color:var(--muted)}
+.mc-row-menu summary::-webkit-details-marker,.mc-column-options summary::-webkit-details-marker{display:none}
+.mc-row-menu[open] summary,.mc-column-options[open] summary{background:var(--control);color:var(--text)}
+.mc-row-menu>div,.mc-column-options>div{position:absolute;right:0;top:100%;z-index:12;padding:6px;min-width:170px;border:1px solid var(--line-strong);border-radius:8px;background:var(--panel);box-shadow:0 15px 35px #0009}
+.mc-table td:last-child{overflow:visible}
+.mc-row-menu button,.mc-column-options label{display:flex;align-items:center;gap:8px;width:100%;padding:7px 9px;text-align:left;border:0;border-radius:4px;background:none;font-size:12px;color:var(--text);white-space:nowrap}
+.mc-row-menu button:not(:disabled):hover{background:var(--control);cursor:pointer}.mc-row-menu button:disabled{opacity:.4;cursor:not-allowed}.mc-column-options input{accent-color:var(--green)}
+.mc-table .mc-group-heading td{height:36px;background:var(--bg);padding-top:10px;color:var(--muted);font-size:11px}
+.mc-empty{padding:38px 16px;min-height:130px}.mc-empty .button{margin-top:14px}
+.mc-discovery-source,.mc-discovery-issues{margin:0 26px 18px;font-size:11px;color:var(--muted);overflow-wrap:anywhere}
+.mc-discovery-source summary,.mc-discovery-issues summary{cursor:pointer}.mc-discovery-source code{display:block;padding:10px 0}.mc-discovery-issues{color:var(--amber)}.mc-discovery-issues p{margin:9px 0}
+.mc-error{display:flex;gap:12px;align-items:center;margin:18px 26px;padding:12px 15px;border:1px solid rgba(255,122,122,.25);border-radius:8px;color:var(--red);font-size:12px;overflow-wrap:anywhere}.mc-error>span{flex:1}
+.mc-overview{padding:18px 30px 30px}
+.mc-facts{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:1px;margin:0;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.mc-facts>div{min-width:0;padding:15px 17px;background:var(--panel)}.mc-facts dt{color:var(--muted);font-size:11px;margin-bottom:5px}.mc-facts dd{margin:0;font-size:12px;overflow-wrap:anywhere}
+.mc-warning{margin-bottom:18px;padding:12px 15px;border:1px solid rgba(240,198,97,.25);border-radius:8px;color:var(--amber);font-size:12px}.mc-warning p{margin:4px 0}
+@media(max-width:1000px){.mc-toolbar{padding-left:18px;padding-right:18px;gap:6px}.mc-filters{padding-left:18px;padding-right:18px}.mc-table-wrap{padding-left:10px;padding-right:10px}.mc-banner{padding-left:22px}.mc-instance{gap:7px}.mc-instance .mc-cover{width:30px;height:30px}.mc-loader-filter{max-width:100px}.mc-facts{grid-template-columns:minmax(0,1fr)}}
+.mc-mod-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.mc-workspace-panel{padding:18px 30px 30px}.mc-mod-toolbar{margin-bottom:14px}.mc-workspace-panel input,.mc-workspace-panel select{font:inherit}.mc-mod-table{width:100%;border-collapse:collapse;font-size:12px;table-layout:fixed}.mc-mod-table th,.mc-mod-table td{padding:11px 8px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}.mc-mod-table th{font-size:11px;font-weight:400;color:var(--muted)}.mc-mod-table td strong,.mc-mod-table td small{display:block}.mc-mod-table td small{font-size:10px;color:var(--muted);margin-top:5px}.mc-mod-table input{accent-color:var(--green)}.mc-mod-table th:first-child{width:70px}.mc-session{display:flex;gap:12px;align-items:center;padding:12px 16px;margin:0 26px 18px;border:1px solid var(--line);border-radius:8px;flex-wrap:wrap}.mc-session strong{text-transform:capitalize}.mc-session span{flex:1;min-width:160px;color:var(--muted);font-size:12px}.mc-version-override{display:flex;gap:10px;align-items:center;padding:12px;margin-bottom:16px;border:1px solid var(--line);border-radius:6px;color:var(--amber);font-size:12px}.mc-import-review{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px;margin-bottom:15px;border:1px solid var(--line-strong);border-radius:7px}.mc-import-review>code{flex-basis:100%;overflow-wrap:anywhere;color:var(--muted)}.mc-import-review>span{flex:1}.mc-projection{margin-top:20px;color:var(--muted);font-size:12px}.mc-projection code{display:block;padding-top:10px;overflow-wrap:anywhere}.mc-dependency-details{margin-top:20px;color:var(--muted);font-size:12px}.mc-dependency-details>div{padding:12px 0;border-bottom:1px solid var(--line)}.mc-dependency-details p{font-size:11px}.mc-issue{color:var(--amber)!important}
+
+/* Instance pages share the game hero/action-bar/tab-row sizing with Cyberpunk. */
+.mc-banner.hero{height:290px;padding:0;border-bottom:0}
+.mc-banner.hero.compact{height:150px}
+.mc-banner.hero h1{position:absolute;left:30px;bottom:24px;margin:0;font-size:34px;letter-spacing:-.035em;pointer-events:none}
+.mc-banner.hero.compact h1{bottom:14px;font-size:24px}
+.mc-back{position:absolute;z-index:2;left:22px;top:18px}
+.minecraft-library .tab-row .split .menu{left:auto;right:0}
+.minecraft-library .mod-table>.mc-import-review{margin:16px 20px}

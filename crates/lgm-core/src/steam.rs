@@ -170,7 +170,7 @@ pub fn steam_roots() -> Vec<PathBuf> {
     unique_existing(candidates)
 }
 
-fn steam_libraries(roots: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn steam_libraries(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut candidates = roots.to_vec();
     for root in roots {
         let path = root.join("steamapps/libraryfolders.vdf");

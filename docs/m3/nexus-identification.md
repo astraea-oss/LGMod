@@ -1,5 +1,31 @@
 # M3 first slice: identify installed archives
 
+## Selectable Nexus category column — 2026-10-16
+
+The anonymous v2 identification query also requests `Mod.category` (the category
+name, not a file's main/optional download classification). The live schema and a
+known TweakXL hash lookup confirmed this field without authentication. Category
+is retained per candidate in the existing supplemental `nexus_sources` JSON;
+legacy records without it still deserialize and become eligible for refresh on
+the next Identify Nexus sources operation rather than waiting for the ordinary
+24-hour cache expiry. New data must pass the same bounded-text validation.
+
+API 13 adds `Mod.nexus_category` (field 11). Desktop **Mods → Choose mod columns →
+Category** exposes it as an optional, resizable, persisted and sortable column;
+default columns are unchanged. Missing/unavailable or cross-mod-ambiguous sources
+show a dash. Confirmed source selection determines the category; unselected
+same-mod candidates may supply it only when their category values agree. There
+is no inference from names/extensions or mixing classifications across games.
+
+Changing column visibility/sort reads cached local metadata only. Identification
+refresh reads retained mod archives, never the game baseline. It preserves source
+selection, enabled state, installation dates, custom names and prepared loadouts.
+The category reflects Nexus metadata at lookup time, not a claim about the
+archive's historical classification. CLI, daemon and desktop must be rebuilt
+together. Tests cover parsing/legacy data, ambiguous categories, registry
+enrichment, visibility/persistence and ascending/descending sorting with unknowns
+last. See the [official Mod schema](https://graphql.nexusmods.com/#definition-Mod).
+
 Implemented: library-wide anonymous Nexus identification from the game's **… →
 Identify Nexus sources** action (also **Identify all mods** in mod details),
 and `lgm identify-all`. This is not browsing, update detection, downloading,

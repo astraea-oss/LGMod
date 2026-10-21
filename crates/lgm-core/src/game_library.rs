@@ -92,6 +92,61 @@ pub fn installation(registration: &RegisteredGame) -> Result<GameInstallation> {
     })
 }
 
+/// Read installed titles from Steam's known libraries without registering them.
+/// A broken manifest or disconnected installation cannot hide other titles.
+pub fn discover(roots: &[PathBuf]) -> Result<Vec<GameInstallation>> {
+    let mut games = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for library in steam::steam_libraries(roots) {
+        let entries = match fs::read_dir(library.join("steamapps")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let mut entries = entries.take(4097).collect::<std::io::Result<Vec<_>>>()?;
+        if entries.len() > 4096 {
+            bail!("Steam library has too many entries to scan safely");
+        }
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("appmanifest_"))
+                .and_then(|name| name.strip_suffix(".acf"))
+                .filter(|id| valid_app_id(id))
+            else {
+                continue;
+            };
+            let registration = RegisteredGame {
+                app_id: id.into(),
+                library_path: library.clone(),
+            };
+            let Ok(game) = installation(&registration) else {
+                continue;
+            };
+            // Compatibility tools are installed alongside games. Steam marks
+            // them with toolmanifest.vdf; its shared redistributables have a
+            // dedicated app ID and are not a playable title either.
+            if game.state != GameState::Found
+                || game.install_path.join("toolmanifest.vdf").is_file()
+                || game.app_id == "228980"
+                || !seen.insert(game.app_id.clone())
+            {
+                continue;
+            }
+            games.push(game);
+        }
+    }
+    games.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then(a.app_id.cmp(&b.app_id))
+    });
+    Ok(games)
+}
+
 pub fn identify(directory: &Path) -> Result<(RegisteredGame, GameInstallation)> {
     let directory = directory
         .canonicalize()
@@ -190,6 +245,45 @@ mod tests {
         fs::write(root.join("steamapps").join(format!("appmanifest_{id}.acf")), format!("\"appid\" \"{id}\"\n\"name\" \"{name}\"\n\"installdir\" \"{name}\"\n\"buildid\" \"42\"\n")).unwrap();
         game
     }
+    #[test]
+    fn discovery_reads_all_libraries_without_registering_tools_or_missing_games() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let library = temp.path().join("Steam");
+        let external = temp.path().join("External");
+        let first = fixture(&library, "10", "First game");
+        let second = fixture(&external, "20", "Another game");
+        fixture(&external, "10", "Duplicate game");
+        let tool = fixture(&library, "30", "Compatibility runtime");
+        fs::write(tool.join("toolmanifest.vdf"), "tool metadata").unwrap();
+        fixture(&library, "228980", "Shared redistributables");
+        let missing = fixture(&library, "40", "Uninstalled");
+        fs::remove_dir(missing).unwrap();
+        fs::write(library.join("steamapps/appmanifest_50.acf"), "broken").unwrap();
+        fs::write(
+            library.join("steamapps/libraryfolders.vdf"),
+            format!("\"path\" \"{}\"\n", external.display()),
+        )
+        .unwrap();
+        fs::write(first.join("untouched"), "original").unwrap();
+        fs::write(second.join("untouched"), "original").unwrap();
+        let games = discover(&[library.clone(), library]).unwrap();
+        assert_eq!(
+            games
+                .iter()
+                .map(|game| game.app_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["20", "10"]
+        );
+        assert_eq!(fs::read(first.join("untouched")).unwrap(), b"original");
+        assert_eq!(fs::read(second.join("untouched")).unwrap(), b"original");
+        assert!(!temp.path().join("library.json").exists());
+        assert!(
+            discover(&[temp.path().join("disconnected")])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn explicit_registration_is_persistent_deduplicated_and_read_only() {
         let temp = tempfile::TempDir::new().unwrap();

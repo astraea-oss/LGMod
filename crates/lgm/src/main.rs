@@ -36,6 +36,32 @@ enum Command {
     Status,
     /// Refresh Steam discovery and list registered games.
     Games,
+    /// Read native Prism and external Minecraft profile metadata without changes or launches.
+    PrismInstances {
+        #[arg(long)]
+        instances_dir: Option<PathBuf>,
+    },
+    /// Inspect/manage one native Prism instance; prints the shared workspace JSON.
+    Minecraft {
+        instance: String,
+        #[arg(default_value="inspect",value_parser=["inspect","refresh_versions","import","enable","enable_all","remove","save_configuration","apply_configuration","delete_configuration","prepare","launch","recover"])]
+        action: String,
+        #[arg(long)]
+        instances_dir: Option<PathBuf>,
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        mod_id: Option<String>,
+        #[arg(long,default_value="true",action=clap::ArgAction::Set)]
+        enabled: bool,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long,default_value="mods",value_parser=["mods","resourcepacks","shaderpacks"])]
+        kind: String,
+        /// Explicitly allow reviewed version warnings (or acknowledge closed Prism for recovery).
+        #[arg(long)]
+        override_warnings: bool,
+    },
     /// Check whether the REDmod DLC tool is installed; never run deployment.
     RedmodStatus,
     /// Inspect an archive and show its mapped Cyberpunk destinations.
@@ -120,6 +146,83 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let arguments = Arguments::parse();
+    // Discovery is deliberately pre-daemon during the identity migration:
+    // this read-only probe must not create state or mutate the Steam registry.
+    if let Command::PrismInstances { instances_dir } = &arguments.command {
+        let directory = instances_dir
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(lgm_core::prism::default_instances_directory)?;
+        let discovery = lgm_core::prism::discover(&directory)?;
+        let external = lgm_core::minecraft_discovery::external_profiles(&directory)?;
+        println!(
+            "Native Prism instances: {}",
+            discovery.instances_directory.display()
+        );
+        for instance in &discovery.instances {
+            let loader = instance
+                .loader
+                .as_ref()
+                .map(|loader| format!("{:?} {}", loader.kind, loader.version))
+                .unwrap_or_else(|| {
+                    if instance
+                        .warnings
+                        .iter()
+                        .any(|warning| warning.starts_with("Unclassified component"))
+                    {
+                        "Loader unconfirmed (custom components)".into()
+                    } else {
+                        "Vanilla".into()
+                    }
+                });
+            println!(
+                "{} — {}\n  Minecraft {} · {}\n  game: {}",
+                instance.game_id,
+                instance.name,
+                instance.minecraft_version,
+                loader,
+                instance
+                    .game_directory
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "not created by Prism yet".into())
+            );
+            for warning in &instance.warnings {
+                println!("  review: {warning}");
+            }
+        }
+        for profile in &external {
+            println!(
+                "External profile: {} — {}\n  Minecraft {} · {} {}\n  game: {}\n  Read-only discovery; not a native Prism instance.",
+                profile.name,
+                profile.source,
+                profile.minecraft_version,
+                profile.loader,
+                profile.loader_version,
+                profile.game_directory
+            );
+        }
+        let issues: Vec<_> = discovery
+            .issues
+            .iter()
+            .filter(|issue| {
+                !external
+                    .iter()
+                    .any(|profile| profile.instance_id == issue.instance_id)
+            })
+            .collect();
+        for issue in &issues {
+            println!("Needs review: {} — {}", issue.instance_id, issue.detail);
+        }
+        println!(
+            "{} native instance(s), {} external profile(s), {} issue(s). Use lgm minecraft <folder-id> to inspect a native instance loadout.",
+            discovery.instances.len(),
+            external.len(),
+            issues.len()
+        );
+        return Ok(());
+    }
     let paths = AppPaths::discover()?;
     let mut client = connect_or_start(&paths).await?;
     let handshake = client
@@ -136,7 +239,38 @@ async fn main() -> Result<()> {
             API_VERSION
         );
     }
-    match Arguments::parse().command {
+    match arguments.command {
+        Command::Minecraft {
+            instance,
+            action,
+            instances_dir,
+            path,
+            mod_id,
+            enabled,
+            name,
+            kind,
+            override_warnings,
+        } => {
+            let id = lgm_core::game_id::GameId::prism(&instance)?;
+            let result = client
+                .minecraft_workspace(lgm_proto::daemon::MinecraftWorkspaceRequest {
+                    game_id: id.to_string(),
+                    instances_directory: instances_dir
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    action,
+                    path: path.map(|p| p.display().to_string()).unwrap_or_default(),
+                    mod_id: mod_id.unwrap_or_default(),
+                    enabled,
+                    name: name.unwrap_or_default(),
+                    payload_kind: kind,
+                    override_warnings,
+                })
+                .await?
+                .into_inner();
+            println!("{}", result.workspace_json);
+        }
+        Command::PrismInstances { .. } => unreachable!("handled before daemon connection"),
         Command::Ping => {
             let reply = client
                 .ping(PingRequest {
@@ -198,6 +332,7 @@ async fn main() -> Result<()> {
         Command::Preview { archive } => {
             let preview = client
                 .preview_archive(PreviewArchiveRequest {
+                    game_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                     path: archive.display().to_string(),
                 })
                 .await?
@@ -207,6 +342,7 @@ async fn main() -> Result<()> {
         Command::Import { archive, name } => {
             let preview = client
                 .preview_archive(PreviewArchiveRequest {
+                    game_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                     path: archive.display().to_string(),
                 })
                 .await?
@@ -221,7 +357,7 @@ async fn main() -> Result<()> {
                     path: preview.archive_path,
                     expected_sha256: preview.sha256,
                     name: name.unwrap_or(preview.suggested_name),
-                    game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                    game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                 })
                 .await?
                 .into_inner();
@@ -272,7 +408,7 @@ async fn main() -> Result<()> {
         Command::Mods => {
             let mods = client
                 .list_mods(ListModsRequest {
-                    game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                    game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                 })
                 .await?
                 .into_inner()
@@ -339,7 +475,7 @@ async fn main() -> Result<()> {
         Command::IdentifyAll { refresh } => {
             let operation = client
                 .start_identify_sources(lgm_proto::daemon::IdentifySourcesRequest {
-                    game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                    game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                     refresh,
                 })
                 .await?
@@ -405,7 +541,7 @@ async fn main() -> Result<()> {
         Command::Conflicts => {
             let conflicts = client
                 .list_conflicts(ListConflictsRequest {
-                    game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                    game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                 })
                 .await?
                 .into_inner()
@@ -431,7 +567,7 @@ async fn main() -> Result<()> {
         } => {
             let conflict = client
                 .set_conflict_winner(SetConflictWinnerRequest {
-                    game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                    game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                     destination,
                     winner_mod_id: mod_id,
                 })
@@ -450,7 +586,7 @@ async fn main() -> Result<()> {
         Command::Prepare { redmod_order } => {
             let operation = client
                 .start_prepare(StartPrepareRequest {
-                    game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                    game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                     redmod_order,
                 })
                 .await?
@@ -490,7 +626,7 @@ async fn main() -> Result<()> {
             }
             let prepared = client
                 .get_preparation_status(PreparationStatusRequest {
-                    game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                    game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                 })
                 .await?
                 .into_inner();
@@ -521,7 +657,7 @@ async fn main() -> Result<()> {
         Command::Verify { generation_id } => {
             let report = client
                 .verify_generation(VerifyGenerationRequest {
-                    game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                    game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                     generation_id: generation_id.unwrap_or_default(),
                 })
                 .await?
@@ -544,7 +680,7 @@ async fn main() -> Result<()> {
         Command::Report { export } => {
             let reply = client
                 .get_active_session(SessionRequest {
-                    game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                    game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                 })
                 .await?
                 .into_inner();
@@ -563,7 +699,7 @@ async fn main() -> Result<()> {
         Command::Settings => {
             let reply = client
                 .get_settings_status(SessionRequest {
-                    game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                    game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                 })
                 .await?
                 .into_inner();
@@ -580,7 +716,7 @@ async fn main() -> Result<()> {
         Command::ResetSettings { owner } => {
             client
                 .reset_settings(lgm_proto::daemon::ResetSettingsRequest {
-                    game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                    game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                     owner,
                 })
                 .await?;
@@ -589,7 +725,7 @@ async fn main() -> Result<()> {
         Command::Activate => {
             let session = client
                 .activate(ActivateRequest {
-                    game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                    game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                     diagnostic_logging: false,
                     deployment_only: false,
                 })
@@ -603,7 +739,7 @@ async fn main() -> Result<()> {
         } => {
             let session = client
                 .launch(ActivateRequest {
-                    game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                    game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                     diagnostic_logging: diagnostics,
                     deployment_only,
                 })
@@ -614,7 +750,7 @@ async fn main() -> Result<()> {
         Command::SteamHook { command } => {
             let active = client
                 .get_active_session(SessionRequest {
-                    game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                    game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                 })
                 .await?
                 .into_inner();
@@ -627,7 +763,7 @@ async fn main() -> Result<()> {
             }
             let mut ticket = client
                 .claim_launch(ClaimLaunchRequest {
-                    game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                    game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                     runtime_identity: lgm_core::redmod::runtime_identity(&command)
                         .unwrap_or_default(),
                 })
@@ -764,7 +900,9 @@ async fn main() -> Result<()> {
                         [
                             OsString::from("PROTON_LOG=1"),
                             OsString::from(format!("PROTON_LOG_DIR={}", ticket.proton_log_dir)),
-                            OsString::from("WINEDEBUG=-all,+loaddll,+seh"),
+                            OsString::from(
+                                "WINEDEBUG=-all,+timestamp,+pid,+tid,+loaddll,+seh,+process",
+                            ),
                         ],
                     );
                 }
@@ -787,7 +925,7 @@ async fn main() -> Result<()> {
         Command::Deactivate => {
             let active = client
                 .get_active_session(SessionRequest {
-                    game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                    game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                 })
                 .await?
                 .into_inner();
@@ -805,7 +943,7 @@ async fn main() -> Result<()> {
         Command::Session => {
             let session = client
                 .get_active_session(SessionRequest {
-                    game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                    game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
                 })
                 .await?
                 .into_inner();

@@ -15,7 +15,7 @@ lgm-core = { version = "0.1.0", path = "../lgm-core" }
 lgm-proto = { version = "0.1.0", path = "../lgm-proto" }
 lgmfs = { version = "0.1.0", path = "../lgmfs" }
 prost.workspace = true
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup", "functions"] }
 sha2 = "0.10"
 md-5 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -27,7 +27,7 @@ tonic.workspace = true
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+zip = { version = "8.6.0", default-features = false }
 
 [dev-dependencies]
 tempfile = "3.14"
-zip = { version = "8.6.0", default-features = false }

@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use lgm_core::integration::{Capability, GameIntegration, Integration};
 use lgm_core::paths::AppPaths;
 
 use crate::{
@@ -41,7 +42,9 @@ where
     F: Fn(Vec<String>) -> Fut,
     Fut: Future<Output = Result<BTreeMap<String, Vec<Candidate>>>>,
 {
-    let mods = database.list_mods(lgm_core::steam::CYBERPUNK_APP_ID)?;
+    let game_id = database.operation_game_id(id)?;
+    Integration::for_id(game_id.clone()).require(Capability::Nexus)?;
+    let mods = database.list_mods(game_id.as_str())?;
     let total = mods.len() as u64;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let (mut completed, mut recognised, mut ambiguous, mut unmatched, mut unavailable) =
@@ -66,10 +69,12 @@ where
             )?;
             let details = database.get_mod(&item.id)?;
             let previous = details.and_then(|d| d.nexus);
-            if let Some(source) = previous
-                .as_ref()
-                .filter(|s| now.saturating_sub(s.checked_at) < if refresh { 60 } else { 86400 })
-            {
+            if let Some(source) = previous.as_ref().filter(|s| {
+                s.candidates
+                    .iter()
+                    .all(|candidate| candidate.category.is_some())
+                    && now.saturating_sub(s.checked_at) < if refresh { 60 } else { 86400 }
+            }) {
                 classify(source, &mut recognised, &mut ambiguous, &mut unmatched);
                 if source.selected_file_id == 0
                     && !source.candidates.is_empty()
@@ -80,7 +85,7 @@ where
                 completed += 1;
                 continue;
             }
-            let identity = database.archive_identity(&item.id);
+            let identity = database.archive_identity(&game_id, &item.id);
             let hashed = match identity {
                 Ok((version, sha, format)) => {
                     let root = paths.archives_dir.clone();
@@ -259,6 +264,7 @@ mod tests {
         let sha = format!("{:x}", Sha256::digest(bytes));
         fs::write(paths.archives_dir.join(format!("{sha}.zip")), bytes).unwrap();
         db.register_import(
+            &lgm_core::game_id::GameId::steam(1091500).unwrap(),
             id,
             &format!("v-{id}"),
             id,
@@ -285,6 +291,7 @@ mod tests {
             mod_name: "Codeware".into(),
             file_name: "Codeware.zip".into(),
             version: "1".into(),
+            category: Some("Modders Resources".into()),
         }
     }
 
@@ -292,7 +299,15 @@ mod tests {
     async fn bulk_identification_batches_deduplicates_caches_and_persists_summary() {
         let (temp, paths, db) = fixture();
         add(&paths, &db, "one", b"one");
-        add(&paths, &db, "duplicate", b"one");
+        add(&paths, &db, "duplicate", b"legacy duplicate");
+        // Model an existing duplicate from before imports became idempotent.
+        rusqlite::Connection::open(&paths.database)
+            .unwrap()
+            .execute(
+                "UPDATE mod_versions SET archive_hash = ?1 WHERE mod_id = 'duplicate'",
+                [format!("{:x}", Sha256::digest(b"one"))],
+            )
+            .unwrap();
         add(&paths, &db, "two", b"two");
         add(&paths, &db, "three", b"three");
         let missing = add(&paths, &db, "missing", b"missing");
@@ -315,7 +330,7 @@ mod tests {
         )
         .unwrap();
         let registry = |db: &Database| {
-            db.list_mods("1091500")
+            db.list_mods("steam:1091500")
                 .unwrap()
                 .into_iter()
                 .map(|m| {
@@ -332,7 +347,7 @@ mod tests {
         };
         let before = registry(&db);
         fs::write(temp.path().join("game/original"), b"untouched").unwrap();
-        db.create_operation("bulk", "identify_sources", "1091500")
+        db.create_operation("bulk", "identify_sources", "steam:1091500")
             .unwrap();
         run_with_lookup(
             paths.clone(),
@@ -421,7 +436,7 @@ mod tests {
     async fn cancellation_before_hashing_and_during_network_keeps_prior_metadata() {
         let (_temp, paths, db) = fixture();
         add(&paths, &db, "one", b"one");
-        db.create_operation("cancel-before", "identify_sources", "1091500")
+        db.create_operation("cancel-before", "identify_sources", "steam:1091500")
             .unwrap();
         db.request_operation_cancel("cancel-before").unwrap();
         assert!(
@@ -437,7 +452,7 @@ mod tests {
         );
         db.fail_operation("cancel-before", "cancelled", true)
             .unwrap();
-        db.create_operation("cancel-network", "identify_sources", "1091500")
+        db.create_operation("cancel-network", "identify_sources", "steam:1091500")
             .unwrap();
         let cancel_db = db.clone();
         let result = run_with_lookup(paths, db.clone(), "cancel-network", false, move |_| {

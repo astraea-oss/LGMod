@@ -29,6 +29,9 @@ export function sessionView(session) {
 }
 
 export function reportView(report) {
+  if (report.crash) return {tone: "error", title: "Cyberpunk crashed", detail: report.crash.reason, next: "Crash evidence was retained. Settings from this session are quarantined; prior compatible settings remain available."};
+  const workerFailure = report.worker_attempts?.find(attempt => !["running", "expected_exit"].includes(attempt.state));
+  if (workerFailure) return {tone: "error", title: "Mod filesystem worker needs attention", detail: workerFailure.detail, next: "Review the retained worker lifetime and logs. A signal alone does not establish an out-of-memory kill. Close the game before recovering; settings are not promoted."};
   const failure = report.failures.failures[0];
   const failedFramework = report.frameworks.find(item => item.state === "failed");
   if (failure) return { tone: "error", title: "A filesystem operation failed", detail: `${failure.operation}: ${failure.path} (errno ${failure.errno})`, next: "Review the denied path and save the report. Permissions are not widened automatically." };
@@ -36,6 +39,8 @@ export function reportView(report) {
   if (failedFramework) return { tone: "error", title: `${failedFramework.name} did not initialize`, detail: failedFramework.evidence, next: "Check its version and dependencies; other frameworks may still have loaded." };
   if (report.cleanup === "recovery_required") return { tone: "error", title: "Session needs recovery", detail: report.summary, next: "Close the game and use Recover session. Previous captured files are retained." };
   if (report.redmod?.deployment_only && report.redmod.phase === "gameplay" && report.cleanup === "unmounted") return { tone: "ready", title: "REDmod deployment verified", detail: "The game was deliberately not launched.", next: "This confirms deployment and cleanup, not in-game framework health." };
+  if (report.exit_status === "abnormal") return {tone: "error", title: "Game exited abnormally", detail: report.summary, next: "Captured settings were retained but not promoted. Review the launch and cleanup diagnostics before retrying."};
+  if (report.exit_status === "unknown" && !report.graceful_shutdown) return {tone: "pending", title: "Game exit status unconfirmed", detail: report.summary, next: "Settings remain retained without promotion; a disappeared process alone is not a clean-exit confirmation."};
   if (!report.game_started || !report.projection_visible || report.frameworks.some(item => item.state === "unknown")) return { tone: "pending", title: "Not fully confirmed", detail: report.summary, next: "Missing logs or process evidence are not proof of successful mod loading." };
   return { tone: "ready", title: report.cleanup === "unmounted" ? "Session completed and cleaned up" : "Startup checks passed", detail: report.summary, next: "Framework initialization does not guarantee every mod's in-game behaviour." };
 }
@@ -81,4 +86,8 @@ export function gameStatus({ integrated, healthy, session, preparing, prepared, 
 export function sourceCandidates(source) {
   if (!source.selectedFileId) return source.candidates;
   return source.candidates.filter(candidate => candidate.fileId === source.selectedFileId);
+}
+
+export function sourceNeedsChoice(source) {
+  return source != null && source.selectedFileId === 0 && source.candidates.length > 0;
 }

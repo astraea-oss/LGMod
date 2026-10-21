@@ -21,6 +21,20 @@ pub struct LogExcerpt {
     pub path: PathBuf,
     pub text: String,
 }
+
+fn plugin_loaded(lines: &[&str], destination: &str) -> bool {
+    let destination = destination.replace('\\', "/").to_ascii_lowercase();
+    let mut loading = false;
+    for line in lines {
+        let text = line.replace('\\', "/").to_ascii_lowercase();
+        if text.contains("loading plugin from") {
+            loading = text.contains(&destination);
+        } else if loading && text.contains("has been loaded") {
+            return true;
+        }
+    }
+    false
+}
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SessionReport {
     pub session_id: String,
@@ -33,6 +47,14 @@ pub struct SessionReport {
     pub failures: FailureReport,
     pub logs: Vec<LogExcerpt>,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crash: Option<crate::crash::CrashEvidence>,
+    #[serde(default)]
+    pub graceful_shutdown: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_attempts: Vec<crate::worker::Observation>,
     pub output_root: PathBuf,
     pub inputs: Vec<crate::policy::PolicyInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,6 +78,8 @@ impl SessionReport {
             Err(_) => diagnostic_failure(),
         };
         let mut logs = Vec::new();
+        let mut cet_log_completeness = None;
+        let mut candidates = Vec::new();
         for entry in walkdir::WalkDir::new(output)
             .follow_links(false)
             .min_depth(1)
@@ -68,10 +92,30 @@ impl SessionReport {
             if entry.path().extension().and_then(|x| x.to_str()) != Some("log") {
                 continue;
             }
-            if logs.len() >= 24 {
-                break;
-            }
-            let mut file = File::open(entry.path())?;
+            candidates.push((path, entry.path().to_path_buf()));
+        }
+        // Reserve the budget for compiler/framework evidence before optional
+        // per-mod logs. Empty sandbox logs must never evict the compiler.
+        candidates.sort_by_key(|(path, _)| {
+            let game = policy.mount_prefix.join(path);
+            let priority = if game.starts_with("r6/logs") {
+                0
+            } else if game.starts_with("red4ext/logs") {
+                1
+            } else if game
+                == Path::new("bin/x64/plugins/cyber_engine_tweaks/cyber_engine_tweaks.log")
+                || game == Path::new("bin/x64/plugins/cyber_engine_tweaks/scripting.log")
+            {
+                2
+            } else if game.starts_with("red4ext/plugins") {
+                3
+            } else {
+                4
+            };
+            (priority, game)
+        });
+        for (path, source) in candidates.into_iter().take(64) {
+            let mut file = File::open(source)?;
             let size = file.metadata()?.len();
             let start = size.saturating_sub(32 * 1024);
             let mut head = Vec::new();
@@ -82,10 +126,25 @@ impl SessionReport {
             file.seek(SeekFrom::Start(start))?;
             let mut bytes = Vec::new();
             file.take(32 * 1024).read_to_end(&mut bytes)?;
+            if policy.mount_prefix.join(&path)
+                == Path::new("bin/x64/plugins/cyber_engine_tweaks/cyber_engine_tweaks.log")
+            {
+                cet_log_completeness = Some((size, bytes.last() == Some(&b'\n')));
+            }
             head.extend(bytes);
             logs.push(LogExcerpt {
                 path,
                 text: String::from_utf8_lossy(&head).into_owned(),
+            });
+        }
+        if let Some((bytes, ends_with_newline)) = cet_log_completeness {
+            logs.push(LogExcerpt {
+                path: "[CET log completeness]".into(),
+                text: serde_json::to_string_pretty(&serde_json::json!({
+                    "bytes": bytes,
+                    "ends_with_newline": ends_with_newline,
+                    "note": "An incomplete or buffered log is not proof of initialization failure. Only explicit markers establish initialization."
+                }))?,
             });
         }
         let mut frameworks = Vec::new();
@@ -108,7 +167,18 @@ impl SessionReport {
             };
             let owned = logs
                 .iter()
-                .filter(|log| policy.mount_prefix.join(&log.path).starts_with(folder))
+                .filter(|log| {
+                    let path = policy.mount_prefix.join(&log.path);
+                    if name == "RED4ext" {
+                        path.parent() == Some(Path::new(folder))
+                            && path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.to_ascii_lowercase().starts_with("red4ext"))
+                    } else {
+                        path.parent() == Some(Path::new(folder))
+                    }
+                })
                 .collect::<Vec<_>>();
             let errors = owned.iter().flat_map(|log| log.text.lines()).find(|line| {
                 let text = line.to_ascii_lowercase();
@@ -142,8 +212,15 @@ impl SessionReport {
             } else {
                 (
                     "unknown",
-                    "No positive initialization evidence; missing/empty logs are not success"
-                        .into(),
+                    if name == "CET" {
+                        cet_log_completeness.map(|(bytes, complete)| format!(
+                            "Initialization marker absent; CET log contains {bytes} bytes{}. Incomplete logging is not proof of failed startup",
+                            if complete { "" } else { " and ends mid-line" }
+                        )).unwrap_or_else(|| "No positive initialization evidence; missing/empty logs are not success".into())
+                    } else {
+                        "No positive initialization evidence; missing/empty logs are not success"
+                            .into()
+                    },
                 )
             };
             frameworks.push(FrameworkHealth {
@@ -161,10 +238,6 @@ impl SessionReport {
                 };
                 if !destination.starts_with("red4ext/plugins/")
                     || path.extension().and_then(|ext| ext.to_str()) != Some("dll")
-                    || !matches!(
-                        name,
-                        "ArchiveXL" | "TweakXL" | "ModSettings" | "mod_settings" | "Codeware"
-                    )
                 {
                     continue;
                 }
@@ -182,6 +255,7 @@ impl SessionReport {
                 // match its DLL filename (mod_settings.dll -> Mod Settings).
                 let display_name = match name {
                     "ModSettings" | "mod_settings" => "Mod Settings",
+                    "input_loader" => "Input Loader",
                     _ => name,
                 };
                 let error = lines.iter().find(|line| {
@@ -194,7 +268,7 @@ impl SessionReport {
                     (line.contains(&format!("{name} (version:"))
                         || line.contains(&format!("{display_name} (version:")))
                         && line.contains("has been loaded")
-                });
+                }) || plugin_loaded(&lines, destination);
                 let plugin_folder = path.parent().unwrap_or(path);
                 let own_error = logs
                     .iter()
@@ -203,6 +277,8 @@ impl SessionReport {
                             .mount_prefix
                             .join(&log.path)
                             .starts_with(plugin_folder)
+                            || policy.mount_prefix.join(&log.path)
+                                == Path::new(&format!("red4ext/logs/{name}.log"))
                     })
                     .flat_map(|log| log.text.lines())
                     .find(|line| {
@@ -215,6 +291,8 @@ impl SessionReport {
                             .mount_prefix
                             .join(&failure.path)
                             .starts_with(plugin_folder)
+                        || name == "input_loader"
+                            && policy.mount_prefix.join(&failure.path) == Path::new("r6/input")
                 });
                 let (state, evidence) = if let Some(failure) = denied {
                     (
@@ -339,6 +417,10 @@ impl SessionReport {
         }
         .into();
         Ok(Self {
+            exit_status: None,
+            crash: None,
+            graceful_shutdown: false,
+            worker_attempts: vec![],
             session_id: session.into(),
             generation_id: generation.into(),
             game_started,
@@ -367,7 +449,11 @@ impl SessionReport {
             .any(|framework| framework.name == "CET" && framework.state == "initialized")
         {
             for rule in &policy.rules {
-                if rule.id.starts_with("cet-mod-")
+                if (rule.id.starts_with("cet-mod-")
+                    || rule.id.starts_with("owned-settings-")
+                        && rule
+                            .path
+                            .starts_with("bin/x64/plugins/cyber_engine_tweaks/mods"))
                     && !self
                         .failures
                         .failures
@@ -383,8 +469,54 @@ impl SessionReport {
                 .rules
                 .iter()
                 .any(|rule| rule.category == "settings" && &rule.owner == owner)
+                && !self
+                    .failures
+                    .failures
+                    .iter()
+                    .any(|failure| &failure.owner == owner)
         });
+        if self
+            .frameworks
+            .iter()
+            .any(|framework| framework.name == "redscript" && framework.state == "initialized")
+        {
+            for rule in &policy.rules {
+                if rule.id.starts_with("owned-settings-")
+                    && rule.category == "settings"
+                    && rule.path.starts_with("r6/scripts")
+                    && !self
+                        .failures
+                        .failures
+                        .iter()
+                        .any(|failure| failure.owner == rule.owner)
+                {
+                    owners.insert(rule.owner.clone());
+                }
+            }
+        }
         owners
+    }
+
+    /// A completed framework shutdown is positive application-level evidence
+    /// when Wine's process status was reaped before the monitor could read it.
+    /// A crash, explicit failed process exit or failed worker always overrides it.
+    pub fn shutdown_confirmed(&self) -> bool {
+        self.logs.iter().any(|log| {
+            let name = log
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            name.to_ascii_lowercase().starts_with("red4ext")
+                && log
+                    .path
+                    .parent()
+                    .is_some_and(|p| p.ends_with("red4ext/logs"))
+                && log
+                    .text
+                    .to_ascii_lowercase()
+                    .contains("red4ext has been shut down")
+        })
     }
 }
 
@@ -547,6 +679,112 @@ fn diagnostic_failure() -> FailureReport {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compiler_and_main_framework_evidence_survive_many_optional_logs() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("output");
+        for root in [
+            "r6/logs",
+            "red4ext/logs",
+            "bin/x64/plugins/cyber_engine_tweaks/mods/optional",
+        ] {
+            fs::create_dir_all(output.join(root)).unwrap();
+        }
+        for i in 0..100 {
+            fs::write(
+                output.join(format!(
+                    "bin/x64/plugins/cyber_engine_tweaks/mods/optional/{i}.log"
+                )),
+                "",
+            )
+            .unwrap();
+        }
+        fs::write(
+            output.join("r6/logs/redscript_rCURRENT.log"),
+            "[INFO] Compilation complete\nOutput successfully saved\n",
+        )
+        .unwrap();
+        fs::write(output.join("red4ext/logs/red4ext.log"), "RED4ext has been successfully initialized\nInput Loader (version: 0.1.1) has been loaded\nRED4ext has been shut down\n").unwrap();
+        fs::write(
+            output.join("red4ext/logs/input_loader.log"),
+            "[error] Directory could not be read\n",
+        )
+        .unwrap();
+        let policy = WritePolicy {
+            version: 7,
+            game_build: "42".into(),
+            baseline: "baseline".into(),
+            mount_prefix: "".into(),
+            rules: vec![crate::policy::WriteRule {
+                id: "red4ext-config".into(),
+                path: "red4ext/config.ini".into(),
+                subtree: false,
+                extensions: vec![],
+                category: "settings".into(),
+                owner: "framework".into(),
+                compatibility: "version".into(),
+                operations: vec!["write".into()],
+            }],
+            inputs: vec![
+                crate::policy::PolicyInput {
+                    owner: "compiler".into(),
+                    name: "redscript".into(),
+                    version: "v1".into(),
+                    destinations: vec!["engine/tools/scc.exe".into()],
+                },
+                crate::policy::PolicyInput {
+                    owner: "input".into(),
+                    name: "Input Loader".into(),
+                    version: "v1".into(),
+                    destinations: vec!["red4ext/plugins/input_loader/input_loader.dll".into()],
+                },
+            ],
+        };
+        let report = SessionReport::collect(
+            "session",
+            "generation",
+            &output,
+            temp.path(),
+            &policy,
+            true,
+            true,
+            "unmounted",
+        )
+        .unwrap();
+        assert_eq!(
+            report
+                .frameworks
+                .iter()
+                .find(|f| f.name == "RED4ext")
+                .unwrap()
+                .state,
+            "initialized"
+        );
+        assert_eq!(
+            report
+                .frameworks
+                .iter()
+                .find(|f| f.name == "redscript")
+                .unwrap()
+                .state,
+            "initialized"
+        );
+        assert_eq!(
+            report
+                .frameworks
+                .iter()
+                .find(|f| f.owner == "input")
+                .unwrap()
+                .state,
+            "failed"
+        );
+        assert!(
+            report.confirmed_owners(&policy).contains("framework"),
+            "an unrelated plugin failure must not discard healthy settings"
+        );
+        assert!(report.shutdown_confirmed());
+    }
     use super::*;
     use crate::policy::WriteRule;
     #[test]
@@ -719,5 +957,70 @@ mod tests {
         assert!(!output.contains("secret"));
         assert!(!output.contains("known-session-id"));
         assert!(output.contains("normal"));
+    }
+
+    #[test]
+    fn incomplete_cet_log_reports_completeness_without_claiming_startup_failure() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let output = temp.path().join("output");
+        let folder = output.join("bin/x64/plugins/cyber_engine_tweaks");
+        fs::create_dir_all(&folder).unwrap();
+        let policy = WritePolicy {
+            version: 6,
+            game_build: "1".into(),
+            baseline: "base".into(),
+            mount_prefix: "".into(),
+            inputs: vec![],
+            rules: vec![WriteRule {
+                id: "cet-config.json".into(),
+                path: "bin/x64/plugins/cyber_engine_tweaks/config.json".into(),
+                subtree: false,
+                extensions: vec![],
+                owner: "cet".into(),
+                compatibility: "1".into(),
+                category: "settings".into(),
+                operations: vec!["write".into()],
+            }],
+        };
+        let log = folder.join("cyber_engine_tweaks.log");
+        fs::write(&log, vec![b'x'; 4096]).unwrap();
+        let report = SessionReport::collect(
+            "session",
+            "generation",
+            &output,
+            temp.path(),
+            &policy,
+            true,
+            true,
+            "unmounted",
+        )
+        .unwrap();
+        assert_eq!(report.frameworks[0].state, "unknown");
+        assert!(
+            report.frameworks[0]
+                .evidence
+                .contains("4096 bytes and ends mid-line")
+        );
+        assert!(report.confirmed_owners(&policy).is_empty());
+        assert!(
+            report
+                .logs
+                .iter()
+                .any(|log| log.path == Path::new("[CET log completeness]"))
+        );
+        fs::write(&log, b"LuaVM: Initialization finished!\n").unwrap();
+        let report = SessionReport::collect(
+            "session",
+            "generation",
+            &output,
+            temp.path(),
+            &policy,
+            true,
+            true,
+            "unmounted",
+        )
+        .unwrap();
+        assert_eq!(report.frameworks[0].state, "initialized");
+        assert!(report.confirmed_owners(&policy).contains("cet"));
     }
 }

@@ -20,7 +20,7 @@ remain fully reversible.
 | Topic            | Decision                                              | Rationale |
 |------------------|-------------------------------------------------------|-----------|
 | Stack            | Rust + Tauri (GUI), Rust daemon + CLI                 | Owner comfort; Rust is ideal for file/archive work |
-| Target games     | Cyberpunk 2077, Baldur's Gate 3, Minecraft (FF14 deferred) | Primary personal use cases; very different modding models |
+| Target games     | Cyberpunk 2077, then Minecraft (Prism), Baldur's Gate 3; FF14 as a Penumbra handoff | Primary personal use cases; Minecraft first because it is simplest and proves non-Steam support |
 | Runtime focus    | Native Linux + Proton/Wine from the start             | Both matter for the chosen games |
 | Mod sources      | Manual/local archives + Nexus Mods (v1 REST, v2 GraphQL, selected v3) | v3 lacks download links, search and update feeds; free-user flows first, Premium later |
 | Nexus discovery UX | Use the user's web browser; defer in-app browse/search | Little added value for the current free-account workflow; reconsider only alongside tested Premium direct downloads and a clear benefit |
@@ -169,6 +169,17 @@ closed if identity is uncertain. Worker death may leave a disconnected FUSE
 mount, but cannot alter the hidden tree; the supervisor or next startup removes
 it only after validating its identity. Recovery reconciles session records with
 actual mounts instead of assuming that database state proves a mount exists.
+Worker lifetime evidence is now retained by an independent `lgmfs --supervise`
+parent per attempt (inspection, REDmod build and gameplay), including exact exit
+code/signal/core flag, boot/start-time-bound process identities and bounded logs.
+Daemon restart adopts the records; absent observers produce unknown evidence,
+not inferred success or an OOM diagnosis. Check worker health before Steam
+discovery so disconnected mounts do not become false installation-drift reports.
+See `docs/local-usability.md` for storage, retention and failure-injection tests.
+Whole-process exit detection also gates on a process pidfd rather than a zombie
+leader alone; leader-with-live-threads observations cannot authorize cleanup or
+become a sticky game failure. Per-launch shutdown diagnostics retain exit-source
+evidence and CET log completeness without weakening settings-publication rules.
 If `lgmd` exits while a healthy worker is serving a running game, the worker
 continues serving its frozen generation. A restarted daemon authenticates and
 re-adopts it through its per-session control socket. The launch monitor must
@@ -267,14 +278,67 @@ Every projection goes through a per-game `GameIntegration` that knows the
 destination layout, safe mount roots, write policy, generated outputs, and
 load-order mechanism (see matrix below).
 
+As of 2026-10-17 this trait does not exist in code: CP77 is hard-wired through
+`lgmd` (`discover_cyberpunk`, `WritePolicy::cp77`, `cyberpunk_is_running`,
+`-applaunch 1091500`) and games are keyed by numeric Steam app IDs. Before any
+second game, extract it (multi-game step 0):
+
+- Replace Steam-only app IDs with typed game identities (`steam:<appid>`,
+  `prism:<instance>`) across the database, proto, bridge and UI.
+- Move discovery, typed roots, layout detection/mapping, write policy,
+  generated outputs, load order, launch, running-process detection, session
+  logs and the Nexus game domain behind `GameIntegration`.
+- Launch modes: Steam handshake (CP77, BG3), external launcher (Prism) and
+  mount-only (existing `activate`).
+- Load order becomes a core concept rather than REDmod-only.
+- The UI shows per-game capabilities (e.g. a load-order tab only where used).
+- CP77 tests and the recorded real-game acceptance checks must still pass
+  afterwards; this refactor is the main risk to M2 evidence.
+
 ## Game support matrix
+
+### Current handoff — 2026-10-17
+
+The user accepted the CP77 frame-generation-off workaround and requested that
+Minecraft become the active implementation priority. Park further graphics/CET/
+Proton experiments; do not require more game launches or integrity rescans to
+start Minecraft. Evidence, uncertainty, upstream references and the deferred
+fatal-exception reporting gap are recorded in
+[`docs/m2/frame-generation-compatibility.md`](docs/m2/frame-generation-compatibility.md).
+This is a local usability handoff, not completion of every v0.1 release gate.
+
+Typed identity, read-only native Prism discovery, transactional registry/API/UI
+identity migration, four-loader jar/dependency inventory, per-instance local
+mod/pack management and native Prism launch/recovery are implemented. Next:
+Modrinth metadata/downloads and reviewed `.mrpack` imports.
+Track the staged implementation in [`docs/minecraft/README.md`](docs/minecraft/README.md).
+
+Implementation branch: `feature/minecraft-instances`. The read-only desktop hub
+now consumes native Prism discovery through a dedicated RPC. API 16 uses
+namespaced ownership and denies unsupported game operations. Migration 16 backs
+up the complete SQLite registry (including WAL) and preserves existing data and
+immutable manifests; it was verified on a disposable copy of the actual registry.
+API/schema 17 adds the isolated Minecraft workspace. Imported bytes remain in
+LGMod's immutable store; existing payload directories are projected read-only.
+Prism owns Java/accounts/loaders, and worlds/settings remain native game state.
+Independent Java-directory/mount/lifetime tracking survives daemon restart and
+retains ambiguous sessions for explicit recovery. Validation includes real FUSE
+and disposable daemon/CLI/worker fixtures; see the integration guide for details.
+Preserve the approved visual banner with one title, without stacked headings,
+taglines or filler.
+
+Also deferred: batch import recognizes zero of one files in
+`The Community Palette Project-10437-1-1-1710101546.zip` and reports no supported
+destinations. Record and follow up under the
+[Community Palette Project import issue](docs/local-usability.md#deferred-import-issue-the-community-palette-project);
+do not interrupt Minecraft work to diagnose it unless requested.
 
 | Game            | Runtime        | Mod types                                   | Load order mechanism                      | Status |
 |-----------------|----------------|---------------------------------------------|-------------------------------------------|--------|
 | Cyberpunk 2077  | Proton (Steam) | Archive (.archive), REDmod, CET (lua), RED4ext (dll), TweakXL/ArchiveXL | REDmod deploy order; CET none | v0.1 |
-| Baldur's Gate 3 | Proton         | .pak mods (+ Script Extender)               | modsettings.lsx (XML) edit                | v0.2 |
-| Minecraft        | Native (Java)  | Fabric/Forge/NeoForge/Quilt jars, resource packs, shader packs | Per-instance, loader-managed           | v0.3 |
-| Final Fantasy XIV | Proton       | Dalamud plugins, Penumbra .pmp packs        | Managed by Dalamud/Penumbra               | Deferred |
+| Minecraft        | Native (Java, Prism) | Fabric/Forge/NeoForge/Quilt jars, resource packs, shader packs | Per-instance, loader-managed           | v0.2 |
+| Baldur's Gate 3 | Proton         | .pak mods (+ Script Extender)               | Generated modsettings.lsx                 | v0.3 |
+| Final Fantasy XIV | Proton (XIVLauncher) | Penumbra .pmp/.ttmp2 packs (handoff, no projection) | Managed by Penumbra             | Post |
 
 ### CP77 specifics (v0.1)
 
@@ -319,25 +383,88 @@ load-order mechanism (see matrix below).
   upgrades, and tool/configuration changes invalidate affected builds; final
   gameplay resolution cannot retain stale artifacts from disabled inputs.
 
-### BG3 specifics (v0.2)
+### Minecraft specifics (v0.2)
 
-- .pak management + `modsettings.lsx` load-order editing; validation of mod
-  metadata (author, version, dependencies) from pak contents.
+The simplest projection model and the first non-Steam game, so it validates the
+typed game identity and external-launcher launch mode.
 
-### Minecraft specifics (v0.3)
+- Three layers. **Instance** (owned by the launcher): a game directory with a
+  fixed Minecraft version, loader and loader version; each instance is one game
+  in the library and LGMod never creates or edits instances. **Mod files**
+  (LGMod store): one jar per mod version/loader target, stored once and shared
+  across instances by content hash, with recorded compatibility metadata.
+  **Profiles**: named enabled sets within one instance, building on the
+  existing mod configurations (API 14) and later full v0.2 profiles.
+- Discovery: native Prism Launcher (`~/.local/share/PrismLauncher/instances`)
+  first, reading Minecraft/loader versions from `mmc-pack.json`; the Prism
+  Flatpak is not supported initially. Official-launcher profiles
+  (`launcher_profiles.json` plus `versions/<id>/<id>.json` `inheritsFrom`) and
+  manual registration follow. Observed Prism 11 layout (2026-10-17): the
+  instance ID is the folder name used by `--launch`, `instance.cfg` holds the
+  display name, `uuid` and Java path, and the game directory is `minecraft/`
+  (older instances use `.minecraft/`). A vanilla instance has no loader
+  component and only `net.minecraft` (plus LWJGL) in `mmc-pack.json`; loaders
+  appear as extra components (e.g. `net.fabricmc.fabric-loader`).
+- The instance's Minecraft version, loader and loader version are part of its
+  baseline. Changing them invalidates the prepared generation, flags mods that
+  no longer fit and (with Modrinth) suggests matching versions.
+- Compatibility comes from jar metadata (`fabric.mod.json`, `quilt.mod.json`,
+  `META-INF/mods.toml`, `neoforge.mods.toml`), supplemented by Modrinth
+  metadata. Fabric/Quilt use semver-style ranges and Forge/NeoForge use Maven
+  ranges; Minecraft versions (including snapshots and pre-releases) are ordered
+  from Mojang's version manifest, not semver. Missing dependencies and duplicate
+  mod IDs block preparation; version-range mismatches warn with an override,
+  since authors often over-constrain ranges. Duplicate mod IDs are Minecraft's
+  main conflict class (jar filenames rarely overlap).
+- Projection over the instance's existing `mods/`, `resourcepacks/` and
+  `shaderpacks/` roots. The current implementation leaves `config/`, `options.txt`,
+  `saves/`, `logs/` and `crash-reports/` as writable native game state. Full profile
+  isolation and captured settings replay follow with the v0.2 profile work.
+  Absent payload roots block preparation for enabled imports, without creating
+  directories or falling back to a projection over worlds.
+- Launch with `prismlauncher --launch <instance>` while the view is mounted and
+  track the Java process, confirming its game directory. The official launcher
+  cannot be told which profile to start, so LGMod mounts, opens it, and warns if
+  the started Java process does not match the expected game directory/version.
+- Out of scope: installing loaders and managing Java; the launcher owns both.
+- Sources: **Modrinth** (no-auth read API) and `.mrpack` import first;
+  CurseForge later (API key required; some authors block third-party
+  downloads).
 
-- Simplest projection model: jars in a per-instance `mods/` view — a good
-  validation of generation resolution across very different game shapes.
-- Instance discovery: Prism Launcher instance directories (primary), vanilla
-  launcher profiles, and manual instance registration.
-- Loader awareness: Fabric/Forge/NeoForge/Quilt — respect loader + MC version
-  compatibility when installing; per-instance config in `config/`.
-- Natural fit for **Modrinth** (auth-free read API) and CurseForge — the most
-  frictionless mod-source integration in the lineup; likely lands here before
-  Nexus-style flows for other games.
-- Projection over the instance `mods/` directory; resource/shader packs follow
-  the same generation model. A launcher-native instance integration may be a
-  simpler future compatibility backend without changing conflict resolution.
+### BG3 specifics (v0.3)
+
+- Reuses CP77's Proton machinery. Roots: the prefix's
+  `AppData/Local/Larian Studios/Baldur's Gate 3/Mods` (`.pak` files), plus the
+  game's `bin/` only for Script Extender (`DWrite.dll`).
+- Mod identity, version and dependencies come from `meta.lsx` inside each pak,
+  which needs an LSPK reader (LZ4/zstd).
+- Load order is a generated output: LGMod writes
+  `PlayerProfiles/Public/modsettings.lsx` from the chosen order and preserves
+  the base-game module entry. The in-game mod manager (Patch 7+) may rewrite or
+  reset it, so game writes to that file are captured, compared with the
+  generated version and reported rather than silently promoted.
+- Script Extender needs `WINEDLLOVERRIDES="DWrite=n,b"` in the Steam launch
+  options; LGMod checks for it but never edits user launch options.
+- Steam launch via the CP77 handshake, skipping Larian's launcher. Nexus domain
+  `baldursgate3`.
+
+### FF14 specifics (Post)
+
+- Handoff, not projection: Penumbra already loads mods virtually through
+  Dalamud/XIVLauncher, and projecting over an online game's files adds risk for
+  no benefit.
+- LGMod manages a library of `.pmp`/`.ttmp2` packs (download, provenance,
+  updates) and hands them to Penumbra through its mod directory or local
+  install API (to be verified). XIVLauncher stays in charge of launching;
+  LGMod neither launches FF14 nor injects anything.
+- Square Enix's terms prohibit third-party tools; the UI states this plainly.
+
+### Later candidates
+
+RimWorld (`Mods/` plus `ModsConfig.xml`) and Factorio (`mods/` plus
+`mod-list.json`; portal downloads need a token) are both native and share BG3's
+folder-plus-order-file shape, so they are cheap once step 0 and core load order
+exist.
 
 ## Safety invariants
 
@@ -649,15 +776,24 @@ Cache management is exposed as `lgm cache status|gc`, with `--dry-run` support.
      General search/catalogue UI and pre-download archive-content/conflict
      previews are deferred with in-app browsing. Downloaded archives still
      receive authoritative local destination and conflict validation.
-  2. Personal API key (pasted by the user, validated with v1
+  2. Next usability slice: cached requirements visibility and a game-wide
+     **Check requirements** operation; see
+     [`docs/m3/requirements-view.md`](docs/m3/requirements-view.md).
+     Validate actual API coverage/access first, including the limits of v3
+     author-published dependency ranges and a supported fallback for incomplete
+     data. Compare confirmed Nexus identities against enabled/disabled local mods;
+     expose per-mod details and grouped missing/uncertain requirements. Include
+     DLC, optional notes, transitive dependencies and compatibility/version review.
+     Advisory only: no automatic install, replacement or launch blocking; no
+     baseline scan. This slice does not depend on adding in-app browsing or
+     Premium downloads. Unknown requirements must never be reported as satisfied.
+  3. Personal API key (pasted by the user, validated with v1
      `users/validate.json`): free-user download through the website's "Mod
      Manager Download" button, with LGMod as an opt-in, reversible
      `x-scheme-handler/nxm` handler (`lgm nxm <url>` forwards to `lgmd`; only
      one system handler can exist) and v1 `download_link.json` using the link's
      `key`/`expires`; MD5 source verification; progress; update checks via v1
      `updated.json` per game, refined by v3 file version chains.
-  3. Dependency and DLC suggestions from v3 materialized dependency ranges,
-     shown as advisory because only adopting authors publish them.
   4. Deferred until a Premium account is available to test: Premium direct
      downloads via v1 `download_link.json` without an `nxm://` link.
   In parallel, ask the Nexus Community team to register LGMod for SSO or an
@@ -670,12 +806,24 @@ Cache management is exposed as `lgm cache status|gc`, with `--dry-run` support.
 - **M4 — v0.1 polish**: conflict report and
   captured-output UI, onboarding, performance validation, recovery docs, and a
   GitHub Release with binaries.
-- **v0.2**: BG3 support under Proton; profiles/loadouts; optional copy/symlink
-  `Materializer` compatibility backends; self-updater.
-- **v0.3**: Minecraft support (Fabric/Forge/NeoForge, Prism instances) +
-  Modrinth integration; candidates to pull forward given its simplicity.
-- **Post**: FF14 (Dalamud/Penumbra), Flatpak Steam/packaging with a host-service
-  design, and additional projection backends where evidence justifies them.
+  Pulled forward for safe troubleshooting: named local mod configurations and a
+  transactional master enable/disable toggle (API 14). These persist installed
+  mod/version identities, enabled states and explicit file-conflict choices;
+  restore is all-or-nothing and does not restore missing payloads or in-game
+  settings. This is a snapshot of the current registry, not the full isolated
+  profile/version-switching architecture scheduled below.
+- **Multi-game step 0** (may start alongside M3/M4): extract
+  `GameIntegration`, typed game identities, launch modes and core load order
+  (see Projection strategy). CP77 acceptance evidence is rerun afterwards.
+- **v0.2**: Minecraft support (Prism instances first;
+  Fabric/Forge/NeoForge/Quilt) + Modrinth and `.mrpack` import;
+  profiles/loadouts; optional copy/symlink `Materializer` compatibility
+  backends; self-updater.
+- **v0.3**: BG3 support under Proton (pak metadata, generated
+  `modsettings.lsx`, Script Extender checks).
+- **Post**: FF14 Penumbra handoff, RimWorld/Factorio candidates, Flatpak
+  Steam/packaging with a host-service design, and additional projection
+  backends where evidence justifies them.
 
 ## v0.1 success criteria
 
@@ -761,6 +909,7 @@ On a real Steam CP77 install under Proton:
 - Daemon activation default: portable race-safe launcher vs systemd user socket
   when both are available — decide during M0b using the M0a lifecycle evidence.
 
-Resolved: profiles land in v0.2 (schema is profile-ready from v0.1); Tauri
+Resolved: full isolated profiles land in v0.2; named current-registry snapshots
+were pulled forward into v0.1 for reversible testing (see M4 above). Tauri
 updater deferred to v0.2; migration tooling follows the selected database layer
 and is embedded into `lgmd` rather than hand-rolled.

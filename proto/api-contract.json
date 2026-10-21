@@ -1,10 +1,64 @@
 {
-  "version": 12,
+  "version": 17,
   "package": "lgmod.daemon.v1",
   "services": [
     "Lgmd"
   ],
   "messages": {
+    "MinecraftWorkspaceRequest": {
+      "1": {
+        "name": "game_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "instances_directory",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "action",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "path",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "mod_id",
+        "type": "string",
+        "repeated": false
+      },
+      "6": {
+        "name": "enabled",
+        "type": "bool",
+        "repeated": false
+      },
+      "7": {
+        "name": "name",
+        "type": "string",
+        "repeated": false
+      },
+      "8": {
+        "name": "payload_kind",
+        "type": "string",
+        "repeated": false
+      },
+      "9": {
+        "name": "override_warnings",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "MinecraftWorkspaceReply": {
+      "1": {
+        "name": "workspace_json",
+        "type": "string",
+        "repeated": false
+      }
+    },
     "ResetSettingsRequest": {
       "1": {
         "name": "game_app_id",
@@ -15,6 +69,76 @@
         "name": "owner",
         "type": "string",
         "repeated": false
+      }
+    },
+    "SetAllModsEnabledRequest": {
+      "1": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "enabled",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "SaveModConfigurationRequest": {
+      "1": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "name",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "ModConfigurationRequest": {
+      "1": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "configuration_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "ModConfiguration": {
+      "1": {
+        "name": "id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "name",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "created_at",
+        "type": "uint64",
+        "repeated": false
+      },
+      "4": {
+        "name": "mod_count",
+        "type": "uint32",
+        "repeated": false
+      },
+      "5": {
+        "name": "enabled_count",
+        "type": "uint32",
+        "repeated": false
+      }
+    },
+    "ModConfigurations": {
+      "1": {
+        "name": "configurations",
+        "type": "ModConfiguration",
+        "repeated": true
       }
     },
     "SettingsStatus": {
@@ -198,6 +322,109 @@
         "repeated": true
       }
     },
+    "ListPrismInstancesRequest": {
+      "1": {
+        "name": "instances_directory",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "ListPrismInstancesReply": {
+      "1": {
+        "name": "instances_directory",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "instances",
+        "type": "PrismInstance",
+        "repeated": true
+      },
+      "3": {
+        "name": "issues",
+        "type": "PrismDiscoveryIssue",
+        "repeated": true
+      }
+    },
+    "PrismInstance": {
+      "1": {
+        "name": "game_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "instance_id",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "name",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "instance_directory",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "game_directory",
+        "type": "string",
+        "repeated": false
+      },
+      "6": {
+        "name": "minecraft_version",
+        "type": "string",
+        "repeated": false
+      },
+      "7": {
+        "name": "loader",
+        "type": "string",
+        "repeated": false
+      },
+      "8": {
+        "name": "loader_version",
+        "type": "string",
+        "repeated": false
+      },
+      "9": {
+        "name": "java_override",
+        "type": "string",
+        "repeated": false
+      },
+      "10": {
+        "name": "warnings",
+        "type": "string",
+        "repeated": true
+      },
+      "11": {
+        "name": "can_import",
+        "type": "bool",
+        "repeated": false
+      },
+      "12": {
+        "name": "can_launch",
+        "type": "bool",
+        "repeated": false
+      },
+      "13": {
+        "name": "last_played",
+        "type": "uint64",
+        "repeated": false
+      }
+    },
+    "PrismDiscoveryIssue": {
+      "1": {
+        "name": "instance_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "detail",
+        "type": "string",
+        "repeated": false
+      }
+    },
     "Game": {
       "1": {
         "name": "app_id",
@@ -233,11 +460,78 @@
         "name": "state",
         "type": "string",
         "repeated": false
+      },
+      "8": {
+        "name": "capabilities",
+        "type": "GameCapabilities",
+        "repeated": false
+      }
+    },
+    "GameCapabilities": {
+      "1": {
+        "name": "family",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "launch_mode",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "can_import",
+        "type": "bool",
+        "repeated": false
+      },
+      "4": {
+        "name": "can_manage_mods",
+        "type": "bool",
+        "repeated": false
+      },
+      "5": {
+        "name": "can_prepare",
+        "type": "bool",
+        "repeated": false
+      },
+      "6": {
+        "name": "can_activate",
+        "type": "bool",
+        "repeated": false
+      },
+      "7": {
+        "name": "can_launch",
+        "type": "bool",
+        "repeated": false
+      },
+      "8": {
+        "name": "can_settings",
+        "type": "bool",
+        "repeated": false
+      },
+      "9": {
+        "name": "can_conflicts",
+        "type": "bool",
+        "repeated": false
+      },
+      "10": {
+        "name": "can_nexus",
+        "type": "bool",
+        "repeated": false
+      },
+      "11": {
+        "name": "can_load_order",
+        "type": "bool",
+        "repeated": false
       }
     },
     "PreviewArchiveRequest": {
       "1": {
         "name": "path",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "game_id",
         "type": "string",
         "repeated": false
       }
@@ -566,6 +860,13 @@
         "repeated": false
       }
     },
+    "GameSessionsReply": {
+      "1": {
+        "name": "session_ids",
+        "type": "string",
+        "repeated": true
+      }
+    },
     "ActivateRequest": {
       "1": {
         "name": "game_app_id",
@@ -724,6 +1025,11 @@
       },
       "10": {
         "name": "archive_format",
+        "type": "string",
+        "repeated": false
+      },
+      "11": {
+        "name": "nexus_category",
         "type": "string",
         "repeated": false
       }
@@ -1054,6 +1360,24 @@
       "clientStream": false,
       "serverStream": false
     },
+    "ListPrismInstances": {
+      "input": "ListPrismInstancesRequest",
+      "output": "ListPrismInstancesReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "MinecraftWorkspace": {
+      "input": "MinecraftWorkspaceRequest",
+      "output": "MinecraftWorkspaceReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "ListGameSessions": {
+      "input": "SessionRequest",
+      "output": "GameSessionsReply",
+      "clientStream": false,
+      "serverStream": false
+    },
     "PreviewArchive": {
       "input": "PreviewArchiveRequest",
       "output": "ArchivePreviewReply",
@@ -1117,6 +1441,36 @@
     "SetModEnabled": {
       "input": "SetModEnabledRequest",
       "output": "SetModEnabledReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "SetAllModsEnabled": {
+      "input": "SetAllModsEnabledRequest",
+      "output": "ListModsReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "ListModConfigurations": {
+      "input": "ListModsRequest",
+      "output": "ModConfigurations",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "SaveModConfiguration": {
+      "input": "SaveModConfigurationRequest",
+      "output": "ModConfiguration",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "ApplyModConfiguration": {
+      "input": "ModConfigurationRequest",
+      "output": "ListModsReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "DeleteModConfiguration": {
+      "input": "ModConfigurationRequest",
+      "output": "ModConfigurations",
       "clientStream": false,
       "serverStream": false
     },

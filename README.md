@@ -67,6 +67,18 @@ and their real-game evidence boundary. The remaining milestones are tracked in
 The current M1 smoke test and supported archive layouts are documented in
 [`docs/m1/README.md`](docs/m1/README.md).
 
+Active next-game work is [Minecraft through native Prism](docs/minecraft/README.md).
+`target/debug/lgm prism-instances` performs read-only instance discovery. The
+Minecraft branch adds a real desktop instance hub plus namespaced registry
+ownership, four-loader jar/dependency inventory, local mod/pack imports, saved
+loadouts and native Prism launch/recovery (API/schema 17). Existing Steam data is
+backed up and migrated transactionally without rescanning game files. Minecraft
+payloads are projected over existing mod/pack directories; worlds and settings
+remain normal writable instance state. `lgm minecraft <folder-id>` exposes the
+same workspace from the CLI. See the integration guide before upgrading or
+restoring an older registry. Cyberpunk frame-generation exit
+troubleshooting is [parked with an accepted workaround](docs/m2/frame-generation-compatibility.md).
+
 M2 gameplay and read-only activation/deactivation tests are documented in
 [`docs/m2/README.md`](docs/m2/README.md).
 The tested nine-mod loadout now has positive startup evidence for CET, RED4ext,
