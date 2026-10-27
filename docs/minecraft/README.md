@@ -78,6 +78,11 @@ graphics settings or launcher-owned instance metadata.
 - Search/Ctrl+F, sortable optional columns, loader filtering/grouping, pinning,
   archive/restore, custom native instances-folder selection and instance navigation
   operate on real discovery records. Archiving only hides a row in LGMod.
+- Instance columns have draggable dividers, keyboard width controls and saved
+  widths, including the Instance name column. Double-click a divider to reset it,
+  or use **Reset column widths** in the column chooser. Hidden columns retain
+  their widths. A horizontal scroller preserves readable names in narrow windows;
+  row/column menus remain outside it so edge controls are not clipped.
 - Last played reads Prism's persisted `lastLaunchTime` (milliseconds converted to
   Unix seconds in discovery), including launches made outside LGMod when Prism
   records game time. The column sorts newest first on its first click, preserves
@@ -284,7 +289,9 @@ an explicit operation with the service stopped and the retained backup, not a me
    plans and safe projection of existing payload roots.
 5. **Complete:** native Prism handoff, Java directory/mount/lifetime verification,
    daemon-restart survival and explicit interrupted-session recovery.
-6. **Next:** Modrinth metadata/downloads and reviewed `.mrpack` imports. CurseForge,
+6. **Complete:** explicit Modrinth hash identification of installed JARs, cached
+   source/version details and browser links. See [Modrinth identification](modrinth.md).
+7. **Next:** reviewed Modrinth downloads/updates and `.mrpack` imports. CurseForge,
    official-launcher support and loader/Java management remain outside this slice.
 
 ## Implementation verification — 2026-10-17

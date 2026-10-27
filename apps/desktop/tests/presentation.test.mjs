@@ -1,7 +1,23 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { launchBlocker, sessionView, reportView, reportContext, gameStatus, overviewVisibility, sourceCandidates, sourceNeedsChoice } from "../src/presentation.mjs";
+import { launchBlocker, preparationIssue, preparationValidity, sessionView, reportView, reportContext, gameStatus, overviewVisibility, sourceCandidates, sourceNeedsChoice } from "../src/presentation.mjs";
+
+test("Steam build and folder changes explain re-preparation before launch",()=>{
+  const reason=preparationIssue({generationId:'old-plan',state:'build_changed',gameBuildId:'20383525'},'20494547');
+  assert.equal(reason,'Steam build changed (20383525 → 20494547). Prepare again for the installed version.');
+  assert.equal(launchBlocker({healthy:true,busy:false,prepared:false,settingsBlocked:false,steamConfigured:true,preparationReason:reason}),reason);
+  assert.match(preparationIssue({generationId:'old-plan',state:'installation_changed',gameBuildId:'20383525'}),/installation folder changed/);
+  assert.doesNotMatch(preparationIssue({generationId:'old-plan',state:'retired',gameBuildId:'20383525'}),/Steam build changed/);
+  assert.match(preparationIssue({generationId:'',state:'',gameBuildId:''}),/hasn’t been prepared/);
+  const state={integrated:true,healthy:true,session:{present:false,state:'',launchState:''},preparing:false,prepared:false,settingsBlocked:false,steamConfigured:true};
+  assert.equal(gameStatus(state).label,'Needs prepare');
+  assert.equal(gameStatus({...state,session:{present:true,state:'mounted',launchState:'running'}}).label,'Running');
+  const legacy={prepared:true,generationId:'old-plan',state:'prepared',gameBuildId:'20383525'};
+  assert.deepEqual(preparationValidity(legacy,'20494547'),{prepared:false,state:'build_changed'});
+  assert.deepEqual(preparationValidity(legacy,'20383525'),{prepared:true,state:'prepared'});
+  assert.deepEqual(legacy,{prepared:true,generationId:'old-plan',state:'prepared',gameBuildId:'20383525'});
+});
 
 test("a loaded framework cannot hide an abnormal or unconfirmed game exit", () => {
   const report = {game_started: true, projection_visible: true, frameworks: [], failures: {failures: [], dropped: 0}, cleanup: "unmounted", summary: "Settings retained without publication"};
@@ -42,12 +58,12 @@ test("source review includes unselected matches and excludes unchecked, unmatche
   assert.equal(sourceNeedsChoice({selectedFileId: 2, candidates: [{fileId: 1}, {fileId: 2}]}), false);
 });
 
-test("shutdown diagnostics are opt-in per launch, named clearly, with bounded-retention warning", () => {
+test("shutdown diagnostics are opt-in per launch, named clearly, with a log-size warning", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const cli = readFileSync(new URL("../../../crates/lgm/src/main.rs", import.meta.url), "utf8");
   assert.match(app, /onClick=\{\(\) => void playModded\(false\)\}/);
   assert.match(app, /playModded\(true\).*Play with shutdown diagnostics/);
-  assert(app.includes("live logs may be large"));
+  assert(app.includes("Logs may be large"));
   assert(cli.includes('if !ticket.proton_log_dir.is_empty()'));
   assert(cli.includes("WINEDEBUG=-all,+timestamp,+pid,+tid,+loaddll,+seh,+process"));
 });
@@ -110,13 +126,12 @@ test("overview retains useful information without a miniature mod list", () => {
 test("historical reports show their date and policy without claiming a successful retest", () => {
   const session = {present: false, reportSavedAt: 1791976201, currentPolicyVersion: 5};
   const info = reportContext({policy_version: 4}, session);
-  assert.match(info.label, /historical/);
+  assert.equal(info.label, "Last session");
   assert.match(info.savedAt, /2026/);
   assert.equal(info.policyLabel, "Report policy 4 · current build policy 5");
-  assert.match(info.note, /older write policy/);
-  assert.match(info.note, /not a retest/);
-  assert.doesNotMatch(reportContext({policy_version: 5}, session).note, /older write policy/);
-  assert.doesNotMatch(reportContext({policy_version: 6}, session).note, /older write policy/);
+  assert.match(info.note, /older version/);
+  assert.doesNotMatch(reportContext({policy_version: 5}, session).note, /older version/);
+  assert.doesNotMatch(reportContext({policy_version: 6}, session).note, /older version/);
   const live = reportContext({policy_version: 4}, {...session, present: true});
   assert.equal(live.label, "Current session");
   assert.match(live.note, /Live session/);
@@ -144,8 +159,8 @@ test("launch gating explains setup, cached preparation and incompatible state", 
   const ready = { healthy: true, busy: false, prepared: true, settingsBlocked: false, steamConfigured: true };
   assert.equal(launchBlocker(ready), "");
   for (const field of ["healthy", "prepared", "steamConfigured"]) assert.notEqual(launchBlocker({ ...ready, [field]: false }), "");
-  assert.match(launchBlocker({ ...ready, prepared: false }), /cached baseline/);
-  assert.match(launchBlocker({ ...ready, settingsBlocked: true }), /affected owner/);
+  assert.match(launchBlocker({ ...ready, prepared: false }), /Prepare/);
+  assert.match(launchBlocker({ ...ready, settingsBlocked: true }), /incompatible settings/);
 });
 test("build, cleanup and running game cannot offer deactivation", () => {
   for (const session of [{ state: "preparing", launchState: "" }, { state: "draining", launchState: "" }, { state: "mounted", launchState: "redmod-build" }, { state: "mounted", launchState: "running" }]) assert.equal(sessionView(session).canDeactivate, false);
@@ -160,7 +175,7 @@ test("missing evidence and empty logs cannot turn green", () => {
   assert.equal(reportView({ ...report, failures: {failures:[],dropped:1} }).tone, "error");
   const deployed = reportView({ ...report, redmod:{phase:"gameplay",deployment_only:true} });
   assert.equal(deployed.tone, "ready");
-  assert.match(deployed.detail, /not launched/);
+  assert.match(deployed.detail, /without launching/);
 });
 test("game status never reports ready before the plan, settings and Steam setup are", () => {
   const idle = { present: false, state: "", launchState: "" };

@@ -46,6 +46,8 @@ struct Arguments {
     diagnostics: Option<PathBuf>,
     #[arg(long)]
     startup_progress: Option<PathBuf>,
+    #[arg(long)]
+    source_verification_receipt: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -161,9 +163,22 @@ fn main() -> Result<()> {
             .context("mountpoint is outside game root")?
     };
     let store_root = arguments.store_root.canonicalize()?;
-    generation.verify_sources_beneath_with_progress(&store_root, |completed, total, path| {
-        startup.update(Phase::Verifying, completed, total, path)
-    })?;
+    let verified = lgm_core::source_verification::verify(
+        &generation,
+        &store_root,
+        arguments.source_verification_receipt.as_ref().map(|path| {
+            lgm_core::source_verification::SessionReceipt {
+                path,
+                session_id: &arguments.session_id,
+                mount_token: &arguments.mount_token,
+            }
+        }),
+        |completed, total, path| startup.update(Phase::Verifying, completed, total, path),
+    )?;
+    eprintln!(
+        "Source verification: {} bytes hashed, {} unchanged files reused",
+        verified.hashed_bytes, verified.reused_files
+    );
     let policy = arguments
         .policy
         .as_ref()

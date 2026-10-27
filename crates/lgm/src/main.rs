@@ -44,7 +44,7 @@ enum Command {
     /// Inspect/manage one native Prism instance; prints the shared workspace JSON.
     Minecraft {
         instance: String,
-        #[arg(default_value="inspect",value_parser=["inspect","refresh_versions","import","enable","enable_all","remove","save_configuration","apply_configuration","delete_configuration","prepare","launch","recover"])]
+        #[arg(default_value="inspect",value_parser=["inspect","identify_sources","refresh_sources","refresh_versions","import","enable","enable_all","remove","save_configuration","apply_configuration","delete_configuration","prepare","launch","recover"])]
         action: String,
         #[arg(long)]
         instances_dir: Option<PathBuf>,
@@ -87,6 +87,12 @@ enum Command {
     },
     /// Identify all installed mod archives in one durable, cancellable operation.
     IdentifyAll {
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Check identified Nexus mods for newer files in their update groups.
+    CheckUpdates {
+        /// Bypass the one-hour cache (results less than one minute old are reused).
         #[arg(long)]
         refresh: bool,
     },
@@ -426,6 +432,21 @@ async fn main() -> Result<()> {
         Command::Info { mod_id } => {
             let details = client.get_mod(GetModRequest { mod_id }).await?.into_inner();
             let item = details.r#mod.context("daemon returned no mod")?;
+            if let Some(update) = &item.nexus_update {
+                println!(
+                    "  Nexus update: {} (checked {})\n  {}",
+                    update.state, update.checked_at, update.reason
+                );
+                if let Some(latest) = &update.latest {
+                    println!(
+                        "  {} → {}\n  https://www.nexusmods.com/cyberpunk2077/mods/{}?tab=files&file_id={}",
+                        update.installed_version,
+                        latest.version,
+                        update.nexus_mod_id,
+                        latest.file_id
+                    );
+                }
+            }
             println!(
                 "{}\n  id: {}\n  enabled: {}\n  version: {}\n  archive: {}\n  files:",
                 item.name, item.id, item.enabled, item.version_id, item.archive_hash
@@ -481,6 +502,31 @@ async fn main() -> Result<()> {
                 .await?
                 .into_inner();
             println!("Nexus identification operation: {}", operation.id);
+            let mut stream = client
+                .watch_operation(GetOperationRequest {
+                    operation_id: operation.id,
+                })
+                .await?
+                .into_inner();
+            while let Some(operation) = stream.message().await? {
+                println!(
+                    "{} / {}: {}",
+                    operation.completed_units, operation.total_units, operation.message
+                );
+                if operation.state == "failed" {
+                    bail!("{}", operation.error);
+                }
+            }
+        }
+        Command::CheckUpdates { refresh } => {
+            let operation = client
+                .start_check_nexus_updates(lgm_proto::daemon::CheckNexusUpdatesRequest {
+                    game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
+                    refresh,
+                })
+                .await?
+                .into_inner();
+            println!("Nexus update operation: {}", operation.id);
             let mut stream = client
                 .watch_operation(GetOperationRequest {
                     operation_id: operation.id,

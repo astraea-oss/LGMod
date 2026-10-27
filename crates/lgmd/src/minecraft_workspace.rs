@@ -1,5 +1,6 @@
 //! Native Prism workspace operations. This module never invokes Steam hooks.
 use crate::database::Database;
+use crate::modrinth;
 use anyhow::{Context, Result, bail};
 use lgm_core::{
     baseline::{ObservedBaseline, hash_file},
@@ -20,7 +21,8 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Mutex,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -56,6 +58,8 @@ struct Workspace {
     sessions: Vec<String>,
     #[serde(default)]
     frozen_inventory: Option<Inventory>,
+    #[serde(default)]
+    modrinth: BTreeMap<String, modrinth::Record>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,6 +80,7 @@ struct Snapshot {
     projection_roots: Vec<String>,
     session: Option<Session>,
     can_launch: bool,
+    modrinth_sources: BTreeMap<String, modrinth::Source>,
 }
 
 fn save(
@@ -93,6 +98,199 @@ fn save(
             .context("Non-UTF8 instance directory")?,
         &serde_json::to_string(workspace)?,
     )
+}
+fn load(database: &Database, instance: &PrismInstance) -> Result<Workspace> {
+    if let Some((directory, json)) = database.minecraft_workspace(instance.game_id.as_str())? {
+        if Path::new(&directory) != instance.instance_directory {
+            bail!(
+                "This Prism folder ID is registered at another data root; select its original folder to avoid mixing instance data"
+            );
+        }
+        Ok(serde_json::from_str(&json)?)
+    } else {
+        Ok(Workspace::default())
+    }
+}
+
+fn jar_targets(inventory: &Inventory, workspace: &Workspace) -> Vec<(String, PathBuf)> {
+    inventory
+        .jars
+        .iter()
+        .map(|jar| {
+            let id = workspace
+                .mods
+                .iter()
+                .find(|m| m.source == jar.path)
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| format!("external:{}", jar.filename));
+            (id, jar.path.clone())
+        })
+        .collect()
+}
+struct Identification {
+    instance: PrismInstance,
+    targets: Vec<(String, PathBuf, modrinth::Record)>,
+}
+fn collect_identification(
+    paths: &AppPaths,
+    database: &Database,
+    request: &MinecraftWorkspaceRequest,
+) -> Result<Identification> {
+    let _lock = WORKSPACE_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Workspace lock poisoned"))?;
+    let instance = instance(request)?;
+    let workspace = load(database, &instance)?;
+    ensure_idle(paths, &instance, &workspace)?;
+    let inventory = inventory(paths, &instance, &workspace)?;
+    let targets: Vec<_> = jar_targets(&inventory, &workspace)
+        .into_iter()
+        .filter(|(id, _)| request.mod_id.is_empty() || *id == request.mod_id)
+        .collect();
+    if !request.mod_id.is_empty() && targets.is_empty() {
+        bail!("Mod does not belong to this instance");
+    }
+    if targets.len() > 2000 {
+        bail!("Identify at most 2000 mod files at a time");
+    }
+    let now = runtime::now();
+    let mut bytes = 0u64;
+    let mut pending = Vec::new();
+    for (id, path) in targets {
+        let prior = workspace.modrinth.get(&id).filter(|r| r.current(&path));
+        let cache_age = if request.action == "refresh_sources" {
+            60
+        } else {
+            24 * 60 * 60
+        };
+        if prior.is_some_and(|r| {
+            now.saturating_sub(r.source.checked_at) < cache_age
+                || now.saturating_sub(r.source.attempted_at) < 60
+        }) {
+            continue;
+        }
+        let identity = (|| -> Result<modrinth::Identity> {
+            bytes = bytes.saturating_add(path.symlink_metadata()?.len());
+            if bytes > 16 * 1024 * 1024 * 1024 {
+                bail!(
+                    "Identification exceeds the 16 GiB read limit; identify individual mods instead"
+                );
+            }
+            let identity = modrinth::identity(&path)?;
+            if let Some(m) = workspace.mods.iter().find(|m| m.id == id)
+                && identity.sha256 != m.sha256
+            {
+                bail!("Stored mod failed its SHA-256 check; no lookup was sent");
+            }
+            Ok(identity)
+        })();
+        let record = match identity {
+            Ok(identity) => modrinth::Record {
+                source: modrinth::Source {
+                    sha256: identity.sha256.clone(),
+                    sha512: identity.sha512.clone(),
+                    attempted_at: now,
+                    ..prior
+                        .filter(|r| r.source.sha512 == identity.sha512)
+                        .map(|r| r.source.clone())
+                        .unwrap_or_default()
+                },
+                identity: Some(identity),
+            },
+            Err(error) => modrinth::Record {
+                identity: None,
+                source: modrinth::Source {
+                    attempted_at: now,
+                    error: Some(format!("{error:#}")),
+                    ..Default::default()
+                },
+            },
+        };
+        pending.push((id, path, record));
+    }
+    Ok(Identification {
+        instance,
+        targets: pending,
+    })
+}
+fn publish_identification(
+    paths: &AppPaths,
+    database: &Database,
+    identification: Identification,
+) -> Result<()> {
+    let _lock = WORKSPACE_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Workspace lock poisoned"))?;
+    let mut workspace = load(database, &identification.instance)?;
+    // A concurrent launch/edit may have happened while HTTP was in flight.
+    // Never overwrite that workspace or inspect its live projection.
+    ensure_idle(paths, &identification.instance, &workspace)?;
+    let inventory = inventory(paths, &identification.instance, &workspace)?;
+    let targets: BTreeMap<_, _> = jar_targets(&inventory, &workspace).into_iter().collect();
+    workspace.modrinth.retain(|id, _| targets.contains_key(id));
+    for (id, path, record) in identification.targets {
+        if targets.get(&id) == Some(&path) && (record.identity.is_none() || record.current(&path)) {
+            workspace.modrinth.insert(id, record);
+        }
+    }
+    save(paths, database, &identification.instance, &workspace)
+}
+pub async fn identify(
+    paths: Arc<AppPaths>,
+    database: Arc<Database>,
+    request: MinecraftWorkspaceRequest,
+) -> Result<String> {
+    let _permit = modrinth::LOOKUP_LOCK
+        .try_acquire()
+        .context("Modrinth identification is already running")?;
+    identify_with_api(paths, database, request, modrinth::Api::new()?).await
+}
+async fn identify_with_api(
+    paths: Arc<AppPaths>,
+    database: Arc<Database>,
+    request: MinecraftWorkspaceRequest,
+    mut api: modrinth::Api,
+) -> Result<String> {
+    let (p, db, r) = (paths.clone(), database.clone(), request.clone());
+    let mut identification =
+        tokio::task::spawn_blocking(move || collect_identification(&p, &db, &r)).await??;
+    let hashes: Vec<_> = identification
+        .targets
+        .iter()
+        .filter_map(|(_, _, r)| r.identity.as_ref().map(|i| i.sha512.clone()))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    for batch in hashes.chunks(modrinth::BATCH_SIZE) {
+        let result = tokio::time::timeout_at(deadline, api.lookup(batch))
+            .await
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "Modrinth identification timed out; try again later"
+                ))
+            });
+        let now = runtime::now();
+        for (_, _, record) in &mut identification.targets {
+            if !batch.contains(&record.source.sha512) {
+                continue;
+            }
+            record.source.attempted_at = now;
+            match &result {
+                Ok(results) => {
+                    record.source.version = results.get(&record.source.sha512).cloned().flatten();
+                    record.source.checked_at = now;
+                    record.source.error = None;
+                }
+                Err(error) => record.source.error = Some(format!("{error:#}")),
+            }
+        }
+    }
+    let (p, db) = (paths.clone(), database.clone());
+    tokio::task::spawn_blocking(move || publish_identification(&p, &db, identification)).await??;
+    let mut inspect = request;
+    inspect.action = "inspect".into();
+    tokio::task::spawn_blocking(move || execute(&paths, &database, inspect)).await?
 }
 fn instance(request: &MinecraftWorkspaceRequest) -> Result<PrismInstance> {
     let id: lgm_core::game_id::GameId = request.game_id.parse()?;
@@ -559,6 +757,12 @@ fn begin_session(
 ) -> Result<(Plan, Session)> {
     let inventory = inventory(paths, instance, workspace)?;
     let mut plan = prepared_plan(paths, instance, workspace, &inventory)?;
+    let targets: BTreeMap<_, _> = jar_targets(&inventory, workspace).into_iter().collect();
+    workspace.modrinth.retain(|id, record| {
+        targets
+            .get(id)
+            .is_some_and(|path| record.identity.is_none() || record.current(path))
+    });
     // Preparation is a reusable loadout. Mount identities, logs and recovery
     // records belong to a fresh session on every launch, never to its template.
     plan.session_id = Uuid::new_v4().to_string();
@@ -589,18 +793,7 @@ pub fn execute(
         .lock()
         .map_err(|_| anyhow::anyhow!("Workspace lock poisoned"))?;
     let instance = instance(&request)?;
-    let mut workspace = if let Some((directory, json)) =
-        database.minecraft_workspace(instance.game_id.as_str())?
-    {
-        if Path::new(&directory) != instance.instance_directory {
-            bail!(
-                "This Prism folder ID is registered at another data root; select its original folder to avoid mixing instance data"
-            );
-        }
-        serde_json::from_str::<Workspace>(&json)?
-    } else {
-        Workspace::default()
-    };
+    let mut workspace = load(database, &instance)?;
     if request.action != "inspect" && request.action != "recover" {
         ensure_idle(paths, &instance, &workspace)?;
     }
@@ -873,6 +1066,16 @@ pub fn execute(
     } else {
         (false, vec![])
     };
+    let modrinth_sources = jar_targets(&inventory, &workspace)
+        .into_iter()
+        .filter_map(|(id, path)| {
+            let record = workspace.modrinth.get(&id)?;
+            // Live sessions use the last known metadata, alongside frozen inventory;
+            // idle views hide any match whose file identity has changed.
+            (active || record.identity.is_none() || record.current(&path))
+                .then(|| (id, record.source.clone()))
+        })
+        .collect();
     Ok(serde_json::to_string(&Snapshot {
         inventory,
         managed_mods: workspace.mods,
@@ -881,6 +1084,7 @@ pub fn execute(
         projection_roots,
         session,
         can_launch: prism_executable().is_ok(),
+        modrinth_sources,
     })?)
 }
 
@@ -999,6 +1203,248 @@ mod tests {
             ),
         });
         (instance, workspace)
+    }
+
+    #[tokio::test]
+    async fn modrinth_identification_is_exact_cached_persistent_and_keeps_preparation_and_originals()
+     {
+        let (_temp, paths, database, instances) = setup();
+        let root = instances.join("1091500/minecraft/mods");
+        write_jar(&root.join("renamed.jar"), "original", json!({}));
+        fs::copy(
+            root.join("renamed.jar"),
+            root.join("duplicate.jar.disabled"),
+        )
+        .unwrap();
+        write_jar(&root.join("unknown.jar"), "unknown", json!({}));
+        let (instance, workspace) = prepared_fixture(&paths, &instances);
+        save(&paths, &database, &instance, &workspace).unwrap();
+        let before = serde_json::to_value(&workspace).unwrap();
+        let file_hashes: BTreeMap<_, _> = fs::read_dir(&root)
+            .unwrap()
+            .map(|p| {
+                let path = p.unwrap().path();
+                let hash = hash_file(&path).unwrap();
+                (path, hash)
+            })
+            .collect();
+        let hash = modrinth::identity(&root.join("renamed.jar"))
+            .unwrap()
+            .sha512;
+        let (endpoint, server) = modrinth::tests::server(vec![
+            (
+                200,
+                String::new(),
+                json!({hash.clone():modrinth::tests::version(&hash)}).to_string(),
+            ),
+            (
+                200,
+                String::new(),
+                json!([{"id":"Project1","title":"Confirmed project"}]).to_string(),
+            ),
+        ]);
+        let (paths, database) = (Arc::new(paths), Arc::new(database));
+        let request = request(&instances, "identify_sources");
+        let result: Value = serde_json::from_str(
+            &identify_with_api(
+                paths.clone(),
+                database.clone(),
+                request.clone(),
+                modrinth::Api::at(&endpoint).unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["prepared"], true);
+        assert_eq!(
+            result["modrinthSources"]["external:renamed.jar"]["version"]["projectId"],
+            "Project1"
+        );
+        assert_eq!(
+            result["modrinthSources"]["external:duplicate.jar.disabled"]["version"]["projectId"],
+            "Project1"
+        );
+        assert!(result["modrinthSources"]["external:unknown.jar"]["version"].is_null());
+        assert!(
+            result["modrinthSources"]["external:unknown.jar"]["checkedAt"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        let requests = server.join().unwrap();
+        let body: Value =
+            serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["hashes"].as_array().unwrap().len(), 2);
+        assert!(!requests[0].contains("renamed.jar"));
+        assert!(!requests[0].contains(root.to_str().unwrap()));
+        let mut after: Value = serde_json::from_str(
+            &database
+                .minecraft_workspace(instance.game_id.as_str())
+                .unwrap()
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        after["modrinth"] = json!({});
+        assert_eq!(after, before);
+        for (file, hash) in &file_hashes {
+            assert_eq!(hash_file(file).unwrap(), *hash);
+        }
+        assert!(
+            database
+                .minecraft_workspace("prism:other")
+                .unwrap()
+                .is_none()
+        );
+        // Cached matches and negatives perform no HTTP, including after reopen.
+        drop(database);
+        let database = Arc::new(Database::open(&paths.database).unwrap());
+        let cached: Value = serde_json::from_str(
+            &identify_with_api(
+                paths.clone(),
+                database.clone(),
+                request,
+                modrinth::Api::at("http://127.0.0.1:1").unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cached["modrinthSources"], result["modrinthSources"]);
+        assert_eq!(cached["prepared"], true);
+        // A failed refresh preserves the exact old match, its timestamp and plan.
+        let mut workspace = load(&database, &instance).unwrap();
+        let old = workspace.modrinth.get_mut("external:renamed.jar").unwrap();
+        old.source.checked_at = 1;
+        old.source.attempted_at = 1;
+        save(&paths, &database, &instance, &workspace).unwrap();
+        let (endpoint, server) = modrinth::tests::server(vec![(503, String::new(), "{}".into())]);
+        let mut refresh = super::tests::request(&instances, "refresh_sources");
+        refresh.mod_id = "external:renamed.jar".into();
+        let refreshed: Value = serde_json::from_str(
+            &identify_with_api(
+                paths.clone(),
+                database.clone(),
+                refresh,
+                modrinth::Api::at(&endpoint).unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(refreshed["prepared"], true);
+        let source = &refreshed["modrinthSources"]["external:renamed.jar"];
+        assert_eq!(
+            source["version"],
+            result["modrinthSources"]["external:renamed.jar"]["version"]
+        );
+        assert_eq!(source["checkedAt"], 1);
+        assert!(source["error"].as_str().unwrap().contains("503"));
+        write_jar(&root.join("renamed.jar"), "changed", json!({}));
+        let changed = run(
+            &paths,
+            &database,
+            super::tests::request(&instances, "inspect"),
+        );
+        assert!(
+            changed["modrinthSources"]
+                .get("external:renamed.jar")
+                .is_none()
+        );
+        assert_eq!(changed["prepared"], false);
+    }
+
+    #[test]
+    fn identification_merge_preserves_concurrent_edits_and_skips_changed_or_removed_files() {
+        let (_temp, paths, database, instances) = setup();
+        let jar = instances.join("1091500/minecraft/mods/original.jar");
+        write_jar(&jar, "original", json!({}));
+        let (instance, workspace) = prepared_fixture(&paths, &instances);
+        save(&paths, &database, &instance, &workspace).unwrap();
+        let identification =
+            collect_identification(&paths, &database, &request(&instances, "identify_sources"))
+                .unwrap();
+        let mut toggle = request(&instances, "enable");
+        toggle.mod_id = "external:original.jar".into();
+        toggle.enabled = false;
+        run(&paths, &database, toggle);
+        publish_identification(&paths, &database, identification).unwrap();
+        let workspace = load(&database, &instance).unwrap();
+        assert!(workspace.prepared.is_none());
+        assert!(!workspace.external["original.jar"]);
+        let identification =
+            collect_identification(&paths, &database, &request(&instances, "refresh_sources"))
+                .unwrap();
+        write_jar(&jar, "replacement", json!({}));
+        publish_identification(&paths, &database, identification).unwrap();
+        let result = run(&paths, &database, request(&instances, "inspect"));
+        assert!(
+            result["modrinthSources"]
+                .get("external:original.jar")
+                .is_none()
+        );
+        let identification =
+            collect_identification(&paths, &database, &request(&instances, "refresh_sources"))
+                .unwrap();
+        fs::remove_file(jar).unwrap();
+        publish_identification(&paths, &database, identification).unwrap();
+        assert!(load(&database, &instance).unwrap().modrinth.is_empty());
+    }
+
+    #[test]
+    fn identification_refuses_corrupt_imports_foreign_mods_and_unresolved_sessions() {
+        let (temp, paths, database, instances) = setup();
+        let jar = temp.path().join("import.jar");
+        write_jar(&jar, "original", json!({}));
+        let mut import = request(&instances, "import");
+        import.path = jar.display().to_string();
+        import.payload_kind = "mods".into();
+        let imported = run(&paths, &database, import);
+        let id = imported["managedMods"][0]["id"].as_str().unwrap();
+        let source = Path::new(imported["managedMods"][0]["source"].as_str().unwrap());
+        fs::set_permissions(source, fs::Permissions::from_mode(0o600)).unwrap();
+        write_jar(source, "corrupted", json!({}));
+        let identification =
+            collect_identification(&paths, &database, &request(&instances, "identify_sources"))
+                .unwrap();
+        assert_eq!(identification.targets.len(), 1);
+        assert!(identification.targets[0].2.identity.is_none());
+        assert!(
+            identification.targets[0]
+                .2
+                .source
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("SHA-256")
+        );
+        let mut foreign = request(&instances, "identify_sources");
+        foreign.game_id = "prism:other".into();
+        foreign.mod_id = id.into();
+        assert!(collect_identification(&paths, &database, &foreign).is_err());
+        let instance = instance(&request(&instances, "inspect")).unwrap();
+        let mut workspace = load(&database, &instance).unwrap();
+        let session_id = Uuid::new_v4().to_string();
+        let directory = paths.sessions_dir.join(&session_id);
+        fs::create_dir(&directory).unwrap();
+        lgm_core::session_report::write_atomic(
+            &directory.join("minecraft-state.json"),
+            &Session {
+                id: session_id.clone(),
+                state: "recovery_required".into(),
+                updated_at: runtime::now(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        workspace.sessions.push(session_id);
+        save(&paths, &database, &instance, &workspace).unwrap();
+        assert!(
+            collect_identification(&paths, &database, &request(&instances, "identify_sources"))
+                .is_err()
+        );
     }
 
     #[test]

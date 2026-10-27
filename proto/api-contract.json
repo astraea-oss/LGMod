@@ -1,5 +1,5 @@
 {
-  "version": 17,
+  "version": 18,
   "package": "lgmod.daemon.v1",
   "services": [
     "Lgmd"
@@ -760,6 +760,87 @@
         "repeated": false
       }
     },
+    "CheckNexusUpdatesRequest": {
+      "1": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "refresh",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "NexusUpdate": {
+      "1": {
+        "name": "checked_at",
+        "type": "uint64",
+        "repeated": false
+      },
+      "2": {
+        "name": "nexus_mod_id",
+        "type": "uint64",
+        "repeated": false
+      },
+      "3": {
+        "name": "installed_file_id",
+        "type": "uint64",
+        "repeated": false
+      },
+      "4": {
+        "name": "installed_version",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "state",
+        "type": "string",
+        "repeated": false
+      },
+      "6": {
+        "name": "reason",
+        "type": "string",
+        "repeated": false
+      },
+      "7": {
+        "name": "latest",
+        "type": "NexusUpdateFile",
+        "repeated": false
+      }
+    },
+    "NexusUpdateFile": {
+      "1": {
+        "name": "file_id",
+        "type": "uint64",
+        "repeated": false
+      },
+      "2": {
+        "name": "name",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "version",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "category",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "uploaded_at",
+        "type": "uint64",
+        "repeated": false
+      },
+      "6": {
+        "name": "changelog",
+        "type": "string",
+        "repeated": true
+      }
+    },
     "SelectModSourceRequest": {
       "1": {
         "name": "mod_id",
@@ -1031,6 +1112,11 @@
       "11": {
         "name": "nexus_category",
         "type": "string",
+        "repeated": false
+      },
+      "12": {
+        "name": "nexus_update",
+        "type": "NexusUpdate",
         "repeated": false
       }
     },
@@ -1416,6 +1502,12 @@
     },
     "StartIdentifySources": {
       "input": "IdentifySourcesRequest",
+      "output": "Operation",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "StartCheckNexusUpdates": {
+      "input": "CheckNexusUpdatesRequest",
       "output": "Operation",
       "clientStream": false,
       "serverStream": false

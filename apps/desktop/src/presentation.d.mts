@@ -1,7 +1,9 @@
 type View = { tone: string; title: string; detail: string; next: string };
 export function overviewVisibility(state: {sessionPresent: boolean; importing: boolean; hasLaunchOptions: boolean; settingsCount: number; hasReport: boolean}): {session: boolean; import: boolean; plan: boolean; steam: boolean; settings: boolean; report: boolean};
 export function reportContext(report: {policy_version?: number}, session: {present: boolean; reportSavedAt?: number; currentPolicyVersion?: number}): {label: string; savedAt: string; policyLabel: string; note: string};
-export function launchBlocker(state: {healthy: boolean; busy: boolean; prepared: boolean; settingsBlocked: boolean; steamConfigured: boolean}): string;
+export function preparationIssue(preparation: {generationId: string; state: string; gameBuildId: string}, currentBuildId?: string): string;
+export function preparationValidity(preparation: {prepared: boolean; generationId: string; state: string; gameBuildId: string}, currentBuildId?: string): {prepared: boolean; state: string};
+export function launchBlocker(state: {healthy: boolean; busy: boolean; prepared: boolean; settingsBlocked: boolean; steamConfigured: boolean; preparationReason?: string}): string;
 export function sessionView(session: {state: string; launchState: string}): {label: string; tone: string; canDeactivate: boolean; hint: string};
 export function reportView(report: {crash?: {reason: string} | null; graceful_shutdown?: boolean; summary: string; game_started: boolean; projection_visible: boolean; cleanup: string; frameworks: {name: string; state: string; evidence: string}[]; failures: {failures: {operation: string; path: string; errno: number}[]; dropped: number}; redmod?: {phase: string; deployment_only?: boolean}}): View;
 export function gameStatus(state: {integrated: boolean; healthy: boolean; session: {present: boolean; state: string; launchState: string}; preparing: boolean; prepared: boolean; settingsBlocked: boolean; steamConfigured: boolean; diagnosticsFailed?: boolean}): {label: string; tone: "ready" | "pending" | "attention" | "error" | "idle"};

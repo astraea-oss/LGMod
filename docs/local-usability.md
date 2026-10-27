@@ -1,5 +1,28 @@
 # Local usability features
 
+Launch payload verification runs in the worker with byte progress. The daemon
+still validates the prepared manifest, registry, baseline and Steam identity
+before starting it; explicit **Verify plan** still hashes all selected files.
+REDmod launches keep a private `verified-sources.json` receipt in that session.
+The completion check and gameplay worker reuse SHA-256 results only when the
+source path, expected digest, size, device/inode and nanosecond mtime/ctime still
+match. New REDmod output is hashed separately. Receipts are bound to the launch
+ID/token, boot, store and game/baseline identity; a missing, invalid or mismatched
+receipt falls back to hashing. Source confinement/symlink checks always run.
+Each new launch verifies its inputs afresh. A handover with only unchanged files
+does not restart the verification progress bar.
+
+Steam discovery now invalidates prepared plans whose frozen baseline has a
+different Steam build ID or installation path. Status also detects this mismatch
+when an older daemon already refreshed the game record. The sidebar shows
+**Needs prepare**, Play is disabled, and Overview/the plan bar explain the build
+or folder change. Failed plan verification refreshes the displayed status. This
+only reads Steam metadata and updates plan state; it does not scan the game,
+re-prepare automatically or change imported mods/settings. Active generations
+remain pinned until session cleanup, which retires a changed plan rather than
+making it prepared again. Returning to an earlier Steam build does not revive a
+retired plan. Immutable baseline/generation manifests remain unchanged.
+
 Nexus is intentionally outside this implementation. The existing theme and
 decoration-free window are retained.
 

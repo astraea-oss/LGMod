@@ -47,7 +47,9 @@ mod database;
 mod identity;
 mod minecraft;
 mod minecraft_workspace;
+mod modrinth;
 mod nexus;
+mod nexus_updates;
 mod source_operation;
 
 use database::Database;
@@ -114,12 +116,21 @@ impl Lgmd for DaemonService {
         let paths = self.paths.clone();
         let database = self.database.clone();
         let request = request.into_inner();
-        let workspace_json = tokio::task::spawn_blocking(move || {
-            minecraft_workspace::execute(&paths, &database, request)
-        })
-        .await
-        .map_err(|error| Status::internal(error.to_string()))?
-        .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
+        let workspace_json = if matches!(
+            request.action.as_str(),
+            "identify_sources" | "refresh_sources"
+        ) {
+            minecraft_workspace::identify(paths, database, request)
+                .await
+                .map_err(|error| Status::failed_precondition(format!("{error:#}")))?
+        } else {
+            tokio::task::spawn_blocking(move || {
+                minecraft_workspace::execute(&paths, &database, request)
+            })
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?
+            .map_err(|error| Status::failed_precondition(format!("{error:#}")))?
+        };
         Ok(Response::new(lgm_proto::daemon::MinecraftWorkspaceReply {
             workspace_json,
         }))
@@ -450,6 +461,31 @@ impl Lgmd for DaemonService {
             if let Err(error) =
                 source_operation::run(paths, database.clone(), &id, request.refresh).await
             {
+                let cancelled = database.operation_cancel_requested(&id).unwrap_or(false);
+                let _ = database.fail_operation(&id, &error.to_string(), cancelled);
+            }
+        });
+        Ok(Response::new(stored_operation_message(operation)))
+    }
+
+    async fn start_check_nexus_updates(
+        &self,
+        request: Request<lgm_proto::daemon::CheckNexusUpdatesRequest>,
+    ) -> Result<Response<Operation>, Status> {
+        let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::Nexus)?;
+        let permit = nexus::LOOKUP_LOCK
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("another Nexus lookup is in progress"))?;
+        let id = Uuid::new_v4().to_string();
+        let operation = self
+            .database
+            .create_operation(&id, "check_nexus_updates", &request.game_app_id)
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        let database = self.database.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(error) = nexus_updates::run(database.clone(), &id, request.refresh).await {
                 let cancelled = database.operation_cancel_requested(&id).unwrap_or(false);
                 let _ = database.fail_operation(&id, &error.to_string(), cancelled);
             }
@@ -1220,7 +1256,9 @@ fn activate_inner(
     let discovered = integration
         .discover_steam()?
         .context("Cyberpunk 2077 is no longer discoverable through Steam")?;
-    verify_generation_against(
+    // The worker verifies payload bytes before mounting and reports progress.
+    // Keep the registry/build/baseline gates here without a duplicate hash pass.
+    let resolved = verify_generation_binding(
         paths,
         database,
         &prepared.generation_id,
@@ -1231,10 +1269,6 @@ fn activate_inner(
         .generation(&prepared.generation_id)?
         .context("prepared generation is missing")?;
     let mut mount_root = select_mount_root(&generation)?;
-    let resolved = lgm_core::projection::ProjectionGeneration::read_verified(
-        Path::new(&generation.manifest_path),
-        &generation.manifest_hash,
-    )?;
     let redmod_order = integration.load_order(&resolved)?;
     let redmod_build = gameplay && !redmod_order.is_empty();
     if redmod_build {
@@ -1336,6 +1370,9 @@ fn activate_inner(
             .arg(policy_path);
         if redmod_build {
             worker_command.args(["--redmod-build", "--retain-reservation"]);
+            worker_command
+                .arg("--source-verification-receipt")
+                .arg(session_root.join("verified-sources.json"));
         }
     }
     worker_command
@@ -1559,7 +1596,16 @@ fn complete_redmod_inner(
     if GameId::from_frozen_manifest(&input.game_app_id)?.as_str() != session.game_app_id {
         bail!("REDmod manifest belongs to another game");
     }
-    input.verify_sources_beneath(&paths.store_dir)?;
+    lgm_core::source_verification::verify(
+        &input,
+        &paths.store_dir,
+        Some(lgm_core::source_verification::SessionReceipt {
+            path: &directory.join("verified-sources.json"),
+            session_id: &session.id,
+            mount_token: &session.mount_token,
+        }),
+        |_, _, _| Ok(()),
+    )?;
     let identity = record
         .identity
         .clone()
@@ -1759,7 +1805,9 @@ fn complete_redmod_inner(
             .arg("--policy")
             .arg(directory.join("policy.json"))
             .arg("--diagnostics")
-            .arg(directory.join("failures.json"));
+            .arg(directory.join("failures.json"))
+            .arg("--source-verification-receipt")
+            .arg(directory.join("verified-sources.json"));
         let worker = lgmfs::supervisor::spawn(
             worker_command,
             &directory,
@@ -2074,6 +2122,27 @@ fn verify_generation_against(
     app_id: &str,
     discovered: &lgm_core::steam::GameInstallation,
 ) -> Result<(u32, Vec<String>)> {
+    let generation = verify_generation_binding(paths, database, generation_id, app_id, discovered)?;
+    generation.verify_sources_beneath(&paths.store_dir)?;
+    Ok((
+        generation.entries.len() as u32,
+        vec![
+            "Manifest bytes and schema".into(),
+            "Database generation entries".into(),
+            "Observed baseline binding and root identity".into(),
+            "Current Steam build and installation path".into(),
+            "Selected mod payload sizes and SHA-256 hashes".into(),
+        ],
+    ))
+}
+
+fn verify_generation_binding(
+    paths: &AppPaths,
+    database: &Database,
+    generation_id: &str,
+    app_id: &str,
+    discovered: &lgm_core::steam::GameInstallation,
+) -> Result<lgm_core::projection::ProjectionGeneration> {
     use lgm_core::{baseline::ObservedBaseline, projection::ProjectionGeneration};
 
     let stored = database
@@ -2116,28 +2185,25 @@ fn verify_generation_against(
         bail!("baseline manifest does not match its database binding");
     }
     baseline.verify_root_identity()?;
-    if GameId::from_legacy_steam(&discovered.app_id)?.as_str() != stored.game_app_id
-        || discovered.build_id != generation.game_build_id
-        || discovered.install_path.canonicalize()? != generation.base_root.canonicalize()?
-    {
-        bail!("the discovered Steam installation no longer matches this generation");
+    if GameId::from_legacy_steam(&discovered.app_id)?.as_str() != stored.game_app_id {
+        bail!("The prepared plan belongs to another Steam game");
+    }
+    if discovered.build_id != generation.game_build_id {
+        bail!(
+            "Steam build changed (prepared {}, installed {}). Refresh LGMod and prepare again.",
+            generation.game_build_id,
+            discovered.build_id
+        );
+    }
+    if discovered.install_path.canonicalize()? != generation.base_root.canonicalize()? {
+        bail!("The Steam installation folder changed. Refresh LGMod and prepare again.");
     }
     let mut manifest_entries = generation.entries.clone();
     manifest_entries.sort_by_key(|entry| entry.destination.to_lowercase());
     if manifest_entries != stored.entries {
         bail!("generation entries do not match the database registry");
     }
-    generation.verify_sources_beneath(&paths.store_dir)?;
-    Ok((
-        generation.entries.len() as u32,
-        vec![
-            "Manifest bytes and schema".into(),
-            "Database generation entries".into(),
-            "Observed baseline binding and root identity".into(),
-            "Current Steam build and installation path".into(),
-            "Selected mod payload sizes and SHA-256 hashes".into(),
-        ],
-    ))
+    Ok(generation)
 }
 
 fn prepare_inner_with_progress(
@@ -2456,6 +2522,25 @@ fn configuration_message(value: database::StoredConfiguration) -> ModConfigurati
     }
 }
 
+fn nexus_update_message(value: nexus_updates::Update) -> lgm_proto::daemon::NexusUpdate {
+    lgm_proto::daemon::NexusUpdate {
+        checked_at: value.checked_at,
+        nexus_mod_id: value.nexus_mod_id,
+        installed_file_id: value.installed_file_id,
+        installed_version: value.installed_version,
+        state: value.state,
+        reason: value.reason,
+        latest: value.latest.map(|file| lgm_proto::daemon::NexusUpdateFile {
+            file_id: file.file_id,
+            name: file.name,
+            version: file.version,
+            category: file.category,
+            uploaded_at: file.uploaded_at,
+            changelog: file.changelog,
+        }),
+    }
+}
+
 fn stored_mod_message(value: database::StoredMod) -> Mod {
     Mod {
         id: value.id,
@@ -2469,6 +2554,7 @@ fn stored_mod_message(value: database::StoredMod) -> Mod {
         nexus_mod_id: value.metadata.nexus_mod_id,
         archive_format: value.metadata.archive_format,
         nexus_category: value.metadata.nexus_category,
+        nexus_update: value.metadata.nexus_update.map(nexus_update_message),
     }
 }
 
@@ -3265,6 +3351,13 @@ mod tests {
                 }
             );
             denied!(
+                start_check_nexus_updates,
+                lgm_proto::daemon::CheckNexusUpdatesRequest {
+                    game_app_id: id.into(),
+                    refresh: false
+                }
+            );
+            denied!(
                 set_conflict_winner,
                 SetConflictWinnerRequest {
                     game_app_id: id.into(),
@@ -3962,6 +4055,8 @@ mod tests {
                 .arg(directory.join("policy.json"))
                 .arg("--diagnostics")
                 .arg(directory.join("failures.json"))
+                .arg("--source-verification-receipt")
+                .arg(directory.join("verified-sources.json"))
                 .stdout(Stdio::null())
                 .stderr(Stdio::inherit())
                 .spawn()
@@ -4185,6 +4280,35 @@ mod tests {
                 manifest_final.entries, stored_final.entries,
                 "final generation must pass registry verification on the next launch"
             );
+            let reused: Vec<_> = manifest_final
+                .entries
+                .iter()
+                .filter(|entry| {
+                    input.entries.iter().any(|prior| {
+                        prior.source == entry.source
+                            && prior.content_sha256 == entry.content_sha256
+                            && prior.size == entry.size
+                    })
+                })
+                .collect();
+            let new_bytes: u64 = manifest_final.entries.iter().map(|e| e.size).sum::<u64>()
+                - reused.iter().map(|e| e.size).sum::<u64>();
+            let expected = format!(
+                "Source verification: {new_bytes} bytes hashed, {} unchanged files reused",
+                reused.len()
+            );
+            let (attempt, _) = lgm_core::worker::current(&directory, id).unwrap().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !fs::read_to_string(attempt.join("stderr.log"))
+                .unwrap_or_default()
+                .contains(&expected)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "gameplay worker must reuse verified build inputs: {expected}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
             if id == "gameplay-interrupted" {
                 let log = Path::new("r6/cache/fixture.log");
                 fs::write(game.join(log), b"unconfirmed gameplay diagnostic").unwrap();

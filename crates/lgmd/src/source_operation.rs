@@ -55,7 +55,7 @@ where
         id,
         0,
         total,
-        "Identifying Nexus sources for installed mods (no game scan)",
+        "Identifying Nexus sources for installed mods",
     )?;
     for chunk in mods.chunks(50) {
         let mut pending = Vec::new();
@@ -69,11 +69,15 @@ where
             )?;
             let details = database.get_mod(&item.id)?;
             let previous = details.and_then(|d| d.nexus);
+            // Matches and pending choices are kept until the user asks for a
+            // refresh; only unmatched archives are retried after a day.
             if let Some(source) = previous.as_ref().filter(|s| {
-                s.candidates
-                    .iter()
-                    .all(|candidate| candidate.category.is_some())
-                    && now.saturating_sub(s.checked_at) < if refresh { 60 } else { 86400 }
+                let age = now.saturating_sub(s.checked_at);
+                if refresh {
+                    age < 60
+                } else {
+                    !s.candidates.is_empty() || age < 86400
+                }
             }) {
                 classify(source, &mut recognised, &mut ambiguous, &mut unmatched);
                 if source.selected_file_id == 0
@@ -86,8 +90,10 @@ where
                 continue;
             }
             let identity = database.archive_identity(&game_id, &item.id);
-            let hashed = match identity {
-                Ok((version, sha, format)) => {
+            let hashed = match (identity, previous.as_ref()) {
+                // A saved source belongs to this exact archive, so its MD5 is reusable.
+                (Ok((version, sha, _)), Some(source)) => Ok((version, sha, source.md5.clone())),
+                (Ok((version, sha, format)), None) => {
                     let root = paths.archives_dir.clone();
                     let hash = sha.clone();
                     let db = database.clone();
@@ -100,14 +106,14 @@ where
                     .await?
                     .map(|md5| (version, sha, md5))
                 }
-                Err(error) => Err(error),
+                (Err(error), _) => Err(error),
             };
             check_cancel(&database, id)?;
+            completed += 1;
             match hashed {
                 Ok((version, sha, md5)) => pending.push((item, version, sha, md5, previous)),
                 Err(error) => {
                     unavailable += 1;
-                    completed += 1;
                     if warnings.len() < 8 {
                         warnings.push(format!("{}: {error}", item.name));
                     }
@@ -181,13 +187,6 @@ where
                         }
                     }
                 }
-                completed += 1;
-                database.update_operation_progress(
-                    id,
-                    completed,
-                    total,
-                    &format!("Identified {completed} of {total} mod archives"),
-                )?;
             }
         }
     }
@@ -430,6 +429,84 @@ mod tests {
             reopened.get_operation("bulk").unwrap().unwrap().message,
             operation.message
         );
+    }
+
+    #[tokio::test]
+    async fn stale_matches_are_kept_and_rechecks_reuse_the_saved_md5() {
+        let (_temp, paths, db) = fixture();
+        let source = |md5: &str, candidates: Vec<Candidate>| Source {
+            md5: md5.into(),
+            checked_at: 1,
+            selected_file_id: candidates.first().map_or(0, |c| c.file_id),
+            candidates,
+        };
+        // Archives are removed, so any lookup must come from the saved MD5.
+        for (id, md5, candidates) in [
+            ("matched", "a", vec![candidate(1)]),
+            ("unmatched", "b", vec![]),
+        ] {
+            let sha = add(&paths, &db, id, id.as_bytes());
+            fs::remove_file(paths.archives_dir.join(format!("{sha}.zip"))).unwrap();
+            db.save_nexus_source(
+                id,
+                &format!("v-{id}"),
+                &sha,
+                &source(&md5.repeat(32), candidates),
+            )
+            .unwrap();
+        }
+        add(&paths, &db, "new", b"new");
+        let lookup = |db: Arc<Database>, operation: &'static str, expected: Vec<String>| {
+            move |hashes: Vec<String>| {
+                let progress = db
+                    .get_operation(operation)
+                    .unwrap()
+                    .unwrap()
+                    .completed_units;
+                let expected = expected.clone();
+                async move {
+                    assert_eq!(progress, 3, "progress counts archives before the lookup");
+                    assert_eq!(hashes, expected);
+                    Ok(hashes.into_iter().map(|hash| (hash, vec![])).collect())
+                }
+            }
+        };
+        let new_md5 = format!("{:x}", md5::Md5::digest(b"new"));
+        db.create_operation("stale", "identify_sources", "steam:1091500")
+            .unwrap();
+        let mut expected = vec!["b".repeat(32), new_md5.clone()];
+        expected.sort();
+        run_with_lookup(
+            paths.clone(),
+            db.clone(),
+            "stale",
+            false,
+            lookup(db.clone(), "stale", expected),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.get_mod("matched")
+                .unwrap()
+                .unwrap()
+                .nexus
+                .unwrap()
+                .checked_at,
+            1
+        );
+        db.create_operation("refresh", "identify_sources", "steam:1091500")
+            .unwrap();
+        // Refresh rechecks the old match; archives checked moments ago are skipped.
+        let expected = vec!["a".repeat(32)];
+        run_with_lookup(paths, db.clone(), "refresh", true, |hashes: Vec<String>| {
+            let expected = expected.clone();
+            async move {
+                assert_eq!(hashes, expected);
+                Ok(hashes.into_iter().map(|hash| (hash, vec![])).collect())
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

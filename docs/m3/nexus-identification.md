@@ -1,5 +1,8 @@
 # M3 first slice: identify installed archives
 
+The follow-on [Nexus update checks](nexus-updates.md) use confirmed file identities
+to check for newer downloads in the same Nexus update group (API 18).
+
 ## Selectable Nexus category column — 2026-10-16
 
 The anonymous v2 identification query also requests `Mod.category` (the category

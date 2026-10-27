@@ -191,48 +191,7 @@ impl ProjectionGeneration {
         store_root: &Path,
         mut progress: impl FnMut(u64, u64, &str) -> Result<()>,
     ) -> Result<()> {
-        let store_root = store_root
-            .canonicalize()
-            .context("resolve immutable store root")?;
-        let total = self.entries.iter().try_fold(0_u64, |total, entry| {
-            total
-                .checked_add(entry.size)
-                .context("mod verification size overflow")
-        })?;
-        let mut completed = 0_u64;
-        progress(0, total, "")?;
-        for entry in &self.entries {
-            let relative = entry.source.strip_prefix(&store_root).with_context(|| {
-                format!(
-                    "source is outside the immutable store: {}",
-                    entry.source.display()
-                )
-            })?;
-            let mut current = store_root.clone();
-            for component in relative.components() {
-                current.push(component);
-                if current.symlink_metadata()?.file_type().is_symlink() {
-                    bail!(
-                        "stored source traverses a symlink: {}",
-                        entry.source.display()
-                    );
-                }
-            }
-            let metadata = entry.source.metadata()?;
-            if !metadata.is_file() || metadata.len() != entry.size {
-                bail!("stored source metadata changed: {}", entry.source.display());
-            }
-            progress(completed, total, &entry.destination)?;
-            if crate::baseline::hash_file_with_progress(&entry.source, |bytes| {
-                progress(completed.saturating_add(bytes), total, &entry.destination)
-            })? != entry.content_sha256
-            {
-                bail!("stored source hash changed: {}", entry.source.display());
-            }
-            completed = completed.saturating_add(entry.size);
-        }
-        progress(completed, total, "")?;
-        Ok(())
+        crate::source_verification::verify(self, store_root, None, &mut progress).map(|_| ())
     }
 }
 

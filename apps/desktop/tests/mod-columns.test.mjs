@@ -33,6 +33,16 @@ test("Nexus category is optional, persists/resizes, and sorts with unknowns last
   assert.deepEqual(sortMods(items, {column: "category", direction: "desc"}).map(item => item.id), ["a", "b", "c"]);
 });
 
+test("update status is optional and sorts actionable results first, with unchecked last", () => {
+  assert(!normaliseModColumns().visible.includes("updates"));
+  const prefs = normaliseModColumns({visible: ["name", "updates"], widths: {updates: 190}, sort: {column: "updates", direction: "asc"}});
+  assert.deepEqual(normaliseModColumns(JSON.parse(JSON.stringify(prefs))), prefs);
+  const items = [{id: "unchecked"}, {id: "current", nexusUpdate: {state: "current"}},
+    {id: "review", nexusUpdate: {state: "needs_review"}}, {id: "available", nexusUpdate: {state: "update_available"}}];
+  assert.deepEqual(sortMods(items, prefs.sort).map(item => item.id), ["available", "review", "current", "unchecked"]);
+  assert.deepEqual(sortMods(items, {...prefs.sort, direction: "desc"}).map(item => item.id), ["current", "review", "available", "unchecked"]);
+});
+
 test("default columns prefer installed date to redundant state", () => {
   assert.deepEqual(normaliseModColumns().visible, ["name", "installed", "files"]);
   assert.equal(normaliseModColumns().fixedName, false);

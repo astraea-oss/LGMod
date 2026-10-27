@@ -183,14 +183,29 @@ async fn lookup_batch_at(
         !hashes.is_empty() && hashes.len() <= 50,
         "invalid Nexus lookup batch size"
     );
+    let bytes = graphql_at(endpoint, QUERY, serde_json::json!({"md5s": hashes})).await?;
+    parse_batch(&bytes, &hashes)
+}
+
+pub async fn graphql(query: &str, variables: serde_json::Value) -> Result<Vec<u8>> {
+    graphql_at("https://api.nexusmods.com/v2/graphql", query, variables).await
+}
+
+async fn graphql_at(endpoint: &str, query: &str, variables: serde_json::Value) -> Result<Vec<u8>> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("LGMod/", env!("CARGO_PKG_VERSION")))
+        .default_headers({
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert("application-name", "LGMod".parse()?);
+            headers.insert("application-version", env!("CARGO_PKG_VERSION").parse()?);
+            headers
+        })
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let mut response = client
         .post(endpoint)
-        .json(&serde_json::json!({"query": QUERY, "variables": {"md5s": hashes}}))
+        .json(&serde_json::json!({"query": query, "variables": variables}))
         .send()
         .await
         .context("Nexus lookup could not connect")?;
@@ -211,7 +226,7 @@ async fn lookup_batch_at(
         );
         bytes.extend_from_slice(&chunk);
     }
-    parse_batch(&bytes, &hashes)
+    Ok(bytes)
 }
 
 fn parse_batch(

@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package lgmod.daemon.v1;
 
-// API 17 adds the isolated Minecraft workspace endpoint.
+// API 18 adds explicit Nexus update checks and cached update metadata.
 // All app_id/game_app_id/game_id ownership fields use canonical
 // steam:<appid> or prism:<instance-folder> values. Bare numeric Steam IDs are
 // not valid request identities. Historical field names retain their wire tags.
@@ -21,6 +21,7 @@ service Lgmd {
   rpc GetMod(GetModRequest) returns (GetModReply);
   rpc IdentifyModSource(IdentifyModSourceRequest) returns (NexusSource);
   rpc StartIdentifySources(IdentifySourcesRequest) returns (Operation);
+  rpc StartCheckNexusUpdates(CheckNexusUpdatesRequest) returns (Operation);
   rpc SelectModSource(SelectModSourceRequest) returns (NexusSource);
   rpc RenameMod(RenameModRequest) returns (Mod);
   rpc RemoveMod(RemoveModRequest) returns (Mod);
@@ -50,7 +51,8 @@ service Lgmd {
 }
 
 // Instance-scoped actions: inspect, import, enable, remove, save_configuration,
-// apply_configuration, delete_configuration, refresh_versions, prepare, launch, recover.
+// apply_configuration, delete_configuration, refresh_versions, prepare, launch, recover,
+// identify_sources, refresh_sources (read-only Modrinth metadata; optional mod_id).
 // Response uses the versioned shared Minecraft DTO serialized as JSON; paths,
 // ownership and all mutations are validated exclusively by the daemon.
 message MinecraftWorkspaceRequest {
@@ -242,6 +244,24 @@ message GetModReply {
 
 message IdentifyModSourceRequest { string mod_id = 1; bool refresh = 2; }
 message IdentifySourcesRequest { string game_app_id = 1; bool refresh = 2; }
+message CheckNexusUpdatesRequest { string game_app_id = 1; bool refresh = 2; }
+message NexusUpdate {
+  uint64 checked_at = 1;
+  uint64 nexus_mod_id = 2;
+  uint64 installed_file_id = 3;
+  string installed_version = 4;
+  string state = 5;
+  string reason = 6;
+  NexusUpdateFile latest = 7;
+}
+message NexusUpdateFile {
+  uint64 file_id = 1;
+  string name = 2;
+  string version = 3;
+  string category = 4;
+  uint64 uploaded_at = 5;
+  repeated string changelog = 6;
+}
 message SelectModSourceRequest { string mod_id = 1; uint64 file_id = 2; }
 message NexusSource {
   string md5 = 1;
@@ -318,6 +338,7 @@ message Mod {
   uint64 nexus_mod_id = 9;
   string archive_format = 10;
   string nexus_category = 11;
+  NexusUpdate nexus_update = 12;
 }
 
 message SetModEnabledRequest {

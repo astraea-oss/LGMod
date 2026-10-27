@@ -3,6 +3,7 @@ export const modColumns = [
   {id: "installed", label: "Installed", width: 140, min: 100, max: 360},
   {id: "files", label: "Files", width: 60, min: 50, max: 200},
   {id: "version", label: "Version", width: 110, min: 70, max: 360},
+  {id: "updates", label: "Updates", width: 160, min: 130, max: 360},
   {id: "category", label: "Category", width: 170, min: 100, max: 500},
   {id: "state", label: "State", width: 110, min: 80, max: 260},
   {id: "source", label: "Source", width: 110, min: 80, max: 260},
@@ -54,6 +55,7 @@ export function sortMods(items, sort) {
       case "installed": return item.installedAt > 0 ? item.installedAt : null;
       case "files": return item.fileCount;
       case "version": return item.sourceVersion || null;
+      case "updates": return ({update_available: 0, needs_review: 1, current: 2})[item.nexusUpdate?.state] ?? null;
       case "category": return item.nexusCategory || null;
       case "state": return item.enabled ? 1 : 0;
       case "source": return item.nexusModId > 0 ? "Nexus Mods" : "Manual";

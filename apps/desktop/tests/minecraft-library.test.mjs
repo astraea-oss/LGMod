@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {instanceKey,instanceState,lastPlayedLabel,normaliseInstancePreferences,selectInstances} from '../src/minecraft-library.mjs';
+import {instanceKey,instanceState,lastPlayedLabel,normaliseInstancePreferences,selectInstances,instanceColumns,instanceNameColumn,instanceColumnWidth} from '../src/minecraft-library.mjs';
 const pack=(id,name,extra={})=>({gameId:`prism:${id}`,instanceId:id,name,instanceDirectory:`/prism/instances/${id}`,gameDirectory:`/prism/instances/${id}/minecraft`,minecraftVersion:'26.3',loader:'Fabric',loaderVersion:'0.19.5',javaOverride:'',warnings:[],canImport:false,canLaunch:false,...extra});
 test('Prism identities, not display names or bare numeric IDs, scope view state',()=>{
   const a=pack('1091500','Same name'),b=pack('b','Same name'),other=pack('1091500','Same name',{instanceDirectory:'/another/instances/1091500'});
@@ -51,6 +51,26 @@ test('existing column choices gain Last played once, and hiding it survives rest
   prefs.columns=['loader'];
   assert.deepEqual(normaliseInstancePreferences(JSON.parse(JSON.stringify(prefs))).columns,['loader']);
   assert.deepEqual(prefs.sort,{column:'name',direction:'desc'});
+});
+test('instance widths survive restart and hidden columns without altering library choices',()=>{
+  const input={root:'/custom/instances',columns:['loader'],lastPlayedColumnKnown:true,pinned:['chosen'],archived:['old'],sort:{column:'lastPlayed',direction:'desc'},fixedName:true,widths:{name:375,loader:165,lastPlayed:210}};
+  const prefs=normaliseInstancePreferences(input);
+  assert.equal(prefs.widths.name,375);assert.equal(prefs.widths.loader,165);assert.equal(prefs.widths.lastPlayed,210);
+  assert.equal(prefs.fixedName,true);
+  assert.deepEqual(normaliseInstancePreferences(JSON.parse(JSON.stringify(prefs))),prefs);
+  for(const key of ['root','columns','pinned','archived','sort'])assert.deepEqual(prefs[key],input[key]);
+  const legacy=normaliseInstancePreferences({columns:['loader'],lastPlayedColumnKnown:true});
+  assert.equal(legacy.widths.name,instanceNameColumn.width);assert.equal(legacy.fixedName,false);
+  for(const column of instanceColumns)assert.equal(legacy.widths[column.id],column.width);
+});
+test('instance widths reject invalid storage and stay within usable bounds',()=>{
+  const prefs=normaliseInstancePreferences({fixedName:'true',widths:{name:-1,loader:9999,lastPlayed:'200',state:Infinity,source:null,unknown:500}});
+  assert.equal(prefs.fixedName,false);assert.equal(prefs.widths.name,instanceNameColumn.min);
+  assert.equal(prefs.widths.loader,instanceColumns.find(column=>column.id==='loader').max);
+  for(const id of ['lastPlayed','state','source'])assert.equal(prefs.widths[id],instanceColumns.find(column=>column.id===id).width);
+  assert.equal('unknown' in prefs.widths,false);
+  assert.equal(instanceColumnWidth('name',245.7),246);
+  assert.equal(instanceColumnWidth('name',NaN),instanceNameColumn.width);
 });
 test('missing or invalid play history has no fabricated date',()=>{
   for(const value of [undefined,0,-1,NaN,Infinity,253402300800]) {

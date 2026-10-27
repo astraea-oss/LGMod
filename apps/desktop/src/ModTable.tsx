@@ -5,10 +5,10 @@ function TableIcon({children,size=16}:{children:ReactNode;size?:number}) {return
 const SettingsIcon = () => <TableIcon size={19}><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z" /></TableIcon>;
 const MoreIcon = () => <TableIcon><circle className="filled" cx="5.5" cy="12" r="1.2" /><circle className="filled" cx="12" cy="12" r="1.2" /><circle className="filled" cx="18.5" cy="12" r="1.2" /></TableIcon>;
 const CloseIcon = () => <TableIcon><path d="M6.5 6.5l11 11M17.5 6.5l-11 11" /></TableIcon>;
-export function ModTable<T extends {id:string;name:string;enabled:boolean}>({rows,totalCount,enabledCount,locked,columns,defaultColumns,columnPrefs,setColumnPrefs,renderCell,onToggle,onToggleAll,onMenu,selectedId,menuId}:{
+export function ModTable<T extends {id:string;name:string;enabled:boolean}>({rows,totalCount,enabledCount,locked,columns,defaultColumns,columnPrefs,setColumnPrefs,renderCell,rowClassName,onToggle,onToggleAll,onMenu,selectedId,menuId}:{
  rows:T[];totalCount:number;enabledCount:number;locked:boolean;columns:ModColumn[];defaultColumns:ColumnId[];
  columnPrefs:ColumnPreferences;setColumnPrefs:Dispatch<SetStateAction<ColumnPreferences>>;
- renderCell:(row:T,column:ColumnId)=>ReactNode;onToggle:(row:T)=>void;onToggleAll:()=>void;
+ renderCell:(row:T,column:ColumnId)=>ReactNode;rowClassName?:(row:T)=>string;onToggle:(row:T)=>void;onToggleAll:()=>void;
  onMenu:(row:T,target:ModMenuTarget)=>void;selectedId?:string|null;menuId?:string|null;
 }) {
  const helpId=useId();
@@ -37,7 +37,7 @@ export function ModTable<T extends {id:string;name:string;enabled:boolean}>({row
       {columnsOpen && <section className="column-options" role="dialog" aria-label="Mod table columns" aria-modal="false">
         <div className="card-head"><strong>Columns</strong><span className="spacer" /><button className="button icon small ghost" aria-label="Close column settings" onClick={() => setColumnsOpen(false)}><CloseIcon /></button></div>
         {columns.map(column => <label key={column.id}><input type="checkbox" checked={columnPrefs.visible.includes(column.id)} disabled={column.id === "name"} onChange={event => setColumnPrefs(current => normaliseModColumns({...current, visible: event.target.checked ? [...current.visible, column.id] : current.visible.filter(id => id !== column.id)}, columns, defaultColumns))} />{column.label}</label>)}
-        <small className="muted">Drag column titles to reorder; click to sort. Alt + Left/Right moves a focused title. Drag dividers to resize, or focus a divider and use the arrow keys. Extra columns can be scrolled horizontally.</small>
+        <small className="muted">Drag titles to reorder, click to sort. Drag dividers to resize.</small>
         <button className="button small" onClick={() => setColumnPrefs(normaliseModColumns(undefined, columns, defaultColumns))}>Reset columns</button>
       </section>}
       <div className="mod-table-scroll" tabIndex={0} aria-label="Installed mod table; scroll horizontally for additional columns" onKeyDown={event => { if (event.target !== event.currentTarget || !["ArrowLeft","ArrowRight"].includes(event.key)) return; event.preventDefault(); event.currentTarget.scrollBy({left: event.key === "ArrowLeft" ? -80 : 80}); }}>
@@ -73,7 +73,7 @@ export function ModTable<T extends {id:string;name:string;enabled:boolean}>({row
             onKeyDown={event => { if (!["ArrowLeft","ArrowRight","Home","End"].includes(event.key)) return; event.preventDefault(); const width = event.currentTarget.parentElement!.getBoundingClientRect().width; resizeModColumn(column.id, event.key === "Home" ? column.min : event.key === "End" ? column.max : width + (event.key === "ArrowLeft" ? -1 : 1) * (event.shiftKey ? 50 : 10)); }} /></div>)}
           <span role="columnheader"><button className="button icon small ghost columns-button" aria-label="Choose mod columns" aria-expanded={columnsOpen} onClick={() => setColumnsOpen(value => !value)}><SettingsIcon /></button></span>
         </div>
-        {rows.map((item) => <div role="row" className={`mod-row ${item.enabled ? "" : "off"} ${selectedId === item.id ? "selected" : ""}`} key={item.id} style={{gridTemplateColumns: modGrid}}
+        {rows.map((item) => <div role="row" className={`mod-row ${item.enabled ? "" : "off"} ${selectedId === item.id ? "selected" : ""} ${rowClassName?.(item) ?? ""}`} key={item.id} style={{gridTemplateColumns: modGrid}}
           onContextMenu={event => { event.preventDefault(); onMenu(item, {modId: item.id, x: event.clientX, y: event.clientY, opener: event.currentTarget.querySelector<HTMLButtonElement>('[aria-haspopup="menu"]')!}); }}
           onKeyDown={event => { if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); const opener = event.target as HTMLElement; const rect = opener.getBoundingClientRect(); onMenu(item, {modId: item.id, x: rect.left, y: rect.bottom, opener}); } }}>
           <span role="cell">{toggle(item)}</span>

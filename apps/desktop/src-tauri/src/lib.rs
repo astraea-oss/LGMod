@@ -318,6 +318,50 @@ async fn minecraft_workspace(
     serde_json::from_str(&reply.workspace_json).map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+async fn open_minecraft_modrinth_page(
+    game_id: GameId,
+    instances_directory: Option<String>,
+    mod_id: String,
+    version: bool,
+) -> Result<(), String> {
+    let snapshot = minecraft_workspace(
+        game_id,
+        instances_directory,
+        "inspect".into(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    let matched = &snapshot["modrinthSources"][&mod_id]["version"];
+    let valid = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .filter(|id| {
+                !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+            .map(str::to_owned)
+    };
+    let project_id = valid(&matched["projectId"]).ok_or("Identify this mod's source first")?;
+    let mut url = format!("https://modrinth.com/project/{project_id}");
+    if version {
+        let version_id = valid(&matched["versionId"]).ok_or("No confirmed Modrinth version")?;
+        url.push_str(&format!("/version/{version_id}"));
+    }
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("Open Modrinth in browser: {error}"))?;
+    Ok(())
+}
+
 #[derive(Serialize)]
 struct SettingsSummary {
     owner: String,
@@ -361,6 +405,30 @@ struct ModSummary {
     nexus_mod_id: u64,
     archive_format: String,
     nexus_category: String,
+    nexus_update: Option<NexusUpdateSummary>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NexusUpdateSummary {
+    checked_at: u64,
+    nexus_mod_id: u64,
+    installed_file_id: u64,
+    installed_version: String,
+    state: String,
+    reason: String,
+    latest: Option<NexusUpdateFileSummary>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NexusUpdateFileSummary {
+    file_id: u64,
+    name: String,
+    version: String,
+    category: String,
+    uploaded_at: u64,
+    changelog: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -1116,6 +1184,51 @@ async fn identify_nexus_sources(
 }
 
 #[tauri::command]
+async fn check_nexus_updates(game_id: GameId, refresh: bool) -> Result<OperationSummary, String> {
+    let paths = AppPaths::discover().map_err(|e| e.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let operation = client
+        .start_check_nexus_updates(lgm_proto::daemon::CheckNexusUpdatesRequest {
+            game_app_id: game_id.to_string(),
+            refresh,
+        })
+        .await
+        .map_err(|e| e.message().to_owned())?
+        .into_inner();
+    Ok(operation_summary(operation))
+}
+
+#[tauri::command]
+async fn open_nexus_update(mod_id: String) -> Result<(), String> {
+    let paths = AppPaths::discover().map_err(|e| e.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let update = client
+        .get_mod(GetModRequest { mod_id })
+        .await
+        .map_err(|e| e.message().to_owned())?
+        .into_inner()
+        .r#mod
+        .and_then(|m| m.nexus_update)
+        .filter(|u| u.state == "update_available" && u.nexus_mod_id > 0)
+        .ok_or("Check this mod for updates first")?;
+    let file = update
+        .latest
+        .filter(|f| f.file_id > 0)
+        .ok_or("No matching update download is available")?;
+    std::process::Command::new("xdg-open")
+        .arg(format!(
+            "https://www.nexusmods.com/cyberpunk2077/mods/{}?tab=files&file_id={}",
+            update.nexus_mod_id, file.file_id
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("open Nexus update: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
 async fn select_nexus_source(mod_id: String, file_id: u64) -> Result<NexusSourceSummary, String> {
     let paths = AppPaths::discover().map_err(|e| e.to_string())?;
     let mut client = connect_or_start(&paths).await?;
@@ -1415,6 +1528,22 @@ fn mod_summary(value: lgm_proto::daemon::Mod) -> ModSummary {
         nexus_mod_id: value.nexus_mod_id,
         archive_format: value.archive_format,
         nexus_category: value.nexus_category,
+        nexus_update: value.nexus_update.map(|u| NexusUpdateSummary {
+            checked_at: u.checked_at,
+            nexus_mod_id: u.nexus_mod_id,
+            installed_file_id: u.installed_file_id,
+            installed_version: u.installed_version,
+            state: u.state,
+            reason: u.reason,
+            latest: u.latest.map(|f| NexusUpdateFileSummary {
+                file_id: f.file_id,
+                name: f.name,
+                version: f.version,
+                category: f.category,
+                uploaded_at: f.uploaded_at,
+                changelog: f.changelog,
+            }),
+        }),
     }
 }
 
@@ -1550,6 +1679,7 @@ pub fn run() {
             library_snapshot,
             minecraft_library,
             minecraft_workspace,
+            open_minecraft_modrinth_page,
             game_art,
             add_game,
             discover_games,
@@ -1564,6 +1694,8 @@ pub fn run() {
             get_mod,
             identify_nexus_source,
             identify_nexus_sources,
+            check_nexus_updates,
+            open_nexus_update,
             select_nexus_source,
             open_nexus_mod,
             open_mod_nexus_page,

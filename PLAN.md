@@ -309,8 +309,10 @@ This is a local usability handoff, not completion of every v0.1 release gate.
 
 Typed identity, read-only native Prism discovery, transactional registry/API/UI
 identity migration, four-loader jar/dependency inventory, per-instance local
-mod/pack management and native Prism launch/recovery are implemented. Next:
-Modrinth metadata/downloads and reviewed `.mrpack` imports.
+mod/pack management and native Prism launch/recovery are implemented. Explicit
+Modrinth hash identification now provides cached source/version details for
+installed JARs without changing loadouts or preparation. Next: reviewed Modrinth
+downloads/updates and `.mrpack` imports.
 Track the staged implementation in [`docs/minecraft/README.md`](docs/minecraft/README.md).
 
 Implementation branch: `feature/minecraft-instances`. The read-only desktop hub

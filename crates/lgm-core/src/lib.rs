@@ -17,6 +17,7 @@ pub mod projection;
 pub mod redmod;
 pub mod retained;
 pub mod session_report;
+pub mod source_verification;
 pub mod startup;
 pub mod state;
 pub mod steam;

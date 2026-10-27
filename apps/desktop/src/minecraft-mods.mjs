@@ -16,11 +16,14 @@ export function minecraftModRows(snapshot) {
  const rows=[...(snapshot?.inventory.jars||[]).map(jar=>({...jar,id:imports.get(jar.path)?.id||`external:${jar.filename}`,kind:'mods',managed:imports.has(jar.path)})),...(snapshot?.managedMods||[]).filter(mod=>mod.kind!=='mods').map(mod=>({...mod,managed:true,issues:[]}))];
  return rows.map(row=>{
   const primary=row.mods.find(mod=>!mod.bundled)||row.mods[0];
-  return {...row,name:primary?.name||row.filename,version:primary?.version||'',type:row.kind==='mods'?(loaders[primary?.loader]||'Unclassified'):row.kind==='resourcepacks'?'Resource pack':'Shader pack',source:row.managed?'LGMod':'Prism',modId:row.mods.filter(mod=>!mod.bundled||mod===primary).map(mod=>mod.id).join(', ')};
+  const modrinth=snapshot?.modrinthSources?.[row.id]||null;
+  const sourceStatus=modrinth?.version?'identified':modrinth?.error?'unavailable':modrinth?.checkedAt?'unmatched':'unchecked';
+  const source=row.kind!=='mods'?'Local file':({identified:'Modrinth',unavailable:'Unavailable',unmatched:'Unidentified',unchecked:'Not checked'})[sourceStatus];
+  return {...row,name:primary?.name||row.filename,version:primary?.version||'',type:row.kind==='mods'?(loaders[primary?.loader]||'Unclassified'):row.kind==='resourcepacks'?'Resource pack':'Shader pack',source,owner:row.managed?'LGMod':'Prism',sourceStatus,modrinth,modId:row.mods.filter(mod=>!mod.bundled||mod===primary).map(mod=>mod.id).join(', ')};
  });
 }
 export function selectMinecraftMods(rows,sort,{query='',filter='all'}={}) {
  const search=query.trim().toLocaleLowerCase();
- const selected=rows.filter(row=>(filter==='enabled'?row.enabled:filter==='disabled'?!row.enabled:true)&&[row.name,row.filename,...row.mods.flatMap(mod=>[mod.name,mod.id])].join(' ').toLocaleLowerCase().includes(search));
+ const selected=rows.filter(row=>(filter==='enabled'?row.enabled:filter==='disabled'?!row.enabled:filter==='unidentified'?row.kind==='mods'&&row.sourceStatus!=='identified':true)&&[row.name,row.filename,row.modrinth?.version?.projectTitle,row.modrinth?.version?.versionNumber,...row.mods.flatMap(mod=>[mod.name,mod.id])].join(' ').toLocaleLowerCase().includes(search));
  return sortModRows(selected,sort,row=>sort.column==='state'?Number(row.enabled):row[sort.column]||null);
 }

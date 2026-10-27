@@ -1,14 +1,20 @@
 // View preferences only. No mod selection, game settings or session data belongs
 // here; those need the server's per-instance storage and lifecycle guarantees.
+export const instanceNameColumn = {id: "name", label: "Instance", width: 240, min: 140, max: 900};
 export const instanceColumns = [
-  {id: "minecraftVersion", label: "Minecraft", width: 86},
-  {id: "loader", label: "Loader", width: 96},
-  {id: "lastPlayed", label: "Last played", width: 148},
-  {id: "state", label: "Status", width: 102},
-  {id: "source", label: "Source", width: 94},
-  {id: "instanceId", label: "Instance ID", width: 140},
-  {id: "javaOverride", label: "Java", width: 160},
+  {id: "minecraftVersion", label: "Minecraft", width: 86, min: 70, max: 260},
+  {id: "loader", label: "Loader", width: 96, min: 75, max: 260},
+  {id: "lastPlayed", label: "Last played", width: 148, min: 100, max: 360},
+  {id: "state", label: "Status", width: 102, min: 80, max: 260},
+  {id: "source", label: "Source", width: 94, min: 75, max: 260},
+  {id: "instanceId", label: "Instance ID", width: 140, min: 100, max: 600},
+  {id: "javaOverride", label: "Java", width: 160, min: 100, max: 900},
 ];
+export function instanceColumnWidth(id, value) {
+  const column = [instanceNameColumn, ...instanceColumns].find(column => column.id === id);
+  if (!column) return 0;
+  return Number.isFinite(value) ? Math.max(column.min, Math.min(column.max, Math.round(value))) : column.width;
+}
 export function instanceKey(instance) {
   // Names may repeat; different native data roots may also reuse folder IDs.
   // Discovery resolves the root before preferences are associated with it.
@@ -26,6 +32,8 @@ export function normaliseInstancePreferences(raw) {
   return {
     root: typeof raw?.root === "string" && raw.root.startsWith("/") && raw.root.length < 4096 ? raw.root : null,
     pinned: keys(raw?.pinned), archived: keys(raw?.archived), columns,
+    widths: Object.fromEntries([instanceNameColumn, ...instanceColumns].map(column => [column.id, instanceColumnWidth(column.id, raw?.widths?.[column.id])])),
+    fixedName: raw?.fixedName === true,
     lastPlayedColumnKnown: true,
     sort: {column: ["name", ...known].includes(raw?.sort?.column) ? raw.sort.column : "name", direction: raw?.sort?.direction === "desc" ? "desc" : "asc"},
   };

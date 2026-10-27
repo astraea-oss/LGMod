@@ -1,10 +1,11 @@
 import {ModTable} from './ModTable';
+import {NexusUpdateDetails, updateLabel, type NexusUpdate} from './NexusUpdateDetails';
 import {GameListSkeleton,LibraryPageSkeleton,SkeletonBlock} from './LibrarySkeleton';
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { launchBlocker as explainLaunchBlocker, sessionView, reportView, reportContext, gameStatus, overviewVisibility, sourceCandidates, sourceNeedsChoice } from "./presentation.mjs";
+import { launchBlocker as explainLaunchBlocker, preparationIssue, preparationValidity, sessionView, reportView, reportContext, gameStatus, overviewVisibility, sourceCandidates, sourceNeedsChoice } from "./presentation.mjs";
 import { modColumns, normaliseModColumns, sortMods, type ColumnId } from "./mod-columns.mjs";
 import { previewBatch, importBatch, type BatchEntry } from "./batch-import.mjs";
 import { MinecraftLibrary } from "./MinecraftLibrary";
@@ -146,6 +147,7 @@ type ModSummary = {
   nexusModId: number;
   archiveFormat: string;
   nexusCategory: string;
+  nexusUpdate: NexusUpdate | null;
 };
 
 type ModDetails = {
@@ -188,7 +190,7 @@ type GameTab = "overview" | "mods" | "conflicts" | "outputs";
 type DesktopPreferences = { preferences: {renderer: "auto" | "xwayland" | "native-wayland"}; configPath: string; dataPath: string; storePath: string; archivesPath: string; outputsPath: string; steamRoots: string[]; effectiveBackend: string };
 type RetainedFile = {path: string; category: string; owner: string; size: number; deleted: boolean};
 type RetainedSession = {id: string; modifiedAt: number; sealed: boolean; gameBuild: string; files: RetainedFile[]; totalFileCount: number; error: string | null};
-type ModFilter = "all" | "enabled" | "disabled";
+type ModFilter = "all" | "enabled" | "disabled" | "updates" | "update_review";
 type ArtKind = "capsule" | "header" | "hero" | "logo";
 
 function formatBytes(bytes: number) {
@@ -505,8 +507,10 @@ function App() {
       setIntegrationGameId(snapshot.integrationGameId);
       setGames(snapshot.games);
       setMods(snapshot.mods);
+      setModDetails(current => current ? {...current, mod: snapshot.mods.find(item => item.id === current.mod.id) ?? current.mod} : null);
       setConflicts(snapshot.conflicts);
-      setPreparation(snapshot.preparation);
+      // Also guard snapshots from an older, still-running compatible daemon.
+      setPreparation({...snapshot.preparation,...preparationValidity(snapshot.preparation,snapshot.games.find(item=>item.gameId===snapshot.integrationGameId)?.buildId)});
       setSession(snapshot.session);
       setSettings(snapshot.settings);
       setSteamConfigured(window.localStorage.getItem("lgmod.steamLaunchOptions") === snapshot.session.launchOptions);
@@ -614,7 +618,8 @@ function App() {
   let sessionReport: SessionReport | null = null;
   try { sessionReport = session.reportJson ? JSON.parse(session.reportJson) as SessionReport : null; } catch { /* Report errors are surfaced by the daemon. */ }
   const settingsBlocked = settings.some((decision) => decision.state === "incompatible" || decision.state === "error");
-  const launchBlocker = explainLaunchBlocker({ healthy, busy: busyAction !== null, prepared: preparation.prepared, settingsBlocked, steamConfigured });
+  const preparationReason = preparationIssue(preparation, games.find(item => item.gameId === integrationGameId)?.buildId);
+  const launchBlocker = explainLaunchBlocker({ healthy, busy: busyAction !== null, prepared: preparation.prepared, settingsBlocked, steamConfigured, preparationReason });
   const sessionDisplay = sessionView(session);
   const reportDisplay = sessionReport ? reportView(sessionReport) : null;
   const reportInfo = sessionReport ? reportContext(sessionReport, session) : null;
@@ -644,7 +649,7 @@ function App() {
   const activeTab: GameTab = integrated ? tab : "overview";
 
   const resetSettings = async (decision: SettingsDecision) => {
-    if (!window.confirm(`Use default settings for ${decision.name}? Previous captured settings will be retained, not deleted.`)) return;
+    if (!window.confirm(`Use default settings for ${decision.name}?`)) return;
     setBusyAction("settings");
     try { await invoke("reset_owner_settings", {gameId: actionGameId, owner: decision.owner }); await refresh(); }
     catch (error) { setArchiveError(String(error)); } finally { setBusyAction(null); }
@@ -693,7 +698,7 @@ function App() {
   };
   const savePreferences = async () => {
     setSettingsMessage(""); setBusyAction("preferences");
-    try { await invoke("save_desktop_preferences", {preferences: {renderer}}); setPreferences(current => current ? {...current, preferences: {renderer}} : current); setSettingsMessage("Saved. Close and reopen LGMod to apply the renderer preference; the game and daemon are not restarted."); }
+    try { await invoke("save_desktop_preferences", {preferences: {renderer}}); setPreferences(current => current ? {...current, preferences: {renderer}} : current); setSettingsMessage("Saved. Restart LGMod to apply."); }
     catch (error) { setSettingsMessage(String(error)); }
     finally { setBusyAction(null); }
   };
@@ -884,11 +889,11 @@ function App() {
       } else if (action === "delete") {
         const items = await invoke<ModConfiguration[]>("delete_mod_configuration", {gameId: actionGameId,configurationId});
         setConfigurations(items); setConfigurationId(items[0]?.id ?? "");
-        setConfigurationNotice(`Deleted “${selected?.name}”. Installed mods were not changed.`);
+        setConfigurationNotice(`Deleted “${selected?.name}”.`);
       } else {
         const enabled = !mods.every(item => item.enabled);
         await invoke("set_all_mods_enabled", {gameId: actionGameId,enabled});
-        setConfigurationNotice(`${enabled ? "Enabled" : "Disabled"} all installed mods. Saved configurations were not changed.`);
+        setConfigurationNotice(`${enabled ? "Enabled" : "Disabled"} all installed mods.`);
         await refresh();
       }
     } catch (error) { setConfigurationError(String(error)); }
@@ -960,6 +965,25 @@ function App() {
     finally { setBusyAction(null); }
   }, [refresh, actionGameId]);
 
+  const checkNexusUpdates = useCallback(async () => {
+    setBusyAction("check_nexus_updates");
+    setArchiveError(null);
+    try {
+      let current = await invoke<OperationSummary>("check_nexus_updates", {gameId: actionGameId, refresh: true});
+      window.localStorage.setItem(pendingOperationKey, current.id);
+      setOperation(current);
+      while (current.state === "queued" || current.state === "running") {
+        await new Promise(resolve => window.setTimeout(resolve, 300));
+        current = await invoke<OperationSummary>("operation_status", {operationId: current.id});
+        setOperation(current);
+      }
+      window.localStorage.removeItem(pendingOperationKey);
+      await refresh();
+      if (current.state === "failed") throw new Error(current.error || current.message);
+    } catch (error) { setArchiveError(String(error)); }
+    finally { setBusyAction(null); }
+  }, [refresh, actionGameId]);
+
   const inspectMod = useCallback(async (modId: string, reviewSource = false) => {
     const request = ++modDetailsRequest.current;
     setSourceReviewId(reviewSource ? modId : null);
@@ -1017,13 +1041,14 @@ function App() {
     try {
       const report = await invoke<VerificationSummary>("verify_generation", {gameId: actionGameId, generationId: preparation.generationId });
       setVerification(report);
-      if (!report.valid) setArchiveError(report.error);
+      if (!report.valid) {setArchiveError(report.error);await refresh();}
     } catch (error) {
       setArchiveError(String(error));
+      await refresh();
     } finally {
       setBusyAction(null);
     }
-  }, [preparation.generationId, actionGameId]);
+  }, [preparation.generationId, actionGameId, refresh]);
 
   const toggleActivation = useCallback(async () => {
     setBusyAction("activation");
@@ -1111,7 +1136,9 @@ function App() {
   const matchingGamesToAdd = gamesToAdd.filter(game => game.name.toLowerCase().includes(detectedGameQuery.trim().toLowerCase()));
   const modSearchTerm = modSearch.trim().toLowerCase();
   const visibleMods = sortMods(mods.filter((item) =>
-    (modFilter === "enabled" ? item.enabled : modFilter === "disabled" ? !item.enabled : true)
+    (modFilter === "enabled" ? item.enabled : modFilter === "disabled" ? !item.enabled
+      : modFilter === "updates" ? item.nexusUpdate?.state === "update_available"
+      : modFilter === "update_review" ? item.nexusUpdate?.state === "needs_review" : true)
     && item.name.toLowerCase().includes(modSearchTerm)), columnPrefs.sort);
   const conflictsFor = (modId: string) => conflicts.filter((conflict) => conflict.providers.some((provider) => provider.modId === modId)).length;
   const modState = (item: ModSummary) => session.present
@@ -1138,7 +1165,7 @@ function App() {
         <button className="button primary large" onClick={() => void playModded(false)} disabled={Boolean(launchBlocker)} data-tooltip={launchBlocker}><PlayIcon />{busyAction === "launch" ? "Starting…" : enabledCount === 0 ? "Play unmodded" : "Play modded"}</button>
         <button className={`button primary large caret ${launchBlocker ? "subdued" : ""}`} aria-label="More launch options" aria-expanded={menu === "play"} disabled={!canInspect} onClick={() => setMenu(menu === "play" ? null : "play")}><CaretIcon /></button>
         {menu === "play" && <div className="menu" role="menu">
-          <button role="menuitem" disabled={Boolean(launchBlocker)} onClick={() => { setMenu(null); void playModded(true); }}>Play with shutdown diagnostics<small>One launch: Proton process, DLL and exception logs. Retains a bounded startup/tail report; live logs may be large.</small></button>
+          <button role="menuitem" disabled={Boolean(launchBlocker)} onClick={() => { setMenu(null); void playModded(true); }}>Play with shutdown diagnostics<small>Collect extra crash and shutdown logs for one launch. Logs may be large.</small></button>
           <button role="menuitem" onClick={() => { setMenu(null); void toggleActivation(); }}>Inspect projection only<small>Mount the modded view without launching</small></button>
         </div>}
       </div>
@@ -1149,8 +1176,9 @@ function App() {
     <div className="menu-anchor" data-menu>
       <button className="button icon large" aria-label="More game actions" aria-expanded={menu === "more"} onClick={() => setMenu(menu === "more" ? null : "more")}><MoreIcon /></button>
       {menu === "more" && <div className="menu" role="menu">
-        <button role="menuitem" disabled={!healthy || mods.length === 0 || busyAction !== null || sourceBusy !== null} onClick={() => { setMenu(null); void identifySources(); }}>Identify Nexus sources<small>All installed mods in one operation; sends archive hashes, not files. No game scan.</small></button>
-        <button role="menuitem" disabled={!healthy || mods.length === 0 || busyAction !== null || session.present} onClick={() => { setMenu(null); void prepareMods(); }}>Prepare again<small>Rebuild the plan; an unchanged game reuses the cached baseline</small></button>
+        <button role="menuitem" disabled={!healthy || mods.length === 0 || busyAction !== null || sourceBusy !== null} onClick={() => { setMenu(null); void identifySources(); }}>Identify Nexus sources<small>Match installed mods to their Nexus files</small></button>
+        <button role="menuitem" disabled={!healthy || mods.length === 0 || busyAction !== null || sourceBusy !== null} onClick={() => { setMenu(null); void checkNexusUpdates(); }}>Check for updates<small>Look for newer versions of identified mods on Nexus</small></button>
+        <button role="menuitem" disabled={!healthy || mods.length === 0 || busyAction !== null || session.present} onClick={() => { setMenu(null); void prepareMods(); }}>Prepare again<small>Rebuild the launch plan</small></button>
         <button role="menuitem" disabled={!preparation.prepared || busyAction !== null} onClick={() => { setMenu(null); void verifyPlan(); }}>Verify plan<small>Re-check the plan and mod payloads</small></button>
         {session.launchOptions && <button role="menuitem" onClick={() => { setMenu(null); setShowSteamSetup(true); openTab("overview"); }}>Steam launch command</button>}
         {sessionReport && <button role="menuitem" onClick={() => { setMenu(null); setReportOpen(true); }}>Last session report</button>}
@@ -1163,16 +1191,16 @@ function App() {
       {preparing ? <>
         <span className="spinner" /><span>{operation?.message || "Preparing projection…"}</span>
         <span className="progress"><i style={{ width: `${operationPercent}%` }} /></span>
-        <span className="mono muted">{operation?.totalUnits ? `${formatBytes(operation.completedUnits)} of ${formatBytes(operation.totalUnits)}` : "Reusing the cached baseline when possible…"}</span>
+        <span className="mono muted">{operation?.totalUnits ? `${formatBytes(operation.completedUnits)} of ${formatBytes(operation.totalUnits)}` : "Preparing…"}</span>
         <span className="spacer" />
         <button className="button small" disabled={operation?.cancelRequested} onClick={() => void cancelCurrentOperation()}>{operation?.cancelRequested ? "Cancelling…" : "Cancel"}</button>
       </> : preparation.prepared ? <>
         <span className="ok-text">{verified ? <ShieldIcon /> : <CheckIcon />}{preparation.entryCount} mod files{verified ? " · verified" : ""}</span>
-        <span className="muted">· build {preparation.gameBuildId} · {formatBytes(preparation.baselineTotalSize)} baseline cached</span>
+        <span className="muted">· build {preparation.gameBuildId}</span>
         <span className="spacer" />
         <button className="button small ghost" disabled={busyAction !== null} onClick={() => void verifyPlan()}>{busyAction === "verify" ? "Verifying…" : "Verify plan"}</button>
       </> : <>
-        <span className="warn-text"><WarnIcon />{preparation.generationId ? "Enabled mods or conflict choices changed since the last prepare" : "The launch plan hasn’t been prepared yet"}</span>
+        <span className="warn-text"><WarnIcon />{preparationReason}</span>
         <span className="spacer" />
         <button className="button small primary" disabled={!healthy || mods.length === 0 || busyAction !== null || session.present} onClick={() => void prepareMods()}>Prepare</button>
       </>}
@@ -1196,8 +1224,8 @@ function App() {
         {overviewPanels.plan && <section className="card">
           <div className="card-head"><strong>Launch plan</strong></div>
           {preparing ? <><p className="muted">{operation?.message || "Preparing projection…"} · {operationPercent}%</p><span className="progress"><i style={{ width: `${operationPercent}%` }} /></span></>
-            : preparation.prepared ? <p className="ok-text">{verified ? <ShieldIcon /> : <CheckIcon />}{preparation.entryCount} mod files · baseline {formatBytes(preparation.baselineTotalSize)} cached{verified ? " · verified" : ""}</p>
-            : <p className="warn-text"><WarnIcon />{preparation.generationId ? "Out of date — prepare again before playing." : "Not prepared yet."}</p>}
+            : preparation.prepared ? <p className="ok-text">{verified ? <ShieldIcon /> : <CheckIcon />}{preparation.entryCount} mod files{verified ? " · verified" : ""}</p>
+            : <p className="warn-text"><WarnIcon />{preparationReason}</p>}
         </section>}
         {overviewPanels.steam && <section className="card">
           <div className="card-head"><strong>Steam launch</strong>{steamConfigured && !showSteamSetup && <><span className="spacer" /><button className="button small ghost" onClick={() => setShowSteamSetup(true)}>Show</button></>}</div>
@@ -1219,7 +1247,7 @@ function App() {
         </section>}
         {overviewPanels.report && sessionReport && reportDisplay && <section className="card">
           <div className="card-head"><strong>{reportInfo?.label}</strong><span className="spacer" /><button className="button small ghost" onClick={() => setReportOpen(true)}>Report</button></div>
-          <p className="report-context muted">{reportInfo?.savedAt}<br />{reportInfo?.policyLabel}</p>
+          <p className="report-context muted">{reportInfo?.savedAt}</p>
           <div className="report-line"><i className={`tone-dot ${reportDisplay.tone}`} /><div><strong>{reportDisplay.title}</strong><small>{reportDisplay.detail}</small></div></div>
         </section>}
       </div>
@@ -1236,10 +1264,17 @@ function App() {
         : <button className="mod-name" onClick={() => void inspectMod(item.id)} aria-label={`Inspect ${item.name}`}><strong>{item.name}</strong></button>}
       {conflictsFor(item.id) > 0 && <em className="conflict-badge" data-tooltip="Shares files with another mod">Shared</em>}
       {sourceReviews.some(review => review.id === item.id) && <button className="button small ghost source-review-button" aria-label={`Review Nexus source for ${item.name}`} onClick={() => void inspectMod(item.id, true)}>Review source</button>}
+      {item.nexusUpdate?.state === "update_available" && !columnPrefs.visible.includes("version") && <button className="button small ghost nexus-update-badge" aria-label={`Review update for ${item.name}`} onClick={() => void inspectMod(item.id)}>Update available</button>}
     </div>;
     if (column === "installed") return <span data-tooltip={item.installedAt ? new Date(item.installedAt * 1000).toLocaleString() : "Installation date unavailable"}>{item.installedAt ? new Intl.DateTimeFormat(undefined, {year:"numeric",month:"short",day:"numeric"}).format(item.installedAt * 1000) : "—"}</span>;
     if (column === "files") return item.fileCount;
-    if (column === "version") return item.sourceVersion || "—";
+    if (column === "version") {
+      if (item.nexusUpdate?.state !== "update_available") return <span className="version-current">{item.sourceVersion || "—"}</span>;
+      const installed = item.sourceVersion || item.nexusUpdate.installedVersion;
+      const latest = item.nexusUpdate.latest?.version || "New version";
+      return <button className="version-update" aria-label={`Review update for ${item.name}: ${installed || "installed version"} to ${latest}`} onClick={() => void inspectMod(item.id)}>{installed && <span className="version-old">{installed}</span>}<span className="version-arrow" aria-hidden="true">→</span><span className="version-new">{latest}</span></button>;
+    }
+    if (column === "updates") return <button className={`button small ghost ${item.nexusUpdate?.state === "update_available" ? "warn-text" : ""}`} onClick={() => void inspectMod(item.id)} data-tooltip={item.nexusUpdate ? `${item.nexusUpdate.reason} Checked ${new Date(item.nexusUpdate.checkedAt * 1000).toLocaleString()}` : "Check identified mods for updates"}>{updateLabel(item.nexusUpdate)}</button>;
     if (column === "category") return item.nexusCategory || "—";
     if (column === "state") return <span className={`mod-state ${item.enabled ? "on" : ""}`}>{modState(item)}</span>;
     if (column === "source") return item.nexusModId > 0 ? "Nexus Mods" : "Manual";
@@ -1250,7 +1285,7 @@ function App() {
   };
 
   const modsTab = () => mods.length === 0
-    ? <div className="empty"><strong>No mods yet</strong><span>ZIP, 7z and RAR archives — LGMod previews every destination before import.</span></div>
+    ? <div className="empty"><strong>No mods yet</strong><span>Add a ZIP, 7z or RAR archive.</span></div>
     : <div className="mod-table">
       <div className="configuration-toolbar"><button className="button small ghost" aria-expanded={configurationsOpen} aria-controls="mod-configurations" onClick={() => { setConfigurationsOpen(value => !value); setConfigurationConfirm(null); }}>Configurations</button><small className="muted">{enabledCount} of {mods.length} enabled</small>
         <div className="search mod-search"><SearchIcon /><input ref={modSearchInput} aria-label="Search installed mods" placeholder="Search mods…" value={modSearch} onChange={event => setModSearch(event.target.value)} onKeyDown={event => { if (event.key === "Escape" && modSearch) { event.preventDefault(); event.stopPropagation(); setModSearch(""); } }} />{modSearch && <button type="button" className="button icon small ghost" aria-label="Clear mod search" onClick={() => { setModSearch(""); modSearchInput.current?.focus(); }}><CloseIcon /></button>}</div>
@@ -1271,22 +1306,22 @@ function App() {
           <button className="button small ghost" disabled={!configurationId || configurationLocked} onClick={() => setConfigurationConfirm("delete")}>Delete</button>
         </div>
         {configurationConfirm && <div className="configuration-confirm" role="group" aria-label={configurationConfirm === "restore" ? "Confirm restore" : "Confirm deletion"}>
-          <p>{configurationConfirm === "restore" ? `Restore “${configurations.find(item => item.id === configurationId)?.name}”? This replaces current enabled states and conflict choices. Mods added later will be disabled. Save your current configuration first if needed. Changed or missing mod versions will stop restoration without changing anything.` : "Delete this saved configuration? Your installed mods and their current state will not be changed."}</p>
+          <p>{configurationConfirm === "restore" ? `Restore “${configurations.find(item => item.id === configurationId)?.name}”? This replaces current enabled states and conflict choices. Mods added later will be disabled.` : "Delete this saved configuration?"}</p>
           <div className="row"><button className="button small" disabled={configurationLocked} onClick={() => void changeConfiguration(configurationConfirm)}>{configurationConfirm === "restore" ? "Restore configuration" : "Delete configuration"}</button><button className="button small ghost" disabled={busyAction !== null} onClick={() => setConfigurationConfirm(null)}>Cancel</button></div>
         </div>}
       </section>}
       {configurationNotice && <p className="configuration-feedback muted" role="status">{configurationNotice}</p>}
       {configurationError && <p className="configuration-feedback warn-text" role="alert">{configurationError}</p>}
       <ModTable rows={visibleMods} totalCount={mods.length} enabledCount={enabledCount} locked={!healthy || session.present || busyAction !== null || operation?.state === "queued" || operation?.state === "running"}
-        columns={modColumns} defaultColumns={['name','installed','files']} columnPrefs={columnPrefs} setColumnPrefs={setColumnPrefs} renderCell={modCell}
+        columns={modColumns} defaultColumns={['name','installed','files']} columnPrefs={columnPrefs} setColumnPrefs={setColumnPrefs} renderCell={modCell} rowClassName={item => item.nexusUpdate?.state === "update_available" ? "has-update" : ""}
         onToggle={item=>void toggleMod(item)} onToggleAll={()=>void changeConfiguration('toggle-all')} onMenu={(_item,target)=>setModMenu(target)} selectedId={modMenu?.modId||modDetails?.mod.id} menuId={modMenu?.modId}/>
 
     </div>;
 
   const conflictsTab = () => conflicts.length === 0
-    ? <div className="empty"><strong>No overlapping files</strong><span>Every enabled mod writes its own paths.</span></div>
+    ? <div className="empty"><strong>No overlapping files</strong><span>No enabled mods include the same file.</span></div>
     : <div className="conflict-list">
-      <p className="muted">When mods ship the same file, the selected mod’s copy is projected. Changing a choice means preparing again.</p>
+      <p className="muted">When mods include the same file, the selected mod’s copy is used. Prepare again after changing a choice.</p>
       {conflicts.map((conflict) => <div className="conflict-row" key={conflict.destination}>
         <div><strong data-tooltip={conflict.destination}>{conflict.destination}</strong><small>{conflict.providers.map((provider) => provider.modName).join(" · ")}</small></div>
         <select aria-label={`File used for ${conflict.destination}`} value={conflict.winnerModId} disabled={busyAction === conflict.destination || session.present} onChange={(event) => void chooseWinner(conflict.destination, event.target.value)}>{conflict.providers.map((provider) => <option value={provider.modId} key={provider.modId}>{provider.modName}</option>)}</select>
@@ -1294,7 +1329,7 @@ function App() {
     </div>;
 
   const settingsPage = () => <div className="settings-page">
-    <h1>Settings</h1><p className="muted">Local preferences and LGMod-managed paths. Nexus is not connected.</p>
+    <h1>Settings</h1>
     <section className="card"><div className="card-head"><strong>Renderer</strong></div>
       <label className="field"><span>Desktop renderer (applies on next app start)</span><select value={renderer} onChange={event => setRenderer(event.target.value as typeof renderer)} disabled={!preferences || busyAction !== null}><option value="auto">Automatic — use the reliable fallback when needed</option><option value="xwayland">XWayland compatibility mode</option><option value="native-wayland">Native Wayland (experimental)</option></select></label>
       <p className="muted">Current backend: {preferences?.effectiveBackend ?? "loading…"}. If native Wayland fails, launch with LGM_RENDERER_APPLIED=1 GDK_BACKEND=x11, then switch back here.</p>
@@ -1302,10 +1337,9 @@ function App() {
       {settingsMessage && <p role="status">{settingsMessage}</p>}
     </section>
     <section className="card"><div className="card-head"><strong>Storage</strong></div>
-      <p className="muted">Paths are informational. Relocation needs a safe migration of the registry and saved generations; changing these silently would strand existing mods.</p>
       {preferences && ([['Data and registry', preferences.dataPath, 'data'], ['Immutable mod store', preferences.storePath, 'store'], ['Original archives', preferences.archivesPath, 'archives'], ['Captured output', preferences.outputsPath, 'outputs']] as const).map(([label, path, kind]) => <div className="path-setting" key={kind}><label className="field"><span>{label}</span><input readOnly value={path} onFocus={event => event.target.select()} /></label><button className="button small" onClick={() => void openFolder(kind)}>Open folder</button></div>)}
     </section>
-    <section className="card"><div className="card-head"><strong>Game paths</strong></div><p className="muted">Detected from Steam. Manual game-path overrides are not enabled yet.</p>
+    <section className="card"><div className="card-head"><strong>Game paths</strong></div><p className="muted">Detected from Steam.</p>
       {games.map(item => <label className="field" key={item.gameId}><span>{item.name} · {item.runtime}</span><input readOnly value={item.installPath} onFocus={event => event.target.select()} /></label>)}
       <details><summary>Steam discovery roots and preferences file</summary>{preferences?.steamRoots.map(path => <code key={path}>{path}</code>)}<code>{preferences?.configPath}</code></details>
     </section>
@@ -1316,12 +1350,11 @@ function App() {
     const files = selected?.files.filter(file => (outputCategory === "all" || file.category === outputCategory) && `${file.path} ${file.owner}`.toLowerCase().includes(outputQuery.toLowerCase())) ?? [];
     return <section className="outputs-page">
       <div className="output-toolbar"><label className="field"><span>Retained session (newest first)</span><select value={outputSession} onChange={event => setOutputSession(event.target.value)}>{outputSessions.map(item => <option key={item.id} value={item.id}>{new Date(item.modifiedAt * 1000).toLocaleString()} · {item.id.slice(0, 8)} · {item.sealed ? "sealed" : "unsealed"}</option>)}</select></label><button className="button small" disabled={outputLoading} onClick={() => void loadOutputs()}>{outputLoading ? "Loading…" : "Refresh output"}</button><button className="button small" onClick={() => void openFolder("outputs")}>Open capture folder</button></div>
-      <p className="muted">Read-only inventory of sealed captures. Settings replay still requires owner compatibility and successful framework health. Quarantined files are never promoted from this view.</p>
       {outputError && <p className="error-text" role="alert">{outputError}</p>}
       {!selected && !outputLoading && <div className="empty"><strong>No retained sessions yet</strong><span>Captured files appear after a session finishes and is sealed.</span></div>}
       {selected && <><p className="muted">Build {selected.gameBuild || "unavailable"} · {selected.totalFileCount} captured entries{selected.error ? ` · ${selected.error}` : ""}{selected.totalFileCount > selected.files.length ? " · Inventory preview limited to 500 files; open the capture folder for the full set." : ""}</p>
         <div className="output-toolbar"><label className="field"><span>Category</span><select value={outputCategory} onChange={event => setOutputCategory(event.target.value)}><option value="all">All</option><option value="settings">Retained settings</option><option value="disposable">Generated files and logs</option><option value="quarantined">Quarantined</option></select></label><label className="field"><span>Filter by path or owner</span><input value={outputQuery} onChange={event => setOutputQuery(event.target.value)} /></label></div>
-        {files.slice(0, 200).map(file => <div className="output-row" key={file.path}><button className="link-button" disabled={file.deleted || !/\.(json|ini|toml|log|txt|yaml|yml|xml|cfg|reds|lua)$/i.test(file.path)} onClick={() => void inspectOutput(file)} data-tooltip={`${file.path} — text/configuration previews only; other files are available in the capture folder`}>{file.path}</button><span className={file.category === "quarantined" ? "warn-text" : "muted"}>{file.category}{file.deleted ? " · deleted" : ""}</span><span className="muted">{file.owner || "unassigned"} · {formatBytes(file.size)}</span></div>)}
+        {files.slice(0, 200).map(file => <div className="output-row" key={file.path}><button className="link-button" disabled={file.deleted || !/\.(json|ini|toml|log|txt|yaml|yml|xml|cfg|reds|lua)$/i.test(file.path)} onClick={() => void inspectOutput(file)} data-tooltip={`${file.path} — open the capture folder to view non-text files`}>{file.path}</button><span className={file.category === "quarantined" ? "warn-text" : "muted"}>{file.category}{file.deleted ? " · deleted" : ""}</span><span className="muted">{file.owner || "unassigned"} · {formatBytes(file.size)}</span></div>)}
         {files.length > 200 && <p className="muted">Showing 200 of {files.length}; narrow the path/category filter to inspect more.</p>}
         {selected.sealed && !files.length && <p className="muted">No captured files match this filter.</p>}
       </>}
@@ -1347,19 +1380,19 @@ function App() {
           {(preparing || (!preparation.prepared && !session.present)) && <button className="button large attention" onClick={() => void prepareMods()} disabled={!healthy || mods.length === 0 || busyAction !== null}>{preparing ? `Preparing · ${operationPercent}%` : "Prepare"}</button>}
           {!compact && <button className="button large" onClick={() => void chooseArchive()} disabled={!healthy || inspecting || busyAction !== null || session.present}><PlusIcon />{inspecting ? "Inspecting…" : "Add mod"}</button>}
           {moreMenu()}
-        </> : <span className="muted">LGMod has no integration for this game yet, so it’s left untouched.</span>}
+        </> : <span className="muted">LGMod doesn’t support this game yet.</span>}
         <dl className="game-meta"><div><dt>Runtime</dt><dd>{game.runtime || "Not detected"}</dd></div><div><dt>Build</dt><dd>{game.buildId || "—"}</dd></div>{integrated && <div><dt>Plan</dt><dd>{planSummary}</dd></div>}</dl>
       </div>
       {integrated && !session.present && launchBlocker && busyAction === null && <p className="blocker" role="status"><WarnIcon />{launchBlocker}</p>}
       {integrated && reportDisplay?.tone === "error" && <section className="diagnostic-banner" role="status" aria-label={`${session.present ? "Current" : "Last"} session diagnostics`}>
         <WarnIcon />
-        <div><small>{reportInfo?.label} · diagnostics need attention</small><small>{reportInfo?.savedAt} · {reportInfo?.policyLabel}</small><strong>{reportDisplay.title}</strong><span>{reportDisplay.detail}</span><span>{reportInfo?.note}</span><span>{reportDisplay.next}</span></div>
+        <div><small>{reportInfo?.label} · diagnostics need attention</small><small>{reportInfo?.savedAt}</small><strong>{reportDisplay.title}</strong><span>{reportDisplay.detail}</span><span>{reportInfo?.note}</span><span>{reportDisplay.next}</span></div>
         <button className="button small" onClick={() => setReportOpen(true)}>View report</button>
       </section>}
       {integrated && session.present && session.state === "preparing" && <section className="card" role="status" aria-live="polite" aria-label="Mod filesystem startup">
         <div className="card-head"><span className="spinner" /><strong>{session.startupProgress?.phase === "verifying" ? "Verifying mod files" : session.startupProgress?.phase === "indexing" ? "Indexing the game view" : session.startupProgress?.phase === "mounting" ? "Mounting the mod filesystem" : "Preparing mod filesystem"}</strong></div>
-        {session.startupProgress?.phase === "verifying" && <><p className="muted">{formatBytes(session.startupProgress.completed)} / {formatBytes(session.startupProgress.total)} · mod files only, not the full game</p><progress max={Math.max(1, session.startupProgress.total)} value={session.startupProgress.completed} /></>}
-        {session.startupProgress?.phase === "indexing" && <p className="muted">{session.startupProgress.completed.toLocaleString()} filesystem entries indexed · filenames and metadata only</p>}
+        {session.startupProgress?.phase === "verifying" && <><p className="muted">{formatBytes(session.startupProgress.completed)} / {formatBytes(session.startupProgress.total)} · Mod Files</p><progress max={Math.max(1, session.startupProgress.total)} value={session.startupProgress.completed} /></>}
+        {session.startupProgress?.phase === "indexing" && <p className="muted">{session.startupProgress.completed.toLocaleString()} files indexed</p>}
         {session.startupProgress?.path && <small className="muted" style={{overflowWrap: "anywhere"}}>{session.startupProgress.path}</small>}
       </section>}
       {integrated && <nav className="tab-row" aria-label={`${game.name} sections`}>
@@ -1370,20 +1403,21 @@ function App() {
         </div>
         {activeTab === "mods" && <>
           <span className="spacer" />
-          <select className="mod-filter" aria-label="Filter mods" value={modFilter} onChange={event => setModFilter(event.target.value as ModFilter)}><option value="all">All mods</option><option value="enabled">Enabled</option><option value="disabled">Disabled</option></select>
+          <select className="mod-filter" aria-label="Filter mods" value={modFilter} onChange={event => setModFilter(event.target.value as ModFilter)}><option value="all">All mods</option><option value="enabled">Enabled</option><option value="disabled">Disabled</option><option value="updates">Updates available ({mods.filter(item => item.nexusUpdate?.state === "update_available").length})</option><option value="update_review">Updates need review</option></select>
+          <button className="button small" onClick={() => void checkNexusUpdates()} disabled={!healthy || mods.length === 0 || busyAction !== null || sourceBusy !== null}>{busyAction === "check_nexus_updates" ? "Checking…" : "Check updates"}</button>
           <button className="button small primary" onClick={() => void chooseArchive()} disabled={!healthy || inspecting || busyAction !== null || session.present}><PlusIcon />{inspecting ? "Inspecting…" : "Add mod"}</button>
         </>}
       </nav>}
-      {integrated && operation?.kind === "identify_sources" && <section className="card source-operation" aria-label="Nexus identification operation" aria-live="polite">
-        <div className="card-head"><strong>Identify Nexus sources</strong><span className="spacer" />{operation.state === "queued" || operation.state === "running" ? <button className="button small" disabled={operation.cancelRequested} onClick={() => void cancelCurrentOperation()}>{operation.cancelRequested ? "Cancelling…" : "Cancel"}</button> : <button className="button small ghost" aria-label="Dismiss identification result" onClick={() => setOperation(null)}><CloseIcon /></button>}</div>
+      {integrated && operation && ["identify_sources", "check_nexus_updates"].includes(operation.kind) && <section className="card source-operation" aria-label="Nexus operation" aria-live="polite">
+        <div className="card-head"><strong>{operation.kind === "check_nexus_updates" ? "Check Nexus updates" : "Identify Nexus sources"}</strong><span className="spacer" />{operation.state === "queued" || operation.state === "running" ? <button className="button small" disabled={operation.cancelRequested} onClick={() => void cancelCurrentOperation()}>{operation.cancelRequested ? "Cancelling…" : "Cancel"}</button> : <button className="button small ghost" aria-label="Dismiss Nexus result" onClick={() => setOperation(null)}><CloseIcon /></button>}</div>
         <p className={operation.state === "failed" ? "warn-text" : "muted"}>{operation.message}</p>
-        {operation.state !== "queued" && operation.state !== "running" && <div className="source-review-actions">
+        {operation.kind === "identify_sources" && operation.state !== "queued" && operation.state !== "running" && <div className="source-review-actions">
           {sourceReviewsError ? <><span className="warn-text" role="alert">Couldn’t load source choices: {sourceReviewsError}</span><button className="button small" onClick={() => setSourceReviewsRefresh(value => value + 1)}>Retry source choices</button></>
             : sourceReviewsLoading ? <span className="muted">Loading source choices…</span>
             : sourceReviews.length > 0 ? <button className="button small attention" onClick={() => void inspectMod(sourceReviews[0].id, true)}>Review source choices ({sourceReviews.length})</button>
             : <span className="muted">No source choices waiting.</span>}
         </div>}
-        {(operation.state === "queued" || operation.state === "running") && <><div className="progress" role="progressbar" aria-label="Mod archives identified" aria-valuemin={0} aria-valuemax={operation.totalUnits || 1} aria-valuenow={operation.completedUnits}><i style={{ width: `${operationPercent}%` }} /></div><small className="muted">{operation.completedUnits} of {operation.totalUnits} mod archives · no game scan</small></>}
+        {(operation.state === "queued" || operation.state === "running") && <><div className="progress" role="progressbar" aria-label={operation.kind === "check_nexus_updates" ? "Mods checked" : "Mod archives identified"} aria-valuemin={0} aria-valuemax={operation.totalUnits || 1} aria-valuenow={operation.completedUnits}><i style={{ width: `${operationPercent}%` }} /></div><small className="muted">{operation.completedUnits} of {operation.totalUnits} {operation.kind === "check_nexus_updates" ? "mods" : "mod archives"}</small></>}
       </section>}
       {integrated && (activeTab === "overview" ? overview() : activeTab === "outputs" ? outputsTab() : <>{activeTab === "mods" ? modsTab() : conflictsTab()}{planBar()}</>)}
     </>;
@@ -1422,14 +1456,14 @@ function App() {
       <main className="page" tabIndex={0} aria-label={section === "settings" ? "Settings" : "Game details"} aria-busy={section === "library" && startupLoading}>
         {!startupLoading && status.error && (
           <div className="service-banner" role="alert">
-            <i className="tone-dot error" /><div><strong>{status.compatible ? "The LGMod service needs attention" : "The LGMod service is unavailable or outdated"}</strong><small>Your saved library hasn’t been touched. If you just updated, close the game before restarting the service.</small><details><summary>Technical details</summary><small>{status.error}</small></details></div>
+            <i className="tone-dot error" /><div><strong>{status.compatible ? "The LGMod service needs attention" : "The LGMod service is unavailable or outdated"}</strong><small>If you just updated, close the game before restarting the service.</small><details><summary>Technical details</summary><small>{status.error}</small></details></div>
             <button className="button small" onClick={() => void refresh()} disabled={loading}>Reconnect</button>
           </div>
         )}
         {section === "settings" ? settingsPage() : page()}
       </main>
 
-      {outputText && <aside className="drawer report" role="dialog" aria-modal="false" aria-labelledby="output-preview-title"><header className="drawer-head"><h2 id="output-preview-title">Captured file preview</h2><button className="button icon ghost" aria-label="Close file preview" onClick={() => { outputRequest.current++; setOutputText(null); }}><CloseIcon /></button></header><code className="source">{outputText.path}</code><p className="muted">Read-only. This preview does not replay or modify the file.</p><pre>{outputText.text || "Empty file"}</pre>{outputText.truncated && <p className="warn-text">Preview limited to the first 64 KiB.</p>}</aside>}
+      {outputText && <aside className="drawer report" role="dialog" aria-modal="false" aria-labelledby="output-preview-title"><header className="drawer-head"><h2 id="output-preview-title">Captured file preview</h2><button className="button icon ghost" aria-label="Close file preview" onClick={() => { outputRequest.current++; setOutputText(null); }}><CloseIcon /></button></header><code className="source">{outputText.path}</code><pre>{outputText.text || "Empty file"}</pre>{outputText.truncated && <p className="warn-text">Preview limited to the first 64 KiB.</p>}</aside>}
       {modMenu && (() => { const item = mods.find(mod => mod.id === modMenu.modId); return item ? <ModContextMenu mod={item} target={modMenu} locked={modMutationLocked} onClose={closeModMenu} onInspect={() => void inspectMod(item.id)} onReviewSource={() => void inspectMod(item.id, true)} onToggle={() => void toggleMod(item)} onDelete={() => requestDeleteMod(item)} /> : null; })()}
       {deleteTarget && <DeleteModDialog name={deleteTarget.name} busy={busyAction === `delete:${deleteTarget.id}`} locked={modMutationLocked} error={deleteError} onCancel={cancelDelete} onConfirm={() => void removeMod()} />}
       {modDetails && <aside className="drawer" role="dialog" aria-modal="false" aria-labelledby="mod-details-title">
@@ -1444,17 +1478,19 @@ function App() {
         </div>
         {modDetails.source && <div><span className="label">Archive</span><code className="source">{modDetails.source.originalFilename}</code></div>}
         </>}
+        <NexusUpdateDetails update={modDetails.mod.nexusUpdate} hasSource={Boolean(modDetails.nexus?.selectedFileId)} busy={busyAction === "check_nexus_updates"} locked={!healthy || busyAction !== null || sourceBusy !== null}
+          onCheck={() => void checkNexusUpdates()} onIdentify={() => void identifyCurrentSource()} onOpen={() => {void invoke("open_nexus_update", {modId: modDetails.mod.id}).catch(error => setArchiveError(String(error)));}} />
         <section ref={nexusSourceSection} tabIndex={-1} className="nexus-source" aria-labelledby="nexus-source-title" aria-busy={sourceBusy === modDetails.mod.id}>
           <div className="field-row"><h3 id="nexus-source-title">Nexus source</h3><span className="spacer" /><button className="button small" disabled={sourceBusy !== null || busyAction !== null} onClick={() => void identifyCurrentSource()}>{sourceBusy === modDetails.mod.id ? "Checking…" : modDetails.nexus ? "Recheck source" : "Identify this mod"}</button></div>
-          <p className="muted">Choose the Nexus file that matches your installed archive. Checking a source sends its archive hash to Nexus; your enabled mods stay as they are.</p>
+          <p className="muted">Choose the Nexus file that matches your installed archive. Only the archive hash is sent to Nexus.</p>
           {reviewingSource && <div className="source-review-actions">
             <span className="muted" role="status">{sourceReviewsError ? "Source review queue unavailable." : sourceReviewsLoading ? "Updating source choices…" : sourceReviews.length ? `${sourceReviews.length} ${sourceReviews.length === 1 ? "mod needs" : "mods need"} a source choice.` : "No source choices waiting."}</span>
             {sourceReviews.find(item => item.id !== modDetails.mod.id) && <button className="button small" disabled={sourceBusy !== null} onClick={() => { const next = sourceReviews.find(item => item.id !== modDetails.mod.id); if (next) void inspectMod(next.id, true); }}>Next mod needing review</button>}
           </div>}
           {sourceError?.modId === modDetails.mod.id && <p className="warn-text" role="alert">{sourceError.message}</p>}
           {modDetails.nexus && <>
-            <p className="muted">Checked {new Date(modDetails.nexus.checkedAt * 1000).toLocaleString()} · Based on the archive MD5, not a safety endorsement. Rechecks within one minute reuse this result.</p>
-            {modDetails.nexus.candidates.length === 0 ? <p>No matching Cyberpunk file found. This remains a manual import.</p>
+            <p className="muted">Checked {new Date(modDetails.nexus.checkedAt * 1000).toLocaleString()}</p>
+            {modDetails.nexus.candidates.length === 0 ? <p>No matching file found on Nexus.</p>
               : !modDetails.nexus.selectedFileId && <p className="warn-text">{modDetails.nexus.candidates.length > 1 ? "Several files have this hash. Choose the correct source." : "No source is selected. Choose this match to confirm it."}</p>}
             {sourceCandidates(modDetails.nexus).map(candidate => <div className="nexus-candidate" key={candidate.fileId}>
               <strong>{candidate.modName}</strong><span>{candidate.version || "Version unavailable"} · Mod {candidate.modId} · File {candidate.fileId}</span>
@@ -1475,7 +1511,7 @@ function App() {
         <div className={`note ${reportDisplay.tone}`}><strong>{reportDisplay.title}</strong><span>{reportDisplay.detail}</span><span>{reportDisplay.next}</span></div>
         <p className="muted">Game process: {sessionReport.game_started ? "observed" : "not yet observed"} · Projection: {sessionReport.projection_visible ? "visible to the game" : "unconfirmed"} · Cleanup: {sessionReport.cleanup}</p>
         {sessionReport.redmod && <p className="muted">REDmod: {sessionReport.redmod.phase === "gameplay" ? sessionReport.redmod.cache_reused ? "validated cached deployment" : "deployment completed" : sessionReport.redmod.phase} · Order: {sessionReport.redmod.identity?.order.join(" → ") || "awaiting Steam runtime"}</p>}
-        {sessionReport.frameworks.length > 0 && <div className="framework-list">{sessionReport.frameworks.map((framework) => <div key={framework.name}><i className={`tone-dot ${framework.state === "failed" ? "error" : framework.state === "unknown" ? "pending" : "ready"}`} /><strong>{framework.name}</strong><small>{framework.state === "unknown" ? "initialization unconfirmed" : framework.state}{framework.evidence ? ` · ${framework.evidence}` : ""}</small></div>)}</div>}
+        {sessionReport.frameworks.length > 0 && <div className="framework-list">{sessionReport.frameworks.map((framework) => <div key={framework.name}><i className={`tone-dot ${framework.state === "failed" ? "error" : framework.state === "unknown" ? "pending" : "ready"}`} /><strong>{framework.name}</strong><small>{framework.state === "unknown" ? "not confirmed" : framework.state}{framework.evidence ? ` · ${framework.evidence}` : ""}</small></div>)}</div>}
         {!!sessionReport.worker_attempts?.length && <details open><summary>Filesystem worker lifetimes</summary>{sessionReport.worker_attempts.map(attempt => <section key={attempt.record.intent.attempt_id}>
           <strong>{attempt.record.intent.role} · {attempt.state.replaceAll("_", " ")}</strong><p>{attempt.detail}</p>
           <small className="muted">Worker PID {attempt.record.worker?.pid ?? "not recorded"} · Supervisor PID {attempt.record.supervisor?.pid ?? "not recorded"}{attempt.record.progress ? ` · Last startup phase: ${attempt.record.progress.phase}` : ""}</small>
@@ -1483,7 +1519,7 @@ function App() {
         </section>)}</details>}
         {sessionReport.failures.failures.length > 0 && <details open><summary>Failed filesystem operations ({sessionReport.failures.failures.length})</summary>{sessionReport.failures.failures.map((failure) => <p key={`${failure.path}:${failure.operation}:${failure.errno}`}><code>{failure.path}</code><br />{failure.operation} · errno {failure.errno} · rule {failure.rule} · {failure.count} occurrence(s)</p>)}</details>}
         {sessionReport.failures.dropped > 0 && <p className="muted">{sessionReport.failures.dropped} additional diagnostic events omitted by the retention limit.</p>}
-        {sessionReport.logs.map((log) => <details key={log.path}><summary>{log.path} {log.text ? "" : "(empty — not proof of success)"}</summary><pre>{log.text || "No log content was written."}</pre></details>)}
+        {sessionReport.logs.map((log) => <details key={log.path}><summary>{log.path} {log.text ? "" : "(empty)"}</summary><pre>{log.text || "No log content was written."}</pre></details>)}
         <details><summary>Preview diagnostic export (review paths and logs before sharing)</summary><pre>{JSON.stringify(sessionReport, null, 2)}</pre></details>
         <footer className="drawer-foot"><span className="mono muted" data-tooltip={session.reportPath}>Retained locally</span><span className="spacer" /><button className="button small" onClick={() => void exportReport()}>Save report as JSON</button></footer>
       </aside>}
@@ -1513,7 +1549,7 @@ function App() {
       {batch && <div className="modal-backdrop" role="presentation">
         <section ref={batchDialog} tabIndex={-1} className="dialog batch-dialog" role="dialog" aria-modal="true" aria-labelledby="batch-title" aria-busy={inspecting || installing}>
           <header className="drawer-head"><div><h2 id="batch-title">Import mods</h2><small className="muted">{inspecting ? "Checking archives…" : `${batch.filter(item => item.status === "imported").length} imported · ${batch.filter(item => item.status === "duplicate").length} exact duplicates skipped · ${batch.filter(item => item.status === "error").length} errors`}</small></div><button className="button icon ghost" disabled={inspecting || installing} aria-label="Close batch import" onClick={() => setBatch(null)}><CloseIcon /></button></header>
-          <p className="muted">Exact matches are skipped without changing installed mods, even if disabled or renamed. Different versions or repacked archives are not duplicates and never automatically replace an installed mod. Nothing new is installed until you confirm below.</p>
+          <p className="muted">Mods you already have are skipped. Nothing is installed until you confirm.</p>
           <div className="batch-entries">
             {batch.map(entry => <article className="batch-entry" key={entry.path}>
               <label className="batch-choice"><input type="checkbox" checked={entry.selected} disabled={entry.status !== "ready" || installing || inspecting} onChange={event => setBatch(current => current?.map(item => item.path === entry.path ? {...item, selected: event.target.checked} : item) ?? null)} /><span data-tooltip={entry.path}>{entry.path.split(/[\\/]/).pop()}</span></label>
@@ -1525,7 +1561,7 @@ function App() {
               </details>}
             </article>)}
           </div>
-          <p className="muted">For custom destinations, import that archive individually. Closing LGMod stops the remaining queue; any submitted import can be reconnected on restart.</p>
+          <p className="muted">To customize destinations, import that archive on its own.</p>
           {installing && operation && <p role="status">{operation.message}</p>}
           <footer className="drawer-foot"><button className="button ghost" onClick={() => { if (installing || inspecting) batchStopped.current = true; else setBatch(null); }}>{installing ? "Stop after current import" : inspecting ? "Stop checking after this archive" : "Close"}</button><span className="spacer" /><button className="button primary" disabled={inspecting || installing || !batch.some(item => item.selected && item.status === "ready")} onClick={() => void importSelectedArchives()}>Import selected ({batch.filter(item => item.selected && item.status === "ready").length})</button></footer>
         </section>
@@ -1544,7 +1580,7 @@ function App() {
             </div>
             {preview.warnings.map((warning) => <p className="warn-text" key={warning}><WarnIcon />{warning}</p>)}
             <div className="row"><button className="button small" disabled={installing || inspecting} onClick={() => setMappingEditor(value => !value)}>{mappingEditor ? "Hide mapping editor" : "Edit destinations"}</button>{mappingEditor && <button className="button small" disabled={installing || inspecting} onClick={() => void validateMappings()}>{inspecting ? "Validating…" : "Validate destinations"}</button>}<span className={mappingValidated ? "muted" : "warn-text"}>{mappingValidated ? "Destinations validated" : "Validate edited destinations before import"}</span></div>
-            {mappingEditor && <p className="muted">Use game-relative paths inside supported mod roots, such as archive/pc/mod, r6/scripts or red4ext. An empty destination excludes that file. Game executables and arbitrary folders cannot be targeted.</p>}
+            {mappingEditor && <p className="muted">Use game-relative paths inside supported mod roots, such as archive/pc/mod, r6/scripts or red4ext. Leave a destination empty to skip that file.</p>}
             <label className="field"><span>Find archive files</span><input value={archiveQuery} onChange={event => { setArchiveQuery(event.target.value); setArchiveLimit(100); }} placeholder="Path or destination" /></label>
             <div className="file-map paired">
               <div className="file-map-head"><span>Archive file</span><span>Game destination</span><em /></div>

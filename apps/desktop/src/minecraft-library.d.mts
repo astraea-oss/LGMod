@@ -13,12 +13,17 @@ export type MinecraftSnapshot = {
   issues: {instanceId: string; detail: string}[];
 };
 export type InstanceColumnId = "minecraftVersion" | "loader" | "lastPlayed" | "state" | "instanceId" | "javaOverride" | "source";
+export type InstanceResizableColumnId = "name" | InstanceColumnId;
+export type InstanceColumn = {id: InstanceResizableColumnId; label: string; width: number; min: number; max: number};
 export type InstancePreferences = {
   root: string | null; pinned: string[]; archived: string[]; columns: InstanceColumnId[];
   lastPlayedColumnKnown: boolean;
+  widths: Record<InstanceResizableColumnId, number>; fixedName: boolean;
   sort: {column: "name" | InstanceColumnId; direction: "asc" | "desc"};
 };
-export const instanceColumns: {id: InstanceColumnId; label: string; width: number}[];
+export const instanceNameColumn: InstanceColumn & {id: "name"};
+export const instanceColumns: (InstanceColumn & {id: InstanceColumnId})[];
+export function instanceColumnWidth(id: InstanceResizableColumnId, value: number): number;
 export function instanceKey(instance: MinecraftEntry): string;
 export function instanceState(instance: MinecraftEntry): "External" | "Needs review";
 export function lastPlayedLabel(value?: number, precise?: boolean): string;

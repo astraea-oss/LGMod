@@ -232,6 +232,7 @@ code, pre, .mono { font-family: var(--mono); }
 .mod-row { min-height: 44px; border-bottom: 1px solid var(--line); }
 .mod-row:nth-child(even) { background: rgba(124, 242, 154, .025); }
 .mod-row:hover { background: rgba(124, 242, 154, .06); }
+.mod-row.has-update { box-shadow: inset 2px 0 0 var(--amber); }
 .mod-row.selected { background: var(--green-soft); box-shadow: inset 2px 0 0 var(--green); }
 .mod-row.off .mod-name strong { color: var(--muted); }
 .mod-row .mono { font-size: 11.5px; }
@@ -240,6 +241,14 @@ code, pre, .mono { font-family: var(--mono); }
 .mod-name-cell { display: flex; align-items: center; min-width: 0; }
 .mod-cell { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; padding-right: 12px; }
 .mod-cell .mono { display: block; overflow: hidden; text-overflow: ellipsis; }
+.version-current, .version-update { font-family: var(--mono); font-size: 11.5px; }
+.version-current { color: #c4d0c8; }
+.mod-row.off .version-current { color: var(--muted); }
+.version-update { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 0; border: 0; background: none; cursor: pointer; }
+.version-old { color: var(--muted); }
+.version-arrow { color: var(--dim); }
+.version-new { overflow: hidden; color: var(--amber); font-weight: 600; text-overflow: ellipsis; }
+.version-update:hover .version-new { text-decoration: underline; text-underline-offset: 3px; }
 .nexus-link { color: #9cdbc8; text-decoration: none; }
 .nexus-link:hover { color: #c2f5df; text-decoration: underline; text-underline-offset: 3px; }
 .mod-row.off .nexus-link strong { color: #87b9a9; }
@@ -393,6 +402,18 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .nexus-source { border-block: 1px solid var(--line); padding-block: 16px; }
 .nexus-source h3 { margin: 0; font-size: 14px; }
+.nexus-update-details { display: grid; gap: 10px; padding-block: 16px; overflow-wrap: anywhere; }
+.nexus-update-details h3 { margin: 0; font-size: 14px; }
+.nexus-update-details p { margin: 0; font-size: 12px; line-height: 1.5; }
+.nexus-update-details .field-row { flex-wrap: wrap; }
+.nexus-update-release { display: grid; gap: 12px; padding: 14px; border: 1px solid var(--line); border-radius: 8px; }
+.nexus-update-release > button { justify-self: start; }
+.nexus-version-change { display: flex; align-items: center; gap: 20px; }
+.nexus-version-change > span { display: grid; gap: 4px; }
+.nexus-version-change small { color: var(--muted); font-size: 11px; }
+.nexus-release-notes { white-space: pre-wrap; max-height: 240px; overflow: auto; }
+.nexus-release-notes p { margin-block: 8px; }
+.button.nexus-update-badge { color: var(--amber); white-space: nowrap; }
 .nexus-source p { font-size: 12px; line-height: 1.5; }
 .nexus-candidate { display: grid; gap: 8px; padding-block: 12px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .nexus-candidate > span, .nexus-candidate > small { font-size: 12px; color: var(--muted); }

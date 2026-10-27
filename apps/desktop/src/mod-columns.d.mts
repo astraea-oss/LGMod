@@ -1,4 +1,4 @@
-export type ColumnId = "name" | "installed" | "files" | "version" | "category" | "state" | "source" | "format" | "archive" | "nexus" | "id" | "type" | "filename" | "modId";
+export type ColumnId = "name" | "installed" | "files" | "version" | "updates" | "category" | "state" | "source" | "format" | "archive" | "nexus" | "id" | "type" | "filename" | "modId";
 export type ModSort = {column: ColumnId; direction: "asc" | "desc"};
 export type ColumnPreferences = {visible: ColumnId[]; widths: Record<ColumnId, number>; fixedName: boolean; sort: ModSort | null};
 export type ModColumn = {id: ColumnId; label: string; width: number; min: number; max: number};
