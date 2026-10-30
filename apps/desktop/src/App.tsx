@@ -12,7 +12,9 @@ import { MinecraftLibrary } from "./MinecraftLibrary";
 import { MinecraftCover } from "./MinecraftArt";
 import { gameLibraryEntries } from "./game-library.mjs";
 import {normaliseInstancePreferences, type MinecraftSnapshot} from "./minecraft-library.mjs";
-import {DeleteModDialog, ModContextMenu, type ModMenuTarget} from "./ModActions";
+import {AnchoredMenu, DeleteModDialog, ModContextMenu, type ModMenuTarget} from "./ModActions";
+import {DuplicateNotice, MergeModDialog, ModVersionsSection, UpdateTargetPicker} from "./ModVersions";
+import {defaultUpdateTarget, dismissedDuplicatesKey, duplicateKey, readDismissed, versionLabel, visibleDuplicates, confidenceLabel, type DuplicateMod, type ModMatch, type ModVersion} from "./mod-versions.mjs";
 import {isGameId, type GameId} from "./game-id.mjs";
 
 type DaemonStatus = {
@@ -148,6 +150,8 @@ type ModSummary = {
   archiveFormat: string;
   nexusCategory: string;
   nexusUpdate: NexusUpdate | null;
+  versionCount: number;
+  versionLabel: string;
 };
 
 type ModDetails = {
@@ -155,6 +159,7 @@ type ModDetails = {
   files: { sourcePath: string; destination: string; kind: string; contentSha256: string; size: number }[];
   source: { kind: string; originalPath: string; originalFilename: string; archiveSize: number; importedAt: number } | null;
   nexus: NexusSource | null;
+  versions: ModVersion[];
 };
 
 type NexusSource = {
@@ -342,8 +347,21 @@ function App() {
   const [modDetails, setModDetails] = useState<ModDetails | null>(null);
   const [modMenu, setModMenu] = useState<ModMenuTarget | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ModSummary | null>(null);
+  const [updateMatches, setUpdateMatches] = useState<ModMatch[]>([]);
+  const [updateTarget, setUpdateTarget] = useState("");
+  const [matchesLoading, setMatchesLoading] = useState(false);
+  const [mergeSource, setMergeSource] = useState<ModSummary | null>(null);
+  const [mergeSuggestions, setMergeSuggestions] = useState<ModMatch[]>([]);
+  const [mergeLoading, setMergeLoading] = useState(false);
+  const [mergeError, setMergeError] = useState("");
+  const [duplicates, setDuplicates] = useState<DuplicateMod[]>([]);
+  const [duplicateBusy, setDuplicateBusy] = useState<string | null>(null);
+  const [dismissedDuplicates, setDismissedDuplicates] = useState<string[]>(() => readDismissed(window.localStorage));
+  const [versionBusy, setVersionBusy] = useState<string | null>(null);
+  const [versionsFocusId, setVersionsFocusId] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState("");
   const closeModMenu = useCallback(() => setModMenu(null), []);
+  const closeMerge = useCallback(() => setMergeSource(null), []);
   const cancelDelete = useCallback(() => setDeleteTarget(null), []);
   const [detailName, setDetailName] = useState("");
   const [sourceBusy, setSourceBusy] = useState<string | null>(null);
@@ -405,6 +423,8 @@ function App() {
   const gameDetectionRequest = useRef(0);
   const addGameDialog = useRef<HTMLElement>(null);
   const [menu, setMenu] = useState<"play" | "more" | null>(null);
+  const playMenuAnchor = useRef<HTMLDivElement>(null), moreMenuAnchor = useRef<HTMLButtonElement>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
   const [reportOpen, setReportOpen] = useState(false);
   const [section, setSection] = useState<"library" | "settings">("library");
   useEffect(() => { setModMenu(null); setDeleteTarget(null); }, [actionGameId, section, tab]);
@@ -529,6 +549,16 @@ function App() {
     void refresh();
   }, [refresh]);
 
+  // Separately imported copies of one mod; recomputed whenever the list changes.
+  useEffect(() => {
+    if (!status.connected || !status.compatible || !integrationGameId || mods.length < 2) { setDuplicates([]); return; }
+    let stale = false;
+    invoke<DuplicateMod[]>("find_duplicate_mods", {gameId: integrationGameId})
+      .then(pairs => { if (!stale) setDuplicates(pairs); })
+      .catch(() => { if (!stale) setDuplicates([]); });
+    return () => { stale = true; };
+  }, [mods, status.connected, status.compatible, integrationGameId]);
+
   useEffect(() => {
     const starting = busyAction === "launch" || busyAction === "activation";
     if (!session.present && !starting) return;
@@ -612,6 +642,14 @@ function App() {
   }, [modDetails?.mod.id, modDetails?.nexus?.selectedFileId, sourceReviewId]);
 
   useEffect(() => { if (modDetails) setDetailName(modDetails.mod.name); }, [modDetails?.mod.id, modDetails?.mod.name]);
+
+  useEffect(() => {
+    if (!modDetails || versionsFocusId !== modDetails.mod.id) return;
+    const section = document.querySelector<HTMLElement>(".drawer .mod-versions");
+    section?.scrollIntoView({block: "start"});
+    section?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus({preventScroll: true});
+    setVersionsFocusId(null);
+  }, [modDetails?.mod.id, versionsFocusId]);
 
   const healthy = status.connected && status.compatible;
   const startupLoading = loading && !libraryReady;
@@ -716,6 +754,14 @@ function App() {
     } catch (error) { setArchiveError(String(error)); }
   };
 
+  // Offline suggestion only; an unavailable service just means no suggestion.
+  const findUpdateMatches = useCallback(async (archivePath: string, files: {destination: string; recognized: boolean}[]) => {
+    try {
+      return await invoke<ModMatch[]>("find_mod_matches", {gameId: actionGameId, archiveName: archivePath.split(/[\\/]/).pop() ?? archivePath,
+        destinations: files.filter(file => file.recognized && file.destination).map(file => file.destination)});
+    } catch { return []; }
+  }, [actionGameId]);
+
   const loadArchive = useCallback(async (selected: string) => {
     if (archiveLock.current) return;
     archiveLock.current = true;
@@ -729,17 +775,20 @@ function App() {
         setBatch([{path: selected, preview: nextPreview, status: "duplicate", selected: false, message: `Already installed: ${duplicate.name}`}]);
         return;
       }
+      setUpdateMatches([]); setUpdateTarget(""); setMatchesLoading(true);
       setPreview(nextPreview);
       setModName(nextPreview.suggestedName);
       setMappingDraft(Object.fromEntries(nextPreview.files.map(file => [file.sourcePath, file.destination || ""])));
       setMappingValidated(true); setMappingEditor(false); setArchiveQuery(""); setArchiveLimit(100);
+      const matches = await findUpdateMatches(selected, nextPreview.files);
+      setUpdateMatches(matches); setUpdateTarget(defaultUpdateTarget(matches)); setMatchesLoading(false);
     } catch (error) {
       setArchiveError(String(error));
     } finally {
       archiveLock.current = false;
-      setInspecting(false);
+      setInspecting(false); setMatchesLoading(false);
     }
-  }, [actionGameId]);
+  }, [actionGameId, findUpdateMatches]);
 
   const loadArchives = useCallback(async (paths: string[]) => {
     if (archiveLock.current) return;
@@ -751,11 +800,17 @@ function App() {
       // Get fresh registry hashes rather than relying on a stale visible list.
       const snapshot = await invoke<LibrarySnapshot>("library_snapshot");
       if (!snapshot.daemon.connected || !snapshot.daemon.compatible) throw new Error("LGMod service is unavailable");
-      await previewBatch(paths, snapshot.mods, path => invoke<ArchivePreview>("preview_archive", {gameId: actionGameId,path}),
+      const entries = await previewBatch(paths, snapshot.mods, path => invoke<ArchivePreview>("preview_archive", {gameId: actionGameId,path}),
         entry => setBatch(current => current ? [...current, entry] : current), () => batchStopped.current);
+      for (const entry of entries) {
+        if (batchStopped.current) break;
+        if (entry.status !== "ready" || !entry.preview) continue;
+        const matches = await findUpdateMatches(entry.path, entry.preview.files);
+        if (matches.length) setBatch(current => current?.map(item => item.path === entry.path ? {...item, updateMatches: matches, updateModId: defaultUpdateTarget(matches)} : item) ?? null);
+      }
     } catch (error) { setArchiveError(String(error)); }
     finally { archiveLock.current = false; setInspecting(false); }
-  }, [loadArchive, actionGameId]);
+  }, [loadArchive, actionGameId, findUpdateMatches]);
 
   const chooseArchive = useCallback(async () => {
     try {
@@ -790,6 +845,9 @@ function App() {
       const next = await invoke<ArchivePreview>("preview_archive", {gameId: actionGameId,path: preview.archivePath, mappings: Object.entries(mappingDraft).map(([sourcePath, destination]) => ({sourcePath, destination}))});
       if (next.sha256 !== preview.sha256) throw new Error("The archive changed. Close this dialog and select it again.");
       setPreview(next); setMappingValidated(true);
+      const matches = await findUpdateMatches(next.archivePath, next.files);
+      setUpdateMatches(matches);
+      setUpdateTarget(current => matches.some(match => match.modId === current) ? current : defaultUpdateTarget(matches));
     } catch (error) { setArchiveError(String(error)); setMappingValidated(false); }
     finally { setInspecting(false); }
   };
@@ -805,6 +863,7 @@ function App() {
         expectedSha256: preview.sha256,
         name: modName.trim(),
         mappings: Object.entries(mappingDraft).map(([sourcePath, destination]) => ({sourcePath, destination})),
+        updateModId: updateTarget || null,
       });
       window.localStorage.setItem(pendingOperationKey, current.id);
       setOperation(current);
@@ -817,13 +876,15 @@ function App() {
       if (current.state !== "succeeded") throw new Error(current.error || current.message || `Import ${current.state}`);
       setPreview(null);
       await refresh();
+      // Show the version list so the switch is visible and reversible.
+      if (updateTarget) { setVersionsFocusId(updateTarget); void inspectMod(updateTarget); }
     } catch (error) {
       setArchiveError(String(error));
     } finally {
       setInstalling(false);
       setBusyAction(null);
     }
-  }, [modName, preview, refresh, mappingDraft, mappingValidated, actionGameId]);
+  }, [modName, preview, refresh, mappingDraft, mappingValidated, actionGameId, updateTarget]);
 
   const importSelectedArchives = async () => {
     if (!batch || installing || inspecting || session.present || busyAction) return;
@@ -837,7 +898,7 @@ function App() {
       await importBatch(batch, async entry => {
         try {
         const item = entry.preview!;
-        let current = await invoke<OperationSummary>("start_import", {gameId: actionGameId,path: entry.path, expectedSha256: item.sha256, name: item.suggestedName, mappings: []});
+        let current = await invoke<OperationSummary>("start_import", {gameId: actionGameId,path: entry.path, expectedSha256: item.sha256, name: item.suggestedName, mappings: [], updateModId: entry.updateModId || null});
         window.localStorage.setItem(pendingOperationKey, current.id);
         setOperation(current);
         while (current.state === "queued" || current.state === "running") {
@@ -1117,6 +1178,53 @@ function App() {
     }
   };
 
+  const showVersions = (modId: string) => { setVersionsFocusId(modId); void inspectMod(modId); };
+  const changeVersion = async (action: "use" | "delete", version: ModVersion) => {
+    if (!modDetails || modMutationLocked) return;
+    const modId = modDetails.mod.id;
+    setBusyAction(`version:${modId}`); setVersionBusy(version.id); setArchiveError(null);
+    try {
+      await invoke<ModSummary>(action === "use" ? "set_mod_version" : "delete_mod_version", {modId, versionId: version.id});
+      const details = await invoke<ModDetails>("get_mod", {modId});
+      setModDetails(current => current?.mod.id === modId ? details : current);
+      await refresh();
+    } catch (error) { setArchiveError(String(error)); }
+    finally { setBusyAction(null); setVersionBusy(null); }
+  };
+  const openMerge = async (item: ModSummary) => {
+    if (modMutationLocked) return;
+    setMergeSource(item); setMergeError(""); setMergeSuggestions([]); setMergeLoading(true);
+    try { setMergeSuggestions(await invoke<ModMatch[]>("find_mod_matches", {gameId: integrationGameId, modId: item.id})); }
+    catch { /* Choosing a mod manually still works. */ }
+    finally { setMergeLoading(false); }
+  };
+  const mergeMods = async (targetId: string, sourceId: string) => {
+    await invoke<ModSummary>("merge_mods", {targetModId: targetId, sourceModId: sourceId});
+    setModDetails(current => current && [sourceId, targetId].includes(current.mod.id) ? null : current);
+    await refresh();
+    showVersions(targetId);
+  };
+  const confirmMerge = async (targetId: string) => {
+    if (!mergeSource || modMutationLocked) return;
+    setBusyAction(`merge:${mergeSource.id}`); setMergeError("");
+    try { await mergeMods(targetId, mergeSource.id); setMergeSource(null); }
+    catch (error) { setMergeError(String(error)); }
+    finally { setBusyAction(null); }
+  };
+  const mergeDuplicate = async (pair: DuplicateMod) => {
+    if (modMutationLocked) return;
+    const key = duplicateKey(pair);
+    setBusyAction(`merge:${pair.sourceModId}`); setDuplicateBusy(key); setArchiveError(null);
+    try { await mergeMods(pair.target.modId, pair.sourceModId); }
+    catch (error) { setArchiveError(String(error)); }
+    finally { setBusyAction(null); setDuplicateBusy(null); }
+  };
+  const dismissDuplicate = (pair: DuplicateMod) => setDismissedDuplicates(current => {
+    const next = [...current.filter(key => key !== duplicateKey(pair)), duplicateKey(pair)].slice(-500);
+    window.localStorage.setItem(dismissedDuplicatesKey, JSON.stringify(next));
+    return next;
+  });
+
   const setSteamConfirmed = (confirmed: boolean) => {
     setSteamConfigured(confirmed);
     if (confirmed) window.localStorage.setItem("lgmod.steamLaunchOptions", session.launchOptions);
@@ -1161,28 +1269,28 @@ function App() {
     );
     const canInspect = healthy && busyAction === null && preparation.prepared;
     return (
-      <div className="split" data-menu>
+      <div className="split" data-menu ref={playMenuAnchor}>
         <button className="button primary large" onClick={() => void playModded(false)} disabled={Boolean(launchBlocker)} data-tooltip={launchBlocker}><PlayIcon />{busyAction === "launch" ? "Starting…" : enabledCount === 0 ? "Play unmodded" : "Play modded"}</button>
         <button className={`button primary large caret ${launchBlocker ? "subdued" : ""}`} aria-label="More launch options" aria-expanded={menu === "play"} disabled={!canInspect} onClick={() => setMenu(menu === "play" ? null : "play")}><CaretIcon /></button>
-        {menu === "play" && <div className="menu" role="menu">
+        {menu === "play" && <AnchoredMenu anchor={playMenuAnchor} onClose={closeMenu}>
           <button role="menuitem" disabled={Boolean(launchBlocker)} onClick={() => { setMenu(null); void playModded(true); }}>Play with shutdown diagnostics<small>Collect extra crash and shutdown logs for one launch. Logs may be large.</small></button>
           <button role="menuitem" onClick={() => { setMenu(null); void toggleActivation(); }}>Inspect projection only<small>Mount the modded view without launching</small></button>
-        </div>}
+        </AnchoredMenu>}
       </div>
     );
   };
 
   const moreMenu = () => (
     <div className="menu-anchor" data-menu>
-      <button className="button icon large" aria-label="More game actions" aria-expanded={menu === "more"} onClick={() => setMenu(menu === "more" ? null : "more")}><MoreIcon /></button>
-      {menu === "more" && <div className="menu" role="menu">
+      <button ref={moreMenuAnchor} className="button icon large" aria-label="More game actions" aria-expanded={menu === "more"} onClick={() => setMenu(menu === "more" ? null : "more")}><MoreIcon /></button>
+      {menu === "more" && <AnchoredMenu anchor={moreMenuAnchor} onClose={closeMenu}>
         <button role="menuitem" disabled={!healthy || mods.length === 0 || busyAction !== null || sourceBusy !== null} onClick={() => { setMenu(null); void identifySources(); }}>Identify Nexus sources<small>Match installed mods to their Nexus files</small></button>
         <button role="menuitem" disabled={!healthy || mods.length === 0 || busyAction !== null || sourceBusy !== null} onClick={() => { setMenu(null); void checkNexusUpdates(); }}>Check for updates<small>Look for newer versions of identified mods on Nexus</small></button>
         <button role="menuitem" disabled={!healthy || mods.length === 0 || busyAction !== null || session.present} onClick={() => { setMenu(null); void prepareMods(); }}>Prepare again<small>Rebuild the launch plan</small></button>
         <button role="menuitem" disabled={!preparation.prepared || busyAction !== null} onClick={() => { setMenu(null); void verifyPlan(); }}>Verify plan<small>Re-check the plan and mod payloads</small></button>
         {session.launchOptions && <button role="menuitem" onClick={() => { setMenu(null); setShowSteamSetup(true); openTab("overview"); }}>Steam launch command</button>}
         {sessionReport && <button role="menuitem" onClick={() => { setMenu(null); setReportOpen(true); }}>Last session report</button>}
-      </div>}
+      </AnchoredMenu>}
     </div>
   );
 
@@ -1260,19 +1368,22 @@ function App() {
   };
   const modCell = (item: ModSummary, column: ColumnId) => {
     if (column === "name") return <div className="mod-name-cell">
-      {item.nexusModId > 0 ? <a className="mod-name nexus-link" href={`https://www.nexusmods.com/cyberpunk2077/mods/${item.nexusModId}`} data-tooltip={`Open ${item.name} on Nexus Mods`} onClick={event => { event.preventDefault(); void openModPage(item.id); }}><strong>{item.name}</strong></a>
+      {item.nexusModId > 0 ? <a className="mod-name nexus-link" href={`https://www.nexusmods.com/cyberpunk2077/mods/${item.nexusModId}`} data-tooltip={`Open ${item.name} on Nexus Mods`} draggable={false} onClick={event => { event.preventDefault(); void openModPage(item.id); }} onAuxClick={event => { event.preventDefault(); if (event.button === 1) void openModPage(item.id); }}><strong>{item.name}</strong></a>
         : <button className="mod-name" onClick={() => void inspectMod(item.id)} aria-label={`Inspect ${item.name}`}><strong>{item.name}</strong></button>}
       {conflictsFor(item.id) > 0 && <em className="conflict-badge" data-tooltip="Shares files with another mod">Shared</em>}
       {sourceReviews.some(review => review.id === item.id) && <button className="button small ghost source-review-button" aria-label={`Review Nexus source for ${item.name}`} onClick={() => void inspectMod(item.id, true)}>Review source</button>}
       {item.nexusUpdate?.state === "update_available" && !columnPrefs.visible.includes("version") && <button className="button small ghost nexus-update-badge" aria-label={`Review update for ${item.name}`} onClick={() => void inspectMod(item.id)}>Update available</button>}
+      {item.versionCount > 1 && !columnPrefs.visible.includes("version") && <button className="version-count" aria-label={`${item.versionCount} versions of ${item.name}`} data-tooltip="Switch versions in mod details" onClick={() => showVersions(item.id)}>{item.versionCount} versions</button>}
     </div>;
     if (column === "installed") return <span data-tooltip={item.installedAt ? new Date(item.installedAt * 1000).toLocaleString() : "Installation date unavailable"}>{item.installedAt ? new Intl.DateTimeFormat(undefined, {year:"numeric",month:"short",day:"numeric"}).format(item.installedAt * 1000) : "—"}</span>;
     if (column === "files") return item.fileCount;
     if (column === "version") {
-      if (item.nexusUpdate?.state !== "update_available") return <span className="version-current">{item.sourceVersion || "—"}</span>;
-      const installed = item.sourceVersion || item.nexusUpdate.installedVersion;
+      const versions = item.versionCount > 1 && <button className="version-count" aria-label={`${item.versionCount} versions of ${item.name}`} data-tooltip={`${item.versionCount} versions installed. Switch in mod details.`} onClick={() => showVersions(item.id)}>{item.versionCount}</button>;
+      const label = versionLabel(item);
+      if (item.nexusUpdate?.state !== "update_available") return <span className="version-cell"><span className={`version-current${!item.sourceVersion && label ? " unconfirmed" : ""}`} data-tooltip={!item.sourceVersion && label ? "Read from the download name. Identify the Nexus source to confirm it." : undefined}>{label || "—"}</span>{versions}</span>;
+      const installed = label || item.nexusUpdate.installedVersion;
       const latest = item.nexusUpdate.latest?.version || "New version";
-      return <button className="version-update" aria-label={`Review update for ${item.name}: ${installed || "installed version"} to ${latest}`} onClick={() => void inspectMod(item.id)}>{installed && <span className="version-old">{installed}</span>}<span className="version-arrow" aria-hidden="true">→</span><span className="version-new">{latest}</span></button>;
+      return <span className="version-cell"><button className="version-update" aria-label={`Review update for ${item.name}: ${installed || "installed version"} to ${latest}`} onClick={() => void inspectMod(item.id)}>{installed && <span className="version-old">{installed}</span>}<span className="version-arrow" aria-hidden="true">→</span><span className="version-new">{latest}</span></button>{versions}</span>;
     }
     if (column === "updates") return <button className={`button small ghost ${item.nexusUpdate?.state === "update_available" ? "warn-text" : ""}`} onClick={() => void inspectMod(item.id)} data-tooltip={item.nexusUpdate ? `${item.nexusUpdate.reason} Checked ${new Date(item.nexusUpdate.checkedAt * 1000).toLocaleString()}` : "Check identified mods for updates"}>{updateLabel(item.nexusUpdate)}</button>;
     if (column === "category") return item.nexusCategory || "—";
@@ -1312,6 +1423,7 @@ function App() {
       </section>}
       {configurationNotice && <p className="configuration-feedback muted" role="status">{configurationNotice}</p>}
       {configurationError && <p className="configuration-feedback warn-text" role="alert">{configurationError}</p>}
+      <DuplicateNotice pairs={visibleDuplicates(duplicates, mods, dismissedDuplicates)} names={Object.fromEntries(mods.map(item => [item.id, item.name]))} locked={modMutationLocked} busyKey={duplicateBusy} onMerge={pair => void mergeDuplicate(pair)} onDismiss={dismissDuplicate} />
       <ModTable rows={visibleMods} totalCount={mods.length} enabledCount={enabledCount} locked={!healthy || session.present || busyAction !== null || operation?.state === "queued" || operation?.state === "running"}
         columns={modColumns} defaultColumns={['name','installed','files']} columnPrefs={columnPrefs} setColumnPrefs={setColumnPrefs} renderCell={modCell} rowClassName={item => item.nexusUpdate?.state === "update_available" ? "has-update" : ""}
         onToggle={item=>void toggleMod(item)} onToggleAll={()=>void changeConfiguration('toggle-all')} onMenu={(_item,target)=>setModMenu(target)} selectedId={modMenu?.modId||modDetails?.mod.id} menuId={modMenu?.modId}/>
@@ -1464,7 +1576,9 @@ function App() {
       </main>
 
       {outputText && <aside className="drawer report" role="dialog" aria-modal="false" aria-labelledby="output-preview-title"><header className="drawer-head"><h2 id="output-preview-title">Captured file preview</h2><button className="button icon ghost" aria-label="Close file preview" onClick={() => { outputRequest.current++; setOutputText(null); }}><CloseIcon /></button></header><code className="source">{outputText.path}</code><pre>{outputText.text || "Empty file"}</pre>{outputText.truncated && <p className="warn-text">Preview limited to the first 64 KiB.</p>}</aside>}
-      {modMenu && (() => { const item = mods.find(mod => mod.id === modMenu.modId); return item ? <ModContextMenu mod={item} target={modMenu} locked={modMutationLocked} onClose={closeModMenu} onInspect={() => void inspectMod(item.id)} onReviewSource={() => void inspectMod(item.id, true)} onToggle={() => void toggleMod(item)} onDelete={() => requestDeleteMod(item)} /> : null; })()}
+      {modMenu && (() => { const item = mods.find(mod => mod.id === modMenu.modId); return item ? <ModContextMenu mod={item} target={modMenu} locked={modMutationLocked} onClose={closeModMenu} onInspect={() => void inspectMod(item.id)} onReviewSource={() => void inspectMod(item.id, true)} onToggle={() => void toggleMod(item)} onDelete={() => requestDeleteMod(item)}
+        versionActions={[...(item.versionCount > 1 ? [{label: `Switch version (${item.versionCount})…`, onClick: () => showVersions(item.id)}] : []), {label: "Merge as a version of…", disabled: modMutationLocked || mods.length < 2, onClick: () => void openMerge(item)}]} /> : null; })()}
+      {mergeSource && <MergeModDialog source={mergeSource} mods={mods} suggestions={mergeSuggestions} loading={mergeLoading} busy={busyAction === `merge:${mergeSource.id}`} error={mergeError} onCancel={closeMerge} onConfirm={targetId => void confirmMerge(targetId)} />}
       {deleteTarget && <DeleteModDialog name={deleteTarget.name} busy={busyAction === `delete:${deleteTarget.id}`} locked={modMutationLocked} error={deleteError} onCancel={cancelDelete} onConfirm={() => void removeMod()} />}
       {modDetails && <aside className="drawer" role="dialog" aria-modal="false" aria-labelledby="mod-details-title">
         <header className="drawer-head"><h2 id="mod-details-title">{modDetails.mod.name}</h2><button className="button icon ghost" onClick={() => { modDetailsRequest.current++; setModDetails(null); }} aria-label="Close"><CloseIcon /></button></header>
@@ -1477,6 +1591,8 @@ function App() {
           <div><span>Source</span><strong data-tooltip={modDetails.source?.originalPath}>{modDetails.source ? formatBytes(modDetails.source.archiveSize) : "Legacy import"}</strong></div>
         </div>
         {modDetails.source && <div><span className="label">Archive</span><code className="source">{modDetails.source.originalFilename}</code></div>}
+        <ModVersionsSection versions={modDetails.versions} locked={modMutationLocked} busyVersionId={versionBusy}
+          onUse={version => void changeVersion("use", version)} onDelete={version => void changeVersion("delete", version)} onMerge={() => void openMerge(modDetails.mod)} />
         </>}
         <NexusUpdateDetails update={modDetails.mod.nexusUpdate} hasSource={Boolean(modDetails.nexus?.selectedFileId)} busy={busyAction === "check_nexus_updates"} locked={!healthy || busyAction !== null || sourceBusy !== null}
           onCheck={() => void checkNexusUpdates()} onIdentify={() => void identifyCurrentSource()} onOpen={() => {void invoke("open_nexus_update", {modId: modDetails.mod.id}).catch(error => setArchiveError(String(error)));}} />
@@ -1511,7 +1627,7 @@ function App() {
         <div className={`note ${reportDisplay.tone}`}><strong>{reportDisplay.title}</strong><span>{reportDisplay.detail}</span><span>{reportDisplay.next}</span></div>
         <p className="muted">Game process: {sessionReport.game_started ? "observed" : "not yet observed"} · Projection: {sessionReport.projection_visible ? "visible to the game" : "unconfirmed"} · Cleanup: {sessionReport.cleanup}</p>
         {sessionReport.redmod && <p className="muted">REDmod: {sessionReport.redmod.phase === "gameplay" ? sessionReport.redmod.cache_reused ? "validated cached deployment" : "deployment completed" : sessionReport.redmod.phase} · Order: {sessionReport.redmod.identity?.order.join(" → ") || "awaiting Steam runtime"}</p>}
-        {sessionReport.frameworks.length > 0 && <div className="framework-list">{sessionReport.frameworks.map((framework) => <div key={framework.name}><i className={`tone-dot ${framework.state === "failed" ? "error" : framework.state === "unknown" ? "pending" : "ready"}`} /><strong>{framework.name}</strong><small>{framework.state === "unknown" ? "not confirmed" : framework.state}{framework.evidence ? ` · ${framework.evidence}` : ""}</small></div>)}</div>}
+        {sessionReport.frameworks.length > 0 && <div className="framework-list">{sessionReport.frameworks.map((framework) => <div key={framework.name}><i className={`tone-dot ${framework.state === "failed" ? "error" : framework.state === "unknown" ? "pending" : framework.state === "loaded_with_errors" ? "attention" : "ready"}`} /><strong>{framework.name}</strong><small>{framework.state === "unknown" ? "not confirmed" : framework.state === "loaded_with_errors" ? "loaded with errors" : framework.state}{framework.evidence ? ` · ${framework.evidence}` : ""}</small></div>)}</div>}
         {!!sessionReport.worker_attempts?.length && <details open><summary>Filesystem worker lifetimes</summary>{sessionReport.worker_attempts.map(attempt => <section key={attempt.record.intent.attempt_id}>
           <strong>{attempt.record.intent.role} · {attempt.state.replaceAll("_", " ")}</strong><p>{attempt.detail}</p>
           <small className="muted">Worker PID {attempt.record.worker?.pid ?? "not recorded"} · Supervisor PID {attempt.record.supervisor?.pid ?? "not recorded"}{attempt.record.progress ? ` · Last startup phase: ${attempt.record.progress.phase}` : ""}</small>
@@ -1554,6 +1670,11 @@ function App() {
             {batch.map(entry => <article className="batch-entry" key={entry.path}>
               <label className="batch-choice"><input type="checkbox" checked={entry.selected} disabled={entry.status !== "ready" || installing || inspecting} onChange={event => setBatch(current => current?.map(item => item.path === entry.path ? {...item, selected: event.target.checked} : item) ?? null)} /><span data-tooltip={entry.path}>{entry.path.split(/[\\/]/).pop()}</span></label>
               <p className={entry.status === "error" ? "warn-text" : "muted"}>{entry.message}</p>
+              {entry.updateMatches?.length && ["ready", "importing", "imported"].includes(entry.status) ? <label className="field batch-update-choice"><span>Import as</span>
+                <select value={entry.updateModId ?? ""} disabled={entry.status !== "ready" || installing || inspecting} onChange={event => setBatch(current => current?.map(item => item.path === entry.path ? {...item, updateModId: event.target.value} : item) ?? null)}>
+                  {entry.updateMatches.slice(0, 3).map(match => <option key={match.modId} value={match.modId}>New version of {match.modName} · {confidenceLabel(match.confidence)}</option>)}
+                  <option value="">A separate mod</option>
+                </select></label> : null}
               {entry.preview && entry.status !== "duplicate" && <details><summary>Review destinations · {entry.preview.recognizedCount} / {entry.preview.entryCount} files</summary>
                 {entry.preview.warnings.map((warning, index) => <p className="warn-text" key={index}>{warning}</p>)}
                 <div className="file-map paired"><div className="file-map-head"><span>Archive file</span><span>Game destination</span><em /></div>{entry.preview.files.slice(0, batchLimits[entry.path] ?? 100).map(file => <div key={file.sourcePath} className={file.recognized ? "" : "ignored"}><span data-tooltip={file.sourcePath}>{file.sourcePath}</span><span data-tooltip={file.destination}>{file.destination || "Excluded"}</span><em /></div>)}</div>
@@ -1570,8 +1691,10 @@ function App() {
       {preview && (
         <div className="modal-backdrop" role="presentation" onMouseDown={() => { if (!installing) setPreview(null); }}>
           <section className="dialog" role="dialog" aria-modal="true" aria-labelledby="import-title" onMouseDown={(event) => event.stopPropagation()}>
-            <header className="drawer-head"><div><h2 id="import-title">Import mod</h2><small className="mono muted">{preview.archivePath.split("/").pop()}</small></div><button className="button icon ghost" onClick={() => setPreview(null)} aria-label="Close" disabled={installing}><CloseIcon /></button></header>
-            <label className="field"><span>Name</span><input value={modName} maxLength={120} onChange={(event) => setModName(event.target.value)} /></label>
+            <header className="drawer-head"><div><h2 id="import-title">{updateTarget ? "Import update" : "Import mod"}</h2><small className="mono muted">{preview.archivePath.split("/").pop()}</small></div><button className="button icon ghost" onClick={() => setPreview(null)} aria-label="Close" disabled={installing}><CloseIcon /></button></header>
+            <UpdateTargetPicker matches={updateMatches} value={updateTarget} loading={matchesLoading} disabled={installing} onChange={setUpdateTarget} />
+            {updateTarget ? <div className="field"><span>Name</span><strong>{mods.find(item => item.id === updateTarget)?.name ?? updateMatches.find(item => item.modId === updateTarget)?.modName}</strong></div>
+              : <label className="field"><span>Name</span><input value={modName} maxLength={120} onChange={(event) => setModName(event.target.value)} /></label>}
             <div className="facts four">
               <div><span>Format</span><strong>{preview.format.toUpperCase()}</strong></div>
               <div><span>Archive</span><strong>{formatBytes(preview.archiveSize)}</strong></div>
@@ -1594,7 +1717,7 @@ function App() {
             </div>
             {preview.files.filter(file => `${file.sourcePath} ${mappingDraft[file.sourcePath] ?? file.destination}`.toLowerCase().includes(archiveQuery.toLowerCase())).length > archiveLimit && <button className="button small" onClick={() => setArchiveLimit(value => value + 100)}>Show another 100 files</button>}
             {installing && <div className="import-progress"><strong>{operation?.message || "Starting import…"}</strong><span>{operation?.totalUnits ? `${operationPercent}%` : "Working…"}</span><span className="progress"><i style={{ width: `${operationPercent}%` }} /></span></div>}
-            <footer className="drawer-foot"><span className="mono muted" data-tooltip={preview.sha256}>sha256 {preview.sha256.slice(0, 12)}…</span><span className="spacer" /><button className="button ghost" onClick={() => installing ? void cancelCurrentOperation() : setPreview(null)} disabled={inspecting || (installing && operation?.cancelRequested)}>{installing ? operation?.cancelRequested ? "Cancelling…" : "Cancel import" : "Cancel"}</button><button className="button primary" onClick={() => void importArchive()} disabled={!preview.canImport || !modName.trim() || installing || inspecting || !mappingValidated}>{installing ? "Importing…" : "Import"}</button></footer>
+            <footer className="drawer-foot"><span className="mono muted" data-tooltip={preview.sha256}>sha256 {preview.sha256.slice(0, 12)}…</span><span className="spacer" /><button className="button ghost" onClick={() => installing ? void cancelCurrentOperation() : setPreview(null)} disabled={inspecting || (installing && operation?.cancelRequested)}>{installing ? operation?.cancelRequested ? "Cancelling…" : "Cancel import" : "Cancel"}</button><button className="button primary" onClick={() => void importArchive()} disabled={!preview.canImport || !modName.trim() || installing || inspecting || matchesLoading || !mappingValidated}>{installing ? "Importing…" : updateTarget ? "Add as new version" : "Import"}</button></footer>
           </section>
         </div>
       )}

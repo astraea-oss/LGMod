@@ -489,6 +489,7 @@ mod tests {
                 format: "zip".into(),
                 files: vec![],
             },
+            false,
         )
         .unwrap();
         db.save_nexus_source(

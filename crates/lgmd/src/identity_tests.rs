@@ -461,6 +461,7 @@ fn generation_session_and_duplicate_ownership_cannot_cross_games() {
                 archive_size: 12,
             },
             &archive,
+            false,
         )
         .unwrap();
     }

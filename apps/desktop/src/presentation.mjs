@@ -53,11 +53,13 @@ export function reportView(report) {
   const failedFramework = report.frameworks.find(item => item.state === "failed");
   if (failure) return { tone: "error", title: "A filesystem operation failed", detail: `${failure.operation}: ${failure.path} (errno ${failure.errno})`, next: "Check permissions for this path, or save the report to share it." };
   if (report.failures.dropped > 0) return { tone: "error", title: "Diagnostics are incomplete", detail: report.summary, next: "Some failure events exceeded the capture limit. Save the report before retrying." };
-  if (failedFramework) return { tone: "error", title: `${failedFramework.name} did not initialize`, detail: failedFramework.evidence, next: "Check its version and dependencies; other frameworks may still have loaded." };
+  if (failedFramework) return { tone: "error", title: `${failedFramework.name} reported a failure`, detail: failedFramework.evidence, next: "Review its logs, version and dependencies; other frameworks may still have loaded." };
   if (report.cleanup === "recovery_required") return { tone: "error", title: "Session needs recovery", detail: report.summary, next: "Close the game and use Recover session. Previous captured files are retained." };
   if (report.redmod?.deployment_only && report.redmod.phase === "gameplay" && report.cleanup === "unmounted") return { tone: "ready", title: "REDmod deployment verified", detail: "REDmod was deployed without launching the game.", next: "" };
   if (report.exit_status === "abnormal") return {tone: "error", title: "Game exited abnormally", detail: report.summary, next: "Settings from this session were not saved. Review the session report before retrying."};
   if (report.exit_status === "unknown" && !report.graceful_shutdown) return {tone: "pending", title: "Game exit status unconfirmed", detail: report.summary, next: "Settings from this session were not saved because the game didn't confirm a clean exit."};
+  const pluginErrors = report.frameworks.find(item => item.state === "loaded_with_errors");
+  if (pluginErrors) return {tone: "attention", title: `${pluginErrors.name} loaded with errors`, detail: pluginErrors.evidence, next: "Tweak processing completed. Review the affected mod tweaks in its logs."};
   if (!report.game_started || !report.projection_visible || report.frameworks.some(item => item.state === "unknown")) return { tone: "pending", title: "Not fully confirmed", detail: report.summary, next: "Some startup checks couldn't be confirmed. Check the session report if mods didn't load." };
   return { tone: "ready", title: report.cleanup === "unmounted" ? "Session completed and cleaned up" : "Startup checks passed", detail: report.summary, next: "" };
 }

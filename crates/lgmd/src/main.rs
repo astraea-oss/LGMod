@@ -17,8 +17,9 @@ use lgm_core::{
     integration::{Capability, GameIntegration, Integration, LaunchMode},
 };
 use lgm_proto::daemon::{
-    ModConfiguration, ModConfigurationRequest, ModConfigurations, SaveModConfigurationRequest,
-    SetAllModsEnabledRequest,
+    DuplicateMod, DuplicateMods, FindModMatchesRequest, MergeModsRequest, ModConfiguration,
+    ModConfigurationRequest, ModConfigurations, ModMatch, ModMatches, ModVersion,
+    ModVersionRequest, SaveModConfigurationRequest, SetAllModsEnabledRequest,
 };
 use lgm_proto::{
     API_VERSION,
@@ -47,6 +48,7 @@ mod database;
 mod identity;
 mod minecraft;
 mod minecraft_workspace;
+mod mod_matching;
 mod modrinth;
 mod nexus;
 mod nexus_updates;
@@ -281,6 +283,7 @@ impl Lgmd for DaemonService {
                 &request.expected_sha256,
                 &name,
                 &archive_mappings(request.mappings),
+                &request.update_mod_id,
                 |_, _, _| Ok(()),
             )
         })
@@ -315,6 +318,7 @@ impl Lgmd for DaemonService {
                 &request.expected_sha256,
                 &name,
                 &archive_mappings(request.mappings),
+                &request.update_mod_id,
                 |completed, total, message| {
                     if database.operation_cancel_requested(&operation_id)? {
                         bail!("operation cancelled");
@@ -364,7 +368,12 @@ impl Lgmd for DaemonService {
             .get_mod(&request.mod_id)
             .map_err(|error| Status::internal(format!("read mod: {error}")))?
             .ok_or_else(|| Status::not_found("mod does not exist"))?;
+        let versions = self
+            .database
+            .list_versions(&request.mod_id)
+            .map_err(|error| Status::internal(format!("read mod versions: {error}")))?;
         Ok(Response::new(GetModReply {
+            versions: versions.into_iter().map(mod_version_message).collect(),
             nexus: details.nexus.map(nexus_source_message),
             r#mod: Some(stored_mod_message(details.r#mod)),
             files: details
@@ -1151,6 +1160,163 @@ impl Lgmd for DaemonService {
         }))
         .await
     }
+
+    async fn set_mod_version(
+        &self,
+        request: Request<ModVersionRequest>,
+    ) -> Result<Response<Mod>, Status> {
+        let request = request.into_inner();
+        require_mod_integration(&self.database, &request.mod_id, Capability::ManageMods)?;
+        let updated = self
+            .database
+            .set_active_version(&request.mod_id, &request.version_id)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(Response::new(stored_mod_message(updated)))
+    }
+
+    async fn delete_mod_version(
+        &self,
+        request: Request<ModVersionRequest>,
+    ) -> Result<Response<Mod>, Status> {
+        let request = request.into_inner();
+        require_mod_integration(&self.database, &request.mod_id, Capability::ManageMods)?;
+        let updated = self
+            .database
+            .delete_version(&request.mod_id, &request.version_id)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(Response::new(stored_mod_message(updated)))
+    }
+
+    async fn merge_mods(
+        &self,
+        request: Request<MergeModsRequest>,
+    ) -> Result<Response<Mod>, Status> {
+        let request = request.into_inner();
+        let target = require_mod_integration(
+            &self.database,
+            &request.target_mod_id,
+            Capability::ManageMods,
+        )?;
+        let source = require_mod_integration(
+            &self.database,
+            &request.source_mod_id,
+            Capability::ManageMods,
+        )?;
+        if target.game_id() != source.game_id() {
+            return Err(Status::invalid_argument(
+                "both mods must belong to the same game",
+            ));
+        }
+        let merged = self
+            .database
+            .merge_mods(&request.target_mod_id, &request.source_mod_id)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(Response::new(stored_mod_message(merged)))
+    }
+
+    async fn find_mod_matches(
+        &self,
+        request: Request<FindModMatchesRequest>,
+    ) -> Result<Response<ModMatches>, Status> {
+        let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::ReadRegistry)?;
+        if request.destinations.len() > 100_000 || request.archive_name.len() > 4096 {
+            return Err(Status::invalid_argument("archive is too large to match"));
+        }
+        let installed = self
+            .database
+            .match_inputs(&request.game_app_id)
+            .map_err(|error| Status::internal(format!("read mods: {error}")))?;
+        let matches = if request.mod_id.is_empty() {
+            let destinations = request
+                .destinations
+                .iter()
+                .filter(|path| !path.is_empty())
+                .map(|path| path.to_lowercase())
+                .collect();
+            mod_matching::find_matches(
+                &mod_matching::Subject {
+                    name: &request.archive_name,
+                    file_name: &request.archive_name,
+                    nexus_mod_id: 0,
+                    destinations: &destinations,
+                    exclude_mod_id: None,
+                },
+                &installed,
+            )
+        } else {
+            let subject = installed
+                .iter()
+                .find(|item| item.mod_id == request.mod_id)
+                .ok_or_else(|| Status::not_found("mod does not exist"))?;
+            mod_matching::find_matches(
+                &mod_matching::Subject {
+                    name: &subject.name,
+                    file_name: &subject.original_filename,
+                    nexus_mod_id: subject.nexus_mod_id,
+                    destinations: &subject.destinations,
+                    exclude_mod_id: Some(&subject.mod_id),
+                },
+                &installed,
+            )
+        };
+        Ok(Response::new(ModMatches {
+            matches: matches.into_iter().map(mod_match_message).collect(),
+        }))
+    }
+
+    async fn find_duplicate_mods(
+        &self,
+        request: Request<ListModsRequest>,
+    ) -> Result<Response<DuplicateMods>, Status> {
+        let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::ReadRegistry)?;
+        let installed = self
+            .database
+            .match_inputs(&request.game_app_id)
+            .map_err(|error| Status::internal(format!("read mods: {error}")))?;
+        let pairs = tokio::task::spawn_blocking(move || mod_matching::duplicate_pairs(&installed))
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(DuplicateMods {
+            pairs: pairs
+                .into_iter()
+                .map(|pair| DuplicateMod {
+                    source_mod_id: pair.source_mod_id,
+                    target: Some(mod_match_message(pair.target)),
+                })
+                .collect(),
+        }))
+    }
+}
+
+fn mod_match_message(value: mod_matching::Match) -> ModMatch {
+    ModMatch {
+        mod_id: value.mod_id,
+        mod_name: value.mod_name,
+        version: value.version,
+        confidence: value.confidence.as_str().to_owned(),
+        reasons: value.reasons,
+        shared_files: value.shared_files,
+        added_files: value.added_files,
+        removed_files: value.removed_files,
+    }
+}
+
+fn mod_version_message(value: database::StoredVersion) -> ModVersion {
+    ModVersion {
+        id: value.id,
+        archive_hash: value.archive_hash,
+        archive_format: value.archive_format,
+        imported_at: value.imported_at,
+        file_count: value.file_count,
+        original_filename: value.original_filename,
+        archive_size: value.archive_size,
+        version: value.version,
+        version_from_filename: value.version_from_filename,
+        nexus_file_id: value.nexus_file_id,
+        active: value.active,
+    }
 }
 
 fn settings_status_inner(
@@ -1847,9 +2013,12 @@ fn complete_redmod_inner(
         record.phase = "failed".into();
         let _ = lgm_core::session_report::write_atomic(&directory.join("redmod.json"), &record);
         database.set_launch_state(&session.id, "ambiguous")?;
+        let scripts = redmod::redscript_errors(Path::new(&session.output_root))
+            .map(|errors| format!(". {errors}"))
+            .unwrap_or_default();
         database.mark_session_recovery_required(
             &session.id,
-            &format!("REDmod deployment failed; game not launched: {error}"),
+            &format!("REDmod deployment failed; game not launched: {error}{scripts}"),
         )?;
     }
     result
@@ -2382,6 +2551,7 @@ fn import_archive_inner(
         expected_sha256,
         name,
         &[],
+        "",
         |_, _, _| Ok(()),
     )
 }
@@ -2395,9 +2565,11 @@ fn import_archive_inner_with_progress(
     expected_sha256: &str,
     name: &str,
     mappings: &[lgm_core::archive::ArchiveMapping],
+    update_mod_id: &str,
     mut progress: impl FnMut(u64, u64, &str) -> Result<()>,
 ) -> Result<database::StoredMod> {
     Integration::for_id(game_id.clone()).require(Capability::Import)?;
+    let new_version = !update_mod_id.is_empty();
     if let Some(existing) = database.imported_archive(game_id, expected_sha256)? {
         // Never trust the caller's hash to identify arbitrary input. Validate
         // the archive, but avoid extracting or changing the installed entry.
@@ -2406,10 +2578,30 @@ fn import_archive_inner_with_progress(
         if preview.sha256 != expected_sha256 {
             bail!("archive changed since preview");
         }
+        if new_version && existing.id == update_mod_id {
+            // An older version of this mod: use it again rather than skipping.
+            database.activate_archive(update_mod_id, expected_sha256)?;
+            progress(
+                1,
+                1,
+                "Already installed as a version of this mod; switched to it",
+            )?;
+            return database
+                .get_mod(update_mod_id)?
+                .map(|details| details.r#mod)
+                .context("updated mod missing");
+        }
         progress(1, 1, "Skipped exact duplicate: already installed")?;
         return Ok(existing);
     }
-    let mod_id = Uuid::new_v4().to_string();
+    let mod_id = if new_version {
+        if database.mod_game_id(update_mod_id)? != *game_id {
+            bail!("The mod to update belongs to another game");
+        }
+        update_mod_id.to_owned()
+    } else {
+        Uuid::new_v4().to_string()
+    };
     let version_id = Uuid::new_v4().to_string();
     let staging = paths.staging_dir.join(format!("import-{version_id}"));
     let mod_root = paths.store_dir.join(&mod_id);
@@ -2433,8 +2625,12 @@ fn import_archive_inner_with_progress(
             operation_total,
             "Publishing extracted payload",
         )?;
-        fs::create_dir(&mod_root)?;
-        fs::set_permissions(&mod_root, fs::Permissions::from_mode(0o700))?;
+        // Merged mods keep earlier versions under their original folder, so a
+        // new version's mod folder may not exist yet.
+        if !new_version || !mod_root.is_dir() {
+            fs::create_dir(&mod_root)?;
+            fs::set_permissions(&mod_root, fs::Permissions::from_mode(0o700))?;
+        }
         let store_path = mod_root.join(&version_id);
         fs::rename(&staging, &store_path).context("publish imported mod into immutable store")?;
         progress(operation_total, operation_total, "Caching original archive")?;
@@ -2455,6 +2651,7 @@ fn import_archive_inner_with_progress(
                 archive_size: archive.metadata()?.len(),
             },
             &extracted,
+            new_version,
         )?;
         registered = true;
         Ok(database
@@ -2466,8 +2663,14 @@ fn import_archive_inner_with_progress(
         if staging.exists() {
             let _ = fs::remove_dir_all(&staging);
         }
-        if mod_root.exists() {
-            let _ = fs::remove_dir_all(&mod_root);
+        // Never remove an existing mod's folder, which holds its other versions.
+        let created = if new_version {
+            mod_root.join(&version_id)
+        } else {
+            mod_root
+        };
+        if created.exists() {
+            let _ = fs::remove_dir_all(&created);
         }
     }
     result
@@ -2555,6 +2758,8 @@ fn stored_mod_message(value: database::StoredMod) -> Mod {
         archive_format: value.metadata.archive_format,
         nexus_category: value.metadata.nexus_category,
         nexus_update: value.metadata.nexus_update.map(nexus_update_message),
+        version_count: value.metadata.version_count,
+        version_label: value.metadata.version_label,
     }
 }
 
@@ -2764,7 +2969,12 @@ fn attach_session_report(paths: &AppPaths, database: &Database, reply: &mut Sess
     let report_path = paths.sessions_dir.join(&reply.id).join("report.json");
     reply.report_path = report_path.display().to_string();
     let result = if !reply.present && report_path.exists() {
-        fs::read_to_string(&report_path).map_err(anyhow::Error::from)
+        (|| -> Result<String> {
+            let mut report: lgm_core::session_report::SessionReport =
+                serde_json::from_reader(File::open(&report_path)?)?;
+            report.refresh_diagnostics();
+            Ok(serde_json::to_string(&report)?)
+        })()
     } else {
         (|| -> Result<String> {
             let session = database
@@ -3915,6 +4125,7 @@ mod tests {
                     source_path: "flat.archive".into(),
                     destination: "archive/pc/mod/mapped.archive".into(),
                 }],
+                update_mod_id: String::new(),
             }))
             .await
             .unwrap()
@@ -3928,6 +4139,114 @@ mod tests {
         );
         assert_eq!(fs::read(game.join("original.bin")).unwrap(), b"original");
         assert!(!game.join("archive").exists());
+    }
+
+    #[tokio::test]
+    async fn update_import_adds_an_active_version_and_reimport_switches_back() {
+        let (temp, paths, database, game, _) = recovery_fixture();
+        let write_archive = |name: &str, payload: &[u8]| {
+            let archive = temp.path().join(name);
+            let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+            zip.start_file("archive/pc/mod/suit.archive", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(payload).unwrap();
+            zip.finish().unwrap();
+            archive
+        };
+        let first = write_archive("Suit-500-1-0-1600000000.zip", b"version one");
+        let second = write_archive("Suit-500-2-0-1700000000.zip", b"version two");
+        let service = DaemonService {
+            paths: Arc::new(paths),
+            database: Arc::new(database),
+            started_unix_seconds: 0,
+        };
+        let import = |archive: &Path, update: &str| {
+            let preview = lgm_core::archive::preview_archive(archive).unwrap();
+            service.import_archive(Request::new(ImportArchiveRequest {
+                path: archive.display().to_string(),
+                expected_sha256: preview.sha256,
+                name: "Suit".into(),
+                game_app_id: "steam:1091500".into(),
+                mappings: Vec::new(),
+                update_mod_id: update.into(),
+            }))
+        };
+        let original = import(&first, "")
+            .await
+            .unwrap()
+            .into_inner()
+            .r#mod
+            .unwrap();
+        // The update matches the installed mod by its Nexus download name and files.
+        let matches = service
+            .find_mod_matches(Request::new(FindModMatchesRequest {
+                game_app_id: "steam:1091500".into(),
+                archive_name: "Suit-500-2-0-1700000000.zip".into(),
+                destinations: vec!["archive/pc/mod/suit.archive".into()],
+                mod_id: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .matches;
+        assert_eq!(matches[0].mod_id, original.id);
+        assert_eq!(matches[0].confidence, "likely");
+
+        let updated = import(&second, &original.id)
+            .await
+            .unwrap()
+            .into_inner()
+            .r#mod
+            .unwrap();
+        assert_eq!(updated.id, original.id);
+        assert_ne!(updated.version_id, original.version_id);
+        assert_eq!(
+            (updated.version_count, updated.version_label.as_str()),
+            (2, "2.0")
+        );
+        assert_eq!(
+            service.database.list_mods("steam:1091500").unwrap().len(),
+            1
+        );
+        assert!(
+            service
+                .database
+                .list_conflicts("steam:1091500")
+                .unwrap()
+                .is_empty()
+        );
+        let details = service
+            .get_mod(Request::new(GetModRequest {
+                mod_id: original.id.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(details.versions.len(), 2);
+        assert!(details.versions[0].active && details.versions[0].version == "2.0");
+        assert!(
+            Path::new(&service.paths.store_dir)
+                .join(&original.id)
+                .join(&updated.version_id)
+                .is_dir()
+        );
+
+        // Importing the older archive again for this mod reuses its version.
+        let switched = import(&first, &original.id)
+            .await
+            .unwrap()
+            .into_inner()
+            .r#mod
+            .unwrap();
+        assert_eq!(switched.version_id, original.version_id);
+        assert_eq!(switched.version_count, 2);
+        // An update for a mod that no longer exists never creates a stray copy.
+        assert!(
+            import(&write_archive("other.zip", b"three"), "missing")
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(game.join("original.bin")).unwrap(), b"original");
     }
 
     #[test]

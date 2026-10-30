@@ -32,6 +32,7 @@ export function NexusUpdateDetails({update, hasSource, busy, locked, onCheck, on
           <p className="muted">{update.latest.name} · {new Date(update.latest.uploadedAt * 1000).toLocaleDateString()}</p>
           {update.latest.changelog.length > 0 && <details><summary>Release notes</summary><div className="nexus-release-notes">{update.latest.changelog.map((line, index) => <p key={index}>{line}</p>)}</div></details>}
           <button className="button small primary" onClick={onOpen}>View update on Nexus</button>
+          {update.state === "update_available" && <p className="muted">After downloading, add the archive with <strong>Add mod</strong>. LGMod recognizes it as this mod's update and keeps the current version so you can switch back.</p>}
         </div>}
         <small className="muted">Checked {new Date(update.checkedAt * 1000).toLocaleString()}</small>
       </>}

@@ -2,7 +2,9 @@ syntax = "proto3";
 
 package lgmod.daemon.v1;
 
-// API 18 adds explicit Nexus update checks and cached update metadata.
+// API 19 adds mod versions: importing an archive as a newer version of an
+// installed mod, switching/deleting versions, merging separately imported
+// copies and offline update-target suggestions. API 18 added Nexus update checks.
 // All app_id/game_app_id/game_id ownership fields use canonical
 // steam:<appid> or prism:<instance-folder> values. Bare numeric Steam IDs are
 // not valid request identities. Historical field names retain their wire tags.
@@ -48,6 +50,11 @@ service Lgmd {
   rpc CompleteRedmodBuild(CompleteRedmodBuildRequest) returns (LaunchTicket);
   rpc GetSettingsStatus(SessionRequest) returns (SettingsStatus);
   rpc ResetSettings(ResetSettingsRequest) returns (SettingsStatus);
+  rpc SetModVersion(ModVersionRequest) returns (Mod);
+  rpc DeleteModVersion(ModVersionRequest) returns (Mod);
+  rpc MergeMods(MergeModsRequest) returns (Mod);
+  rpc FindModMatches(FindModMatchesRequest) returns (ModMatches);
+  rpc FindDuplicateMods(ListModsRequest) returns (DuplicateMods);
 }
 
 // Instance-scoped actions: inspect, import, enable, remove, save_configuration,
@@ -204,6 +211,8 @@ message ImportArchiveRequest {
   string name = 3;
   string game_app_id = 4;
   repeated ArchiveMapping mappings = 5;
+  // Import as the new active version of this installed mod instead of a new mod.
+  string update_mod_id = 6;
 }
 
 message ArchiveMapping {
@@ -240,6 +249,7 @@ message GetModReply {
   repeated ModFile files = 2;
   ImportSource source = 3;
   NexusSource nexus = 4;
+  repeated ModVersion versions = 5;
 }
 
 message IdentifyModSourceRequest { string mod_id = 1; bool refresh = 2; }
@@ -339,6 +349,9 @@ message Mod {
   string archive_format = 10;
   string nexus_category = 11;
   NexusUpdate nexus_update = 12;
+  uint32 version_count = 13;
+  // Confirmed Nexus version, else a display-only label from the download name.
+  string version_label = 14;
 }
 
 message SetModEnabledRequest {
@@ -448,3 +461,41 @@ message Operation {
   string result_id = 8;
   bool cancel_requested = 9;
 }
+
+message ModVersion {
+  string id = 1;
+  string archive_hash = 2;
+  string archive_format = 3;
+  uint64 imported_at = 4;
+  uint32 file_count = 5;
+  string original_filename = 6;
+  uint64 archive_size = 7;
+  string version = 8;
+  bool version_from_filename = 9;
+  uint64 nexus_file_id = 10;
+  bool active = 11;
+}
+message ModVersionRequest { string mod_id = 1; string version_id = 2; }
+message MergeModsRequest { string target_mod_id = 1; string source_mod_id = 2; }
+// Matches an archive about to be imported (archive_name and destinations), or
+// an installed mod (mod_id), against the game's installed mods. Offline only.
+message FindModMatchesRequest {
+  string game_app_id = 1;
+  string archive_name = 2;
+  repeated string destinations = 3;
+  string mod_id = 4;
+}
+message ModMatch {
+  string mod_id = 1;
+  string mod_name = 2;
+  string version = 3;
+  // certain, likely or possible.
+  string confidence = 4;
+  repeated string reasons = 5;
+  uint32 shared_files = 6;
+  uint32 added_files = 7;
+  uint32 removed_files = 8;
+}
+message ModMatches { repeated ModMatch matches = 1; }
+message DuplicateMod { string source_mod_id = 1; ModMatch target = 2; }
+message DuplicateMods { repeated DuplicateMod pairs = 1; }

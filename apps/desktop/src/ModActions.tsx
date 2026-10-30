@@ -1,13 +1,14 @@
-import {useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent} from "react";
+import {useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject} from "react";
 import {createPortal} from "react-dom";
 
 type Mod = {id: string; name: string; enabled: boolean};
 export type ModMenuTarget = {modId: string; x: number; y: number; opener: HTMLElement};
 
-export function ModContextMenu({mod, target, locked, onClose, onInspect, onReviewSource, sourceAction, onToggle, onDelete, deleteHint}: {
+type MenuAction = {label: string; disabled?: boolean; onClick: () => void};
+export function ModContextMenu({mod, target, locked, onClose, onInspect, onReviewSource, sourceAction, versionActions = [], onToggle, onDelete, deleteHint}: {
   mod: Mod; target: ModMenuTarget; locked: boolean;
   onClose: () => void; onInspect: () => void; onReviewSource?: () => void; onToggle: () => void; onDelete?: () => void; deleteHint?: string;
-  sourceAction?: {label: string; disabled?: boolean; onClick: () => void};
+  sourceAction?: MenuAction; versionActions?: MenuAction[];
 }) {
   const menu = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState({left: target.x, top: target.y});
@@ -57,9 +58,38 @@ export function ModContextMenu({mod, target, locked, onClose, onInspect, onRevie
     {onReviewSource&&<button type="button" role="menuitem" onClick={() => { closeAndRestore(); onReviewSource(); }}>Review Nexus source</button>}
     {sourceAction&&<button type="button" role="menuitem" disabled={sourceAction.disabled} onClick={() => { closeAndRestore(); sourceAction.onClick(); }}>{sourceAction.label}</button>}
     <button type="button" role="menuitem" disabled={locked} onClick={() => { closeAndRestore(); onToggle(); }}>{mod.enabled ? "Disable mod" : "Enable mod"}</button>
+    {versionActions.map(action => <button type="button" role="menuitem" key={action.label} disabled={action.disabled} onClick={() => { closeAndRestore(); action.onClick(); }}>{action.label}</button>)}
     <div className="menu-separator" role="separator" />
     <button type="button" role="menuitem" className="danger-text" disabled={locked||!onDelete} data-tooltip={deleteHint} onClick={() => { closeAndRestore(); onDelete?.(); }}>Delete mod</button>
   </div>, document.body);
+}
+
+/** Dropdown drawn at the document root, so scrolling panes can't clip it. */
+export function AnchoredMenu({anchor, onClose, children}: {anchor: RefObject<HTMLElement | null>; onClose: () => void; children: ReactNode}) {
+  const menu = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  const [position, setPosition] = useState<{left: number; top: number} | null>(null);
+  useLayoutEffect(() => {
+    const opener = anchor.current?.getBoundingClientRect();
+    const element = menu.current;
+    if (!opener || !element) return;
+    const {width, height} = element.getBoundingClientRect();
+    const below = opener.bottom + 6;
+    setPosition({
+      left: Math.max(8, Math.min(opener.left, window.innerWidth - width - 8)),
+      top: below + height + 8 <= window.innerHeight ? below : Math.max(8, opener.top - 6 - height),
+    });
+  }, [anchor]);
+  useEffect(() => {
+    // A fixed menu can't follow its button, so it closes instead.
+    const dismiss = (event: Event) => { if (!menu.current?.contains(event.target as Node)) close.current(); };
+    const resize = () => close.current();
+    document.addEventListener("scroll", dismiss, true);
+    window.addEventListener("resize", resize);
+    return () => { document.removeEventListener("scroll", dismiss, true); window.removeEventListener("resize", resize); };
+  }, []);
+  return createPortal(<div ref={menu} className="menu anchored-menu" role="menu" data-menu style={position ?? {left: 0, top: 0, visibility: "hidden"}}>{children}</div>, document.body);
 }
 
 export function DeleteModDialog({name, busy, locked, error, onCancel, onConfirm}: {

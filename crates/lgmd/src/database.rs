@@ -17,7 +17,10 @@ mod configurations;
 #[cfg(test)]
 #[path = "identity_tests.rs"]
 mod identity_tests;
+#[path = "versions.rs"]
+mod versions;
 pub use configurations::StoredConfiguration;
+pub use versions::StoredVersion;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (2, include_str!("../migrations/0002_games.sql")),
@@ -49,6 +52,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../migrations/0017_minecraft_workspaces.sql"),
     ),
     (18, include_str!("../migrations/0018_nexus_updates.sql")),
+    (19, include_str!("../migrations/0019_mod_versions.sql")),
 ];
 
 #[derive(Clone, Debug)]
@@ -81,6 +85,9 @@ pub struct ModMetadata {
     pub archive_format: String,
     pub nexus_category: String,
     pub nexus_update: Option<crate::nexus_updates::Update>,
+    /// Confirmed Nexus version, else a display-only label from the download name.
+    pub version_label: String,
+    pub version_count: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -358,6 +365,10 @@ impl Database {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Registers an imported archive as a new mod or, with `new_version`, as the
+    /// active version of an existing mod. A new version keeps the mod's name,
+    /// enabled state, creation order and conflict choices.
+    #[allow(clippy::too_many_arguments)]
     pub fn register_import(
         &self,
         game_id: &lgm_core::game_id::GameId,
@@ -367,6 +378,7 @@ impl Database {
         store_path: &Path,
         source: ManualImportSource<'_>,
         extracted: &ExtractedArchive,
+        new_version: bool,
     ) -> Result<()> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
@@ -381,11 +393,23 @@ impl Database {
         if duplicate {
             bail!("This exact archive is already installed; refresh the mod list");
         }
-        transaction.execute(
-            "INSERT INTO mods(id, game_app_id, name, enabled, created_at, updated_at, display_name_override)
-             VALUES (?1, ?5, ?2, 1, ?3, ?3, ?4)",
-            params![mod_id, name, now, (source.path.file_stem().and_then(|s| s.to_str()) != Some(name)).then_some(name),game_id.as_str()],
-        )?;
+        if new_version {
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM mods WHERE id = ?1 AND game_app_id = ?2
+                 AND deleted_at IS NULL)",
+                params![mod_id, game_id.as_str()],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                bail!("The mod to update was removed; import the archive as a separate mod");
+            }
+        } else {
+            transaction.execute(
+                "INSERT INTO mods(id, game_app_id, name, enabled, created_at, updated_at, display_name_override)
+                 VALUES (?1, ?5, ?2, 1, ?3, ?3, ?4)",
+                params![mod_id, name, now, (source.path.file_stem().and_then(|s| s.to_str()) != Some(name)).then_some(name),game_id.as_str()],
+            )?;
+        }
         transaction.execute(
             "INSERT INTO mod_versions(
                 id, mod_id, content_hash, archive_hash, archive_format, store_path, imported_at
@@ -431,6 +455,12 @@ impl Database {
             ])?;
         }
         drop(insert);
+        if new_version {
+            transaction.execute(
+                "UPDATE mods SET active_version_id = ?2, updated_at = ?3 WHERE id = ?1",
+                params![mod_id, version_id, now],
+            )?;
+        }
         transaction.execute(
             "UPDATE projection_generations SET state = 'retired'
              WHERE game_app_id = ?1 AND state = 'prepared'",
@@ -466,7 +496,7 @@ impl Database {
         let mut statement = connection.prepare(
             "SELECT m.id, m.name, m.enabled, v.id, v.archive_hash, COUNT(f.destination_path)
              FROM mods m
-             JOIN mod_versions v ON v.mod_id = m.id
+             JOIN mod_versions v ON v.id = m.active_version_id
              LEFT JOIN files f ON f.version_id = v.id
              WHERE m.game_app_id = ?1 AND m.deleted_at IS NULL
              GROUP BY m.id, v.id
@@ -498,7 +528,7 @@ impl Database {
                 "SELECT m.id, m.name, m.enabled, v.id, v.archive_hash,
                         COUNT(f.destination_path)
                  FROM mods m
-                 JOIN mod_versions v ON v.mod_id = m.id
+                 JOIN mod_versions v ON v.id = m.active_version_id
                  LEFT JOIN files f ON f.version_id = v.id
                  WHERE m.id = ?1 AND m.deleted_at IS NULL GROUP BY m.id, v.id",
                 [mod_id],
@@ -573,7 +603,7 @@ impl Database {
         self.lock()?
             .query_row(
                 "SELECT v.id, v.archive_hash, v.archive_format FROM mod_versions v
-             JOIN mods m ON v.mod_id = m.id WHERE m.id = ?1 AND m.deleted_at IS NULL
+             JOIN mods m ON v.id = m.active_version_id WHERE m.id = ?1 AND m.deleted_at IS NULL
              AND m.game_app_id = ?2",
                 params![mod_id, game_id.as_str()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -609,7 +639,7 @@ impl Database {
             .query_row(
                 "SELECT n.version_id, n.source_json FROM nexus_sources n
              JOIN mod_versions v ON n.version_id = v.id AND n.archive_sha256 = v.archive_hash
-             JOIN mods m ON v.mod_id = m.id WHERE m.id = ?1 AND m.deleted_at IS NULL",
+             JOIN mods m ON v.id = m.active_version_id WHERE m.id = ?1 AND m.deleted_at IS NULL",
                 [mod_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -741,7 +771,7 @@ impl Database {
                 "SELECT m.id, m.name, m.enabled, v.id, v.archive_hash,
                         COUNT(f.destination_path)
                  FROM mods m
-                 JOIN mod_versions v ON v.mod_id = m.id
+                 JOIN mod_versions v ON v.id = m.active_version_id
                  LEFT JOIN files f ON f.version_id = v.id
                  WHERE m.id = ?1
                  GROUP BY m.id, v.id",
@@ -837,7 +867,7 @@ impl Database {
             "SELECT f.destination_path, v.store_path, m.id, m.name,
                     f.content_hash, f.size
              FROM mods m
-             JOIN mod_versions v ON v.mod_id = m.id
+             JOIN mod_versions v ON v.id = m.active_version_id
              JOIN files f ON f.version_id = v.id
              WHERE m.game_app_id = ?1 AND m.enabled = 1 AND m.deleted_at IS NULL
              ORDER BY m.created_at ASC, m.rowid ASC, lower(f.destination_path)",
@@ -1510,7 +1540,7 @@ fn list_conflicts_with_connection(
         "SELECT MIN(f.destination_path), lower(f.destination_path)
          FROM files f
          JOIN mod_versions v ON v.id = f.version_id
-         JOIN mods m ON m.id = v.mod_id
+         JOIN mods m ON m.active_version_id = v.id
          WHERE m.game_app_id = ?1 AND m.enabled = 1 AND m.deleted_at IS NULL
          GROUP BY lower(f.destination_path)
          HAVING COUNT(DISTINCT m.id) > 1
@@ -1528,7 +1558,7 @@ fn list_conflicts_with_connection(
             "SELECT DISTINCT m.id, m.name, m.created_at, m.rowid
              FROM files f
              JOIN mod_versions v ON v.id = f.version_id
-             JOIN mods m ON m.id = v.mod_id
+             JOIN mods m ON m.active_version_id = v.id
              WHERE m.game_app_id = ?1 AND m.enabled = 1 AND m.deleted_at IS NULL
                AND lower(f.destination_path) = ?2
              ORDER BY m.created_at ASC, m.rowid ASC",
@@ -1566,7 +1596,7 @@ fn enrich_mod(connection: &Connection, item: &mut StoredMod) -> Result<()> {
     item.name = mod_display_name(connection, item)?;
     let (installed_at, archive_format, source): (u64, String, Option<String>) = connection
         .query_row(
-            "SELECT m.created_at, v.archive_format, n.source_json FROM mods m
+            "SELECT v.imported_at, v.archive_format, n.source_json FROM mods m
          JOIN mod_versions v ON v.mod_id=m.id AND v.id=?2
          LEFT JOIN nexus_sources n ON n.version_id=v.id AND n.archive_sha256=v.archive_hash
          WHERE m.id=?1",
@@ -1588,21 +1618,38 @@ fn enrich_mod(connection: &Connection, item: &mut StoredMod) -> Result<()> {
             None
         }
     });
+    let (version_count, original_filename): (u32, Option<String>) = connection.query_row(
+        "SELECT (SELECT COUNT(*) FROM mod_versions WHERE mod_id = ?1),
+                (SELECT original_filename FROM import_sources WHERE version_id = ?2)",
+        params![item.id, item.version_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let nexus_mod_id = candidate.map_or(0, |c| c.mod_id);
+    let source_version = source
+        .as_ref()
+        .filter(|s| s.selected_file_id != 0)
+        .and(candidate)
+        .map_or_else(String::new, |c| c.version.clone());
+    let version_label = if source_version.is_empty() {
+        original_filename
+            .map(|name| crate::mod_matching::filename_version(&name, nexus_mod_id))
+            .unwrap_or_default()
+    } else {
+        source_version.clone()
+    };
     item.metadata = ModMetadata {
+        version_label,
+        version_count,
         installed_at,
         archive_format,
-        nexus_mod_id: candidate.map_or(0, |c| c.mod_id),
+        nexus_mod_id,
         nexus_category: source
             .as_ref()
             .and_then(|source| source.category())
             .unwrap_or_default()
             .to_owned(),
         // A shared mod identity does not prove a particular file version.
-        source_version: source
-            .as_ref()
-            .filter(|s| s.selected_file_id != 0)
-            .and(candidate)
-            .map_or_else(String::new, |c| c.version.clone()),
+        source_version,
         nexus_update: if let Some(selected) = source
             .as_ref()
             .filter(|s| s.selected_file_id != 0)
@@ -1757,6 +1804,7 @@ mod tests {
                     format: "zip".into(),
                     files: vec![],
                 },
+                false,
             )
             .unwrap();
             if id != "late" {
@@ -1765,7 +1813,7 @@ mod tests {
             }
         }
         // Existing version-12 installations have no explicit override column.
-        db.lock().unwrap().execute_batch("DELETE FROM import_sources WHERE version_id IN ('v-legacy','v-late'); ALTER TABLE mods DROP COLUMN display_name_override; DROP TABLE mod_configurations; DROP TABLE minecraft_workspaces; DROP TABLE nexus_updates; DELETE FROM schema_migrations WHERE version>=13;").unwrap();
+        db.lock().unwrap().execute_batch("DELETE FROM import_sources WHERE version_id IN ('v-legacy','v-late'); DROP TRIGGER mod_versions_first_active; DROP INDEX mod_versions_mod_idx; ALTER TABLE mods DROP COLUMN active_version_id; ALTER TABLE mods DROP COLUMN display_name_override; DROP TABLE mod_configurations; DROP TABLE minecraft_workspaces; DROP TABLE nexus_updates; DELETE FROM schema_migrations WHERE version>=13;").unwrap();
         drop(db);
         let db = Database::open(&path).unwrap();
         let names: Vec<_> = db
@@ -1876,6 +1924,7 @@ mod tests {
                     format: "zip".into(),
                     files: Vec::new(),
                 },
+                false,
             )
             .unwrap();
         assert!(database.get_mod("mod").unwrap().unwrap().nexus.is_none());
@@ -2175,6 +2224,7 @@ mod tests {
                     archive_size: 10,
                 },
                 &extracted,
+                false,
             )
             .unwrap();
         assert!(
@@ -2190,6 +2240,7 @@ mod tests {
                         archive_size: 10
                     },
                     &extracted,
+                    false,
                 )
                 .is_err()
         );
@@ -2209,6 +2260,7 @@ mod tests {
                     extracted.sha256 = "b".repeat(64);
                     &extracted
                 },
+                false,
             )
             .unwrap();
 
@@ -2241,6 +2293,7 @@ mod tests {
                     archive_size: 20,
                 },
                 &extracted,
+                false,
             )
             .unwrap();
     }
@@ -2283,6 +2336,7 @@ mod tests {
                         archive_size: 10,
                     },
                     &extracted,
+                    false,
                 )
                 .unwrap();
         }

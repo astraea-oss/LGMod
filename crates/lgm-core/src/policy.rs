@@ -142,6 +142,8 @@ impl WritePolicy {
                 ("redmod-cache", "r6/cache/modded", true),
                 ("redmod-metadata", "mods/mods.json", false),
                 ("redmod-log", "REDmodLog.txt", false),
+                // redscript's compiler log; the only record of why scripts failed.
+                ("redmod-script-logs", "r6/logs", true),
             ]
             .into_iter()
             .map(|(id, path, subtree)| WriteRule {
@@ -774,6 +776,11 @@ mod tests {
         );
         assert!(build.rule(Path::new("mods/mods.json"), "create").is_some());
         assert!(build.rule(Path::new("REDmodLog.txt"), "create").is_some());
+        assert!(
+            build
+                .rule(Path::new("r6/logs/redscript_rCURRENT.log"), "create")
+                .is_some()
+        );
         assert!(policy.rule(Path::new("REDmodLog.txt"), "create").is_none());
         for denied in [
             "original.bin",
@@ -784,6 +791,7 @@ mod tests {
             "mods/mods.json/child",
             "bin/x64/plugins/cyber_engine_tweaks/config.json",
             "r6/cache/modded/payload.dll",
+            "r6/logs/payload.reds",
             "../outside",
         ] {
             assert!(

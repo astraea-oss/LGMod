@@ -277,6 +277,7 @@ mod tests {
                 format: "zip".into(),
                 files: Vec::new(),
             },
+            false,
         )
         .unwrap();
         sha

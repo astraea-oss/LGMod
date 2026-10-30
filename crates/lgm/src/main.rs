@@ -71,6 +71,9 @@ enum Command {
         archive: PathBuf,
         #[arg(long)]
         name: Option<String>,
+        /// Add the archive as the new active version of this installed mod ID.
+        #[arg(long, value_name = "MOD_ID", conflicts_with = "name")]
+        update: Option<String>,
     },
     /// List registered Cyberpunk mods.
     Mods,
@@ -345,7 +348,11 @@ async fn main() -> Result<()> {
                 .into_inner();
             print_preview(&preview);
         }
-        Command::Import { archive, name } => {
+        Command::Import {
+            archive,
+            name,
+            update,
+        } => {
             let preview = client
                 .preview_archive(PreviewArchiveRequest {
                     game_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
@@ -364,6 +371,7 @@ async fn main() -> Result<()> {
                     expected_sha256: preview.sha256,
                     name: name.unwrap_or(preview.suggested_name),
                     game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
+                    update_mod_id: update.unwrap_or_default(),
                 })
                 .await?
                 .into_inner();

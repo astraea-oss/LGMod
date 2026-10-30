@@ -72,11 +72,9 @@ operation and retains previous results; the last-checked timestamp stays visible
 There is no automatic retry or polling schedule. No API key, user account, file
 upload or installed archive read is required for this slice.
 
-This slice supplies update discovery and a browser handoff. It does not download,
-replace or enable updated archives automatically. Installing a second archive
-through the existing import flow creates its ordinary import record; review the
-old/new enabled selection and file conflicts before preparing a loadout. A future
-replacement flow must handle configuration changes and retain rollback versions.
+This slice supplies update discovery and a browser handoff. It does not download
+or install archives. Importing the downloaded archive with **Add mod** offers to
+add it as a new version of the installed mod; see [mod versions](mod-versions.md).
 
 ## Verification
 

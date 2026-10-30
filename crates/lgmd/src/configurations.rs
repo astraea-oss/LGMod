@@ -29,7 +29,7 @@ struct Member {
     enabled: bool,
 }
 
-fn editable(connection: &Connection, game: &str) -> Result<()> {
+pub(super) fn editable(connection: &Connection, game: &str) -> Result<()> {
     let registered: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM games WHERE app_id=?1)",
         [game],
@@ -59,6 +59,48 @@ fn summary(id: String, name: String, created_at: u64, snapshot: &Snapshot) -> St
         mod_count: snapshot.mods.len() as u32,
         enabled_count: snapshot.mods.iter().filter(|item| item.enabled).count() as u32,
     }
+}
+
+/// After `source` was merged into `target` as a version, saved configurations
+/// refer to `target` instead. When both were saved, the enabled one is kept so a
+/// restore still selects the archive the user had in use.
+pub(super) fn remap_merged(
+    connection: &Connection,
+    game: &str,
+    source: &str,
+    target: &str,
+    target_name: &str,
+) -> Result<()> {
+    let saved = connection
+        .prepare("SELECT id,snapshot_json FROM mod_configurations WHERE game_app_id=?1")?
+        .query_map([game], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, json) in saved {
+        let mut snapshot: Snapshot = serde_json::from_str(&json)?;
+        let Some(index) = snapshot.mods.iter().position(|member| member.id == source) else {
+            continue;
+        };
+        let mut moved = snapshot.mods.remove(index);
+        moved.id = target.to_owned();
+        moved.name = target_name.to_owned();
+        match snapshot.mods.iter_mut().find(|member| member.id == target) {
+            Some(existing) if !existing.enabled && moved.enabled => *existing = moved,
+            Some(_) => {}
+            None => snapshot.mods.push(moved),
+        }
+        for (_, owner) in &mut snapshot.choices {
+            if owner == source {
+                *owner = target.to_owned();
+            }
+        }
+        connection.execute(
+            "UPDATE mod_configurations SET snapshot_json=?2 WHERE id=?1",
+            params![id, serde_json::to_string(&snapshot)?],
+        )?;
+    }
+    Ok(())
 }
 
 fn invalidate(connection: &Connection, game: &str) -> Result<()> {
@@ -113,7 +155,7 @@ impl Database {
         }
         let mods = transaction
             .prepare(
-                "SELECT m.id,m.name,v.id,m.enabled FROM mods m JOIN mod_versions v ON v.mod_id=m.id
+                "SELECT m.id,m.name,v.id,m.enabled FROM mods m JOIN mod_versions v ON v.id=m.active_version_id
              WHERE m.game_app_id=?1 AND m.deleted_at IS NULL ORDER BY m.id,v.id",
             )?
             .query_map([game], |row| {
@@ -167,6 +209,7 @@ impl Database {
         }
         // Validate everything before changing anything. Never partially restore,
         // revive deleted mods, substitute versions or download replacements.
+        // A saved version that is now inactive is restored by reactivating it.
         for member in &snapshot.mods {
             let valid: bool = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM mods m JOIN mod_versions v ON v.mod_id=m.id
@@ -176,17 +219,20 @@ impl Database {
             )?;
             if !valid {
                 bail!(
-                    "Cannot restore: '{}' is missing or its installed version changed. No mods were changed.",
+                    "Cannot restore: '{}' or its saved version was removed. No mods were changed.",
                     member.name
                 );
             }
         }
         for (path, owner) in &snapshot.choices {
-            let valid = snapshot.mods.iter().any(|member| &member.id == owner);
-            let provides: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM files f JOIN mod_versions v ON v.id=f.version_id WHERE v.mod_id=?1 AND lower(f.destination_path)=?2)",
-                params![owner,path], |row| row.get(0))?;
-            if !valid || !provides {
+            let member = snapshot.mods.iter().find(|member| &member.id == owner);
+            let provides: bool = match member {
+                Some(member) => transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM files WHERE version_id=?1 AND lower(destination_path)=?2)",
+                    params![member.version_id, path], |row| row.get(0))?,
+                None => false,
+            };
+            if !provides {
                 bail!("Saved file-conflict choice is no longer available. No mods were changed.");
             }
         }
@@ -199,8 +245,8 @@ impl Database {
         )?;
         for member in &snapshot.mods {
             transaction.execute(
-                "UPDATE mods SET enabled=?2,updated_at=?3 WHERE id=?1",
-                params![member.id, member.enabled, now],
+                "UPDATE mods SET enabled=?2,active_version_id=?4,updated_at=?3 WHERE id=?1",
+                params![member.id, member.enabled, now, member.version_id],
             )?;
         }
         transaction.execute("DELETE FROM conflict_choices WHERE game_app_id=?1", [game])?;

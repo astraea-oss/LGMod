@@ -7,7 +7,8 @@ use lgm_core::{
     steam::{self, LibraryArt},
 };
 use lgm_proto::daemon::{
-    ModConfigurationRequest, SaveModConfigurationRequest, SetAllModsEnabledRequest,
+    FindModMatchesRequest, MergeModsRequest, ModConfigurationRequest, ModVersionRequest,
+    SaveModConfigurationRequest, SetAllModsEnabledRequest,
 };
 use lgm_proto::{
     API_VERSION,
@@ -406,6 +407,44 @@ struct ModSummary {
     archive_format: String,
     nexus_category: String,
     nexus_update: Option<NexusUpdateSummary>,
+    version_count: u32,
+    version_label: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModVersionSummary {
+    id: String,
+    archive_hash: String,
+    archive_format: String,
+    imported_at: u64,
+    file_count: u32,
+    original_filename: String,
+    archive_size: u64,
+    version: String,
+    version_from_filename: bool,
+    nexus_file_id: u64,
+    active: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModMatchSummary {
+    mod_id: String,
+    mod_name: String,
+    version: String,
+    confidence: String,
+    reasons: Vec<String>,
+    shared_files: u32,
+    added_files: u32,
+    removed_files: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DuplicateModSummary {
+    source_mod_id: String,
+    target: ModMatchSummary,
 }
 
 #[derive(Serialize)]
@@ -448,6 +487,7 @@ struct ModDetails {
     files: Vec<ModFileSummary>,
     source: Option<ImportSourceSummary>,
     nexus: Option<NexusSourceSummary>,
+    versions: Vec<ModVersionSummary>,
 }
 
 #[derive(Serialize)]
@@ -1070,6 +1110,7 @@ async fn import_archive(
     expected_sha256: String,
     name: String,
     mappings: Option<Vec<lgm_core::archive::ArchiveMapping>>,
+    update_mod_id: Option<String>,
 ) -> Result<ModSummary, String> {
     let paths = AppPaths::discover().map_err(|error| error.to_string())?;
     let mut client = connect_or_start(&paths).await?;
@@ -1080,6 +1121,7 @@ async fn import_archive(
             expected_sha256,
             name,
             game_app_id: game_id.to_string(),
+            update_mod_id: update_mod_id.unwrap_or_default(),
         })
         .await
         .map_err(|error| error.message().to_owned())?
@@ -1096,6 +1138,7 @@ async fn start_import(
     expected_sha256: String,
     name: String,
     mappings: Option<Vec<lgm_core::archive::ArchiveMapping>>,
+    update_mod_id: Option<String>,
 ) -> Result<OperationSummary, String> {
     let paths = AppPaths::discover().map_err(|error| error.to_string())?;
     let mut client = connect_or_start(&paths).await?;
@@ -1106,6 +1149,7 @@ async fn start_import(
             expected_sha256,
             name,
             game_app_id: game_id.to_string(),
+            update_mod_id: update_mod_id.unwrap_or_default(),
         })
         .await
         .map_err(|error| error.message().to_owned())?
@@ -1123,6 +1167,23 @@ async fn get_mod(mod_id: String) -> Result<ModDetails, String> {
         .map_err(|error| error.message().to_owned())?
         .into_inner();
     Ok(ModDetails {
+        versions: details
+            .versions
+            .into_iter()
+            .map(|version| ModVersionSummary {
+                id: version.id,
+                archive_hash: version.archive_hash,
+                archive_format: version.archive_format,
+                imported_at: version.imported_at,
+                file_count: version.file_count,
+                original_filename: version.original_filename,
+                archive_size: version.archive_size,
+                version: version.version,
+                version_from_filename: version.version_from_filename,
+                nexus_file_id: version.nexus_file_id,
+                active: version.active,
+            })
+            .collect(),
         nexus: details.nexus.map(nexus_summary),
         r#mod: mod_summary(
             details
@@ -1336,6 +1397,104 @@ async fn set_mod_enabled(mod_id: String, enabled: bool) -> Result<ModSummary, St
 }
 
 #[tauri::command]
+async fn set_mod_version(mod_id: String, version_id: String) -> Result<ModSummary, String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let updated = client
+        .set_mod_version(ModVersionRequest { mod_id, version_id })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    Ok(mod_summary(updated))
+}
+
+#[tauri::command]
+async fn delete_mod_version(mod_id: String, version_id: String) -> Result<ModSummary, String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let updated = client
+        .delete_mod_version(ModVersionRequest { mod_id, version_id })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    Ok(mod_summary(updated))
+}
+
+#[tauri::command]
+async fn merge_mods(target_mod_id: String, source_mod_id: String) -> Result<ModSummary, String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let merged = client
+        .merge_mods(MergeModsRequest {
+            target_mod_id,
+            source_mod_id,
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    Ok(mod_summary(merged))
+}
+
+fn mod_match_summary(value: lgm_proto::daemon::ModMatch) -> ModMatchSummary {
+    ModMatchSummary {
+        mod_id: value.mod_id,
+        mod_name: value.mod_name,
+        version: value.version,
+        confidence: value.confidence,
+        reasons: value.reasons,
+        shared_files: value.shared_files,
+        added_files: value.added_files,
+        removed_files: value.removed_files,
+    }
+}
+
+/// Offline suggestions for which installed mod an archive (or mod) updates.
+#[tauri::command]
+async fn find_mod_matches(
+    game_id: GameId,
+    archive_name: Option<String>,
+    destinations: Option<Vec<String>>,
+    mod_id: Option<String>,
+) -> Result<Vec<ModMatchSummary>, String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let matches = client
+        .find_mod_matches(FindModMatchesRequest {
+            game_app_id: game_id.to_string(),
+            archive_name: archive_name.unwrap_or_default(),
+            destinations: destinations.unwrap_or_default(),
+            mod_id: mod_id.unwrap_or_default(),
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    Ok(matches.matches.into_iter().map(mod_match_summary).collect())
+}
+
+#[tauri::command]
+async fn find_duplicate_mods(game_id: GameId) -> Result<Vec<DuplicateModSummary>, String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let pairs = client
+        .find_duplicate_mods(ListModsRequest {
+            game_app_id: game_id.to_string(),
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    Ok(pairs
+        .pairs
+        .into_iter()
+        .filter_map(|pair| {
+            Some(DuplicateModSummary {
+                source_mod_id: pair.source_mod_id,
+                target: mod_match_summary(pair.target?),
+            })
+        })
+        .collect())
+}
+
+#[tauri::command]
 async fn set_conflict_winner(
     game_id: GameId,
     destination: String,
@@ -1528,6 +1687,8 @@ fn mod_summary(value: lgm_proto::daemon::Mod) -> ModSummary {
         nexus_mod_id: value.nexus_mod_id,
         archive_format: value.archive_format,
         nexus_category: value.nexus_category,
+        version_count: value.version_count,
+        version_label: value.version_label,
         nexus_update: value.nexus_update.map(|u| NexusUpdateSummary {
             checked_at: u.checked_at,
             nexus_mod_id: u.nexus_mod_id,
@@ -1671,10 +1832,34 @@ fn spawn_daemon(socket: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Web pages never load inside the app window: any outside http(s) page goes
+/// to the system browser, and the app stays put.
+fn external_navigation_guard<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("external-navigation-guard")
+        .on_navigation(|_, url| {
+            let external = matches!(url.scheme(), "http" | "https")
+                && !matches!(
+                    url.host_str(),
+                    Some("localhost" | "tauri.localhost" | "127.0.0.1")
+                );
+            if external {
+                let _ = std::process::Command::new("xdg-open")
+                    .arg(url.as_str())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+            !external
+        })
+        .build()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(external_navigation_guard())
         .invoke_handler(tauri::generate_handler![
             library_snapshot,
             minecraft_library,
@@ -1702,6 +1887,11 @@ pub fn run() {
             rename_mod,
             remove_mod,
             set_mod_enabled,
+            set_mod_version,
+            delete_mod_version,
+            merge_mods,
+            find_mod_matches,
+            find_duplicate_mods,
             set_all_mods_enabled,
             mod_configurations,
             save_mod_configuration,

@@ -304,10 +304,10 @@ impl SessionReport {
                             failure.errno
                         ),
                     )
-                } else if let Some(line) = own_error {
-                    ("failed", line.into())
                 } else if let Some(line) = error {
                     ("failed", (*line).to_owned())
+                } else if let Some(line) = own_error {
+                    ("failed", line.into())
                 } else if loaded {
                     ("initialized", "RED4ext reported this plugin loaded".into())
                 } else {
@@ -402,11 +402,6 @@ impl SessionReport {
             "Filesystem operations failed; inspect denied paths before retrying"
         } else if frameworks
             .iter()
-            .any(|framework| framework.state == "failed")
-        {
-            "Framework errors detected; game launch does not imply mods loaded"
-        } else if frameworks
-            .iter()
             .any(|framework| framework.state == "unknown")
         {
             "Game launch tracked; framework initialization remains unconfirmed"
@@ -416,7 +411,7 @@ impl SessionReport {
             "Framework initialization evidence found; verify dependent mod behavior in-game"
         }
         .into();
-        Ok(Self {
+        let mut report = Self {
             exit_status: None,
             crash: None,
             graceful_shutdown: false,
@@ -434,7 +429,83 @@ impl SessionReport {
             output_root: output.into(),
             inputs: policy.inputs.clone(),
             redmod: None,
-        })
+        };
+        report.refresh_diagnostics();
+        Ok(report)
+    }
+
+    /// Reinterpret retained evidence without changing the recorded session outcome.
+    /// TweakXL can reject individual tweaks and still finish its startup work.
+    pub fn refresh_diagnostics(&mut self) {
+        let tweak_logs = self
+            .logs
+            .iter()
+            .filter(|log| {
+                let path = log.path.to_string_lossy().replace('\\', "/");
+                path.starts_with("red4ext/plugins/TweakXL/")
+            })
+            .collect::<Vec<_>>();
+        let completed_with_errors = tweak_logs.iter().any(|log| {
+            log.text.contains("Import completed.") && log.text.contains("Execution completed.")
+        }) && !tweak_logs
+            .iter()
+            .any(|log| log.text.to_ascii_lowercase().contains("[critical"));
+        let loader_lines = self
+            .logs
+            .iter()
+            .filter(|log| {
+                log.path
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .starts_with("red4ext/logs/")
+            })
+            .flat_map(|log| log.text.lines())
+            .collect::<Vec<_>>();
+        let loaded = loader_lines
+            .iter()
+            .any(|line| line.contains("TweakXL (version:") && line.contains("has been loaded"))
+            && !loader_lines.iter().any(|line| {
+                line.contains("TweakXL")
+                    && (line.contains("Could not load")
+                        || line.contains("did not initialize")
+                        || line.contains("incompatible"))
+            });
+        if completed_with_errors && loaded {
+            for framework in &mut self.frameworks {
+                // A load failure or denied filesystem operation must stay failed.
+                if framework.name == "TweakXL"
+                    && framework.state == "failed"
+                    && !self
+                        .failures
+                        .failures
+                        .iter()
+                        .any(|failure| failure.owner == framework.owner)
+                    && framework.evidence.to_ascii_lowercase().contains("[error")
+                    && self.logs.iter().any(|log| {
+                        log.path
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                            .starts_with("red4ext/plugins/TweakXL/")
+                            && log.text.lines().any(|line| line == framework.evidence)
+                    })
+                {
+                    framework.state = "loaded_with_errors".into();
+                }
+            }
+        }
+        if self.summary
+            == "Framework startup or script compilation failed; inspect framework evidence and logs"
+            && !self
+                .frameworks
+                .iter()
+                .any(|framework| framework.state == "failed")
+            && self
+                .frameworks
+                .iter()
+                .any(|framework| framework.state == "loaded_with_errors")
+        {
+            self.summary = "TweakXL loaded and completed tweak processing, but reported errors in mod tweaks; inspect its logs".into();
+        }
     }
     pub fn confirmed_owners(&self, policy: &WritePolicy) -> BTreeSet<String> {
         let mut owners = self
@@ -787,6 +858,106 @@ mod tests {
     }
     use super::*;
     use crate::policy::WriteRule;
+    #[test]
+    fn tweak_errors_with_completed_processing_do_not_claim_startup_failed() {
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("output");
+        fs::create_dir_all(output.join("red4ext/logs")).unwrap();
+        fs::create_dir_all(output.join("red4ext/plugins/TweakXL")).unwrap();
+        let policy = WritePolicy {
+            version: 7,
+            game_build: "42".into(),
+            baseline: "baseline".into(),
+            mount_prefix: "".into(),
+            rules: vec![],
+            inputs: vec![crate::policy::PolicyInput {
+                owner: "tweakxl".into(),
+                name: "TweakXL".into(),
+                version: "1.12.0".into(),
+                destinations: vec!["red4ext/plugins/TweakXL/TweakXL.dll".into()],
+            }],
+        };
+        let error = "[error] Cannot modify Items.scorpion_combat_tshirt_trauma_Iconic.statModifiers, it's not an array.";
+        let loaded = "TweakXL (version: 1.12.0) has been loaded";
+        for (loader, completion, expected) in [
+            (
+                loaded,
+                "Import completed.\nExecution completed.",
+                "loaded_with_errors",
+            ),
+            (loaded, "Import completed.", "failed"),
+            (
+                "Loading plugin from TweakXL.dll",
+                "Import completed.\nExecution completed.",
+                "failed",
+            ),
+            (
+                "TweakXL (version: 1.12.0) has been loaded\nCould not load TweakXL: incompatible",
+                "Import completed.\nExecution completed.",
+                "failed",
+            ),
+            (
+                loaded,
+                "Import completed.\nExecution completed.\n[critical] Fatal startup error",
+                "failed",
+            ),
+        ] {
+            fs::write(output.join("red4ext/logs/red4ext.log"), loader).unwrap();
+            fs::write(
+                output.join("red4ext/plugins/TweakXL/TweakXL.log"),
+                format!("{error}\n{completion}\n"),
+            )
+            .unwrap();
+            let report = SessionReport::collect(
+                "session",
+                "generation",
+                &output,
+                temp.path(),
+                &policy,
+                true,
+                true,
+                "unmounted",
+            )
+            .unwrap();
+            assert_eq!(report.frameworks[0].state, expected);
+            if expected == "loaded_with_errors" {
+                assert_eq!(report.frameworks[0].evidence, error);
+                assert!(
+                    !report
+                        .summary
+                        .contains("startup or script compilation failed")
+                );
+                // Old saved reports are corrected in memory, keeping their
+                // process/crash/cleanup evidence and original file intact.
+                let mut retained: SessionReport =
+                    serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+                retained.frameworks[0].state = "failed".into();
+                retained.summary = "Framework startup or script compilation failed; inspect framework evidence and logs".into();
+                retained.graceful_shutdown = true;
+                retained.exit_status = Some("unknown".into());
+                retained.refresh_diagnostics();
+                assert_eq!(retained.frameworks[0].state, expected);
+                assert_eq!(retained.summary, report.summary);
+                assert!(retained.graceful_shutdown);
+                assert_eq!(retained.exit_status.as_deref(), Some("unknown"));
+                assert_eq!(retained.cleanup, "unmounted");
+                retained.summary =
+                    "Cyberpunk crashed; settings from this session were quarantined".into();
+                retained.refresh_diagnostics();
+                assert!(retained.summary.starts_with("Cyberpunk crashed"));
+                // Older collectors preferred the plugin log error over an
+                // explicit load failure. Do not downgrade that failure either.
+                retained.frameworks[0].state = "failed".into();
+                retained.logs.push(LogExcerpt {
+                    path: "red4ext/logs/red4ext-extra.log".into(),
+                    text: "TweakXL is incompatible with the current patch".into(),
+                });
+                retained.refresh_diagnostics();
+                assert_eq!(retained.frameworks[0].state, "failed");
+            }
+        }
+    }
+
     #[test]
     fn mod_settings_uses_red4ext_display_name_without_accepting_load_attempts() {
         let temp = tempfile::TempDir::new().unwrap();

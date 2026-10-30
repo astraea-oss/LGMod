@@ -7,5 +7,5 @@ export function columnWidth(id: ColumnId, value: number, columns?: ModColumn[]):
 export function normaliseModColumns(value?: unknown, columns?: ModColumn[], defaults?: ColumnId[]): ColumnPreferences;
 export function reorderModColumns(preferences: ColumnPreferences, from: ColumnId, target: ColumnId, after?: boolean, columns?: ModColumn[], defaults?: ColumnId[]): ColumnPreferences;
 export function nextModSort(current: ModSort | null, column: ColumnId): ModSort;
-export function sortMods<T extends {id: string; name: string; installedAt: number; fileCount: number; sourceVersion: string; enabled: boolean; nexusModId: number; archiveFormat: string; archiveHash: string}>(items: T[], sort: ModSort | null): T[];
+export function sortMods<T extends {id: string; name: string; installedAt: number; fileCount: number; sourceVersion: string; versionLabel?: string; enabled: boolean; nexusModId: number; archiveFormat: string; archiveHash: string}>(items: T[], sort: ModSort | null): T[];
 export function sortModRows<T>(items: T[], sort: ModSort | null, value: (item:T)=>string|number|null): T[];

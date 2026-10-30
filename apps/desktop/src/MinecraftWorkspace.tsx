@@ -3,7 +3,7 @@ import {open,confirm} from '@tauri-apps/plugin-dialog';
 import {useCallback,useEffect,useRef,useState,type ReactNode} from 'react';
 import {ModTable} from './ModTable';
 import {ModrinthDetails} from './ModrinthDetails';
-import {DeleteModDialog,ModContextMenu,type ModMenuTarget} from './ModActions';
+import {AnchoredMenu,DeleteModDialog,ModContextMenu,type ModMenuTarget} from './ModActions';
 import {minecraftModColumns,defaultMinecraftModColumns,normaliseMinecraftModColumns,minecraftModRows,selectMinecraftMods,type MinecraftModRow} from './minecraft-mods.mjs';
 import type {ColumnId} from './mod-columns.mjs';
 import type {MinecraftInstance} from './minecraft-library.mjs';
@@ -29,6 +29,8 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
   const [deleteTarget,setDeleteTarget]=useState<MinecraftModRow|null>(null);
   const closeModMenu=useCallback(()=>setModMenu(null),[]),cancelDelete=useCallback(()=>setDeleteTarget(null),[]);
   const searchInput=useRef<HTMLInputElement>(null);
+  const importAnchor=useRef<HTMLDivElement>(null),moreAnchor=useRef<HTMLButtonElement>(null);
+  const closeImportMenu=useCallback(()=>setImportMenu(false),[]),closeMoreMenu=useCallback(()=>setMenuOpen(false),[]);
   const columnKey=`lgmod.minecraftModColumns.v1:${JSON.stringify([instance.gameId,instance.instanceDirectory])}`;
   const [columnPrefs,setColumnPrefs]=useState(()=>{try{return normaliseMinecraftModColumns(JSON.parse(localStorage.getItem(columnKey)||'null'));}catch{return normaliseMinecraftModColumns();}});
   useEffect(()=>{try{localStorage.setItem(columnKey,JSON.stringify(columnPrefs));}catch{/* Keep the list usable without storage. */}},[columnKey,columnPrefs]);
@@ -82,20 +84,20 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
     const value=column==='version'?row.version:column==='type'?row.type:column==='source'?row.source:column==='filename'?row.filename:column==='modId'?row.modId:'';
     return <span data-tooltip={value}>{value||'—'}</span>;
   };
-  const addControls=<div className="split" data-menu><button className="button small primary" disabled={locked||!!pending} onClick={()=>void pick('mods')}><PlusIcon/>Add mod</button><button className="button small primary caret" aria-label="More import options" aria-expanded={importMenu} disabled={locked||!!pending} onClick={()=>setImportMenu(value=>!value)}><ActionIcon><path d="m7 10 5 5 5-5"/></ActionIcon></button>{importMenu&&<div className="menu" role="menu"><button role="menuitem" onClick={()=>{setImportMenu(false);void pick('resourcepacks');}}>Add resource pack…</button><button role="menuitem" onClick={()=>{setImportMenu(false);void pick('shaderpacks');}}>Add shader pack…</button></div>}</div>;
+  const addControls=<div className="split" data-menu ref={importAnchor}><button className="button small primary" disabled={locked||!!pending} onClick={()=>void pick('mods')}><PlusIcon/>Add mod</button><button className="button small primary caret" aria-label="More import options" aria-expanded={importMenu} disabled={locked||!!pending} onClick={()=>setImportMenu(value=>!value)}><ActionIcon><path d="m7 10 5 5 5-5"/></ActionIcon></button>{importMenu&&<AnchoredMenu anchor={importAnchor} onClose={closeImportMenu}><button role="menuitem" onClick={()=>{setImportMenu(false);void pick('resourcepacks');}}>Add resource pack…</button><button role="menuitem" onClick={()=>{setImportMenu(false);void pick('shaderpacks');}}>Add shader pack…</button></AnchoredMenu>}</div>;
   return <>
     <div className="action-bar">
       <button className="button primary large" disabled={locked||!snapshot?.prepared||!snapshot.canLaunch} data-tooltip={launchBlocker} onClick={()=>void action('launch')}><PlayIcon/>{playLabel}</button>
       {!snapshot?.prepared&&!active&&<button className="button large attention" disabled={!canPrepare} onClick={()=>void action('prepare',{overrideWarnings:override})}>Prepare</button>}
       {tab==='overview'&&<button className="button large" disabled={locked||!!pending} onClick={()=>void pick('mods')}><PlusIcon/>Add mod</button>}
       <div className="menu-anchor" data-menu>
-        <button className="button icon large" aria-label="More game actions" aria-expanded={menuOpen} onClick={()=>setMenuOpen(value=>!value)}><MoreIcon/></button>
-        {menuOpen&&<div className="menu" role="menu">
+        <button ref={moreAnchor} className="button icon large" aria-label="More game actions" aria-expanded={menuOpen} onClick={()=>setMenuOpen(value=>!value)}><MoreIcon/></button>
+        {menuOpen&&<AnchoredMenu anchor={moreAnchor} onClose={closeMoreMenu}>
           <button role="menuitem" disabled={!canPrepare} onClick={()=>{setMenuOpen(false);void action('prepare',{overrideWarnings:override});}}>Prepare again</button>
           <button role="menuitem" disabled={locked||!jars.length} onClick={()=>{setMenuOpen(false);void identifySources();}}>{identifying?'Identifying…':'Identify Modrinth sources'}</button>
           <button role="menuitem" disabled={busy} onClick={()=>{setMenuOpen(false);void action('inspect');}}>Refresh instance</button>
           <button role="menuitem" onClick={()=>{setMenuOpen(false);onArchive();}}>Archive instance</button>
-        </div>}
+        </AnchoredMenu>}
       </div>
     </div>
     {!active&&launchBlocker&&!busy&&<p className="blocker" role="status">{launchBlocker}</p>}

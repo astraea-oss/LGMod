@@ -1,5 +1,5 @@
 {
-  "version": 18,
+  "version": 19,
   "package": "lgmod.daemon.v1",
   "services": [
     "Lgmd"
@@ -645,6 +645,11 @@
         "name": "mappings",
         "type": "ArchiveMapping",
         "repeated": true
+      },
+      "6": {
+        "name": "update_mod_id",
+        "type": "string",
+        "repeated": false
       }
     },
     "ArchiveMapping": {
@@ -734,6 +739,11 @@
         "name": "nexus",
         "type": "NexusSource",
         "repeated": false
+      },
+      "5": {
+        "name": "versions",
+        "type": "ModVersion",
+        "repeated": true
       }
     },
     "IdentifyModSourceRequest": {
@@ -1118,6 +1128,16 @@
         "name": "nexus_update",
         "type": "NexusUpdate",
         "repeated": false
+      },
+      "13": {
+        "name": "version_count",
+        "type": "uint32",
+        "repeated": false
+      },
+      "14": {
+        "name": "version_label",
+        "type": "string",
+        "repeated": false
       }
     },
     "SetModEnabledRequest": {
@@ -1425,6 +1445,177 @@
         "type": "bool",
         "repeated": false
       }
+    },
+    "ModVersion": {
+      "1": {
+        "name": "id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "archive_hash",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "archive_format",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "imported_at",
+        "type": "uint64",
+        "repeated": false
+      },
+      "5": {
+        "name": "file_count",
+        "type": "uint32",
+        "repeated": false
+      },
+      "6": {
+        "name": "original_filename",
+        "type": "string",
+        "repeated": false
+      },
+      "7": {
+        "name": "archive_size",
+        "type": "uint64",
+        "repeated": false
+      },
+      "8": {
+        "name": "version",
+        "type": "string",
+        "repeated": false
+      },
+      "9": {
+        "name": "version_from_filename",
+        "type": "bool",
+        "repeated": false
+      },
+      "10": {
+        "name": "nexus_file_id",
+        "type": "uint64",
+        "repeated": false
+      },
+      "11": {
+        "name": "active",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "ModVersionRequest": {
+      "1": {
+        "name": "mod_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "version_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "MergeModsRequest": {
+      "1": {
+        "name": "target_mod_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "source_mod_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "FindModMatchesRequest": {
+      "1": {
+        "name": "game_app_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "archive_name",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "destinations",
+        "type": "string",
+        "repeated": true
+      },
+      "4": {
+        "name": "mod_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "ModMatch": {
+      "1": {
+        "name": "mod_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "mod_name",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "version",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "confidence",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "reasons",
+        "type": "string",
+        "repeated": true
+      },
+      "6": {
+        "name": "shared_files",
+        "type": "uint32",
+        "repeated": false
+      },
+      "7": {
+        "name": "added_files",
+        "type": "uint32",
+        "repeated": false
+      },
+      "8": {
+        "name": "removed_files",
+        "type": "uint32",
+        "repeated": false
+      }
+    },
+    "ModMatches": {
+      "1": {
+        "name": "matches",
+        "type": "ModMatch",
+        "repeated": true
+      }
+    },
+    "DuplicateMod": {
+      "1": {
+        "name": "source_mod_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "target",
+        "type": "ModMatch",
+        "repeated": false
+      }
+    },
+    "DuplicateMods": {
+      "1": {
+        "name": "pairs",
+        "type": "DuplicateMod",
+        "repeated": true
+      }
     }
   },
   "rpcs": {
@@ -1665,6 +1856,36 @@
     "ResetSettings": {
       "input": "ResetSettingsRequest",
       "output": "SettingsStatus",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "SetModVersion": {
+      "input": "ModVersionRequest",
+      "output": "Mod",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "DeleteModVersion": {
+      "input": "ModVersionRequest",
+      "output": "Mod",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "MergeMods": {
+      "input": "MergeModsRequest",
+      "output": "Mod",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "FindModMatches": {
+      "input": "FindModMatchesRequest",
+      "output": "ModMatches",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "FindDuplicateMods": {
+      "input": "ListModsRequest",
+      "output": "DuplicateMods",
       "clientStream": false,
       "serverStream": false
     }

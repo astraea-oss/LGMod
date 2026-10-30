@@ -54,7 +54,7 @@ export function sortMods(items, sort) {
       case "name": return item.name;
       case "installed": return item.installedAt > 0 ? item.installedAt : null;
       case "files": return item.fileCount;
-      case "version": return item.sourceVersion || null;
+      case "version": return item.sourceVersion || item.versionLabel || null;
       case "updates": return ({update_available: 0, needs_review: 1, current: 2})[item.nexusUpdate?.state] ?? null;
       case "category": return item.nexusCategory || null;
       case "state": return item.enabled ? 1 : 0;

@@ -367,6 +367,66 @@ pub fn check_deployment_log(path: &Path, runtime_log: bool) -> Result<()> {
     }
     Ok(())
 }
+/// Short summary of redscript compile errors from a build's output, so a
+/// failed deployment names the offending scripts instead of only "failed".
+pub fn redscript_errors(output: &Path) -> Option<String> {
+    use std::io::Read;
+    let path = output.join("r6/logs/redscript_rCURRENT.log");
+    let metadata = path.symlink_metadata().ok()?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(&path)
+        .ok()?
+        .take(4 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let lines = text.lines().collect::<Vec<_>>();
+    let mut errors = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if !line.starts_with("[ERROR") {
+            continue;
+        }
+        let Some((_, location)) = line.split_once(" At ") else {
+            let message = line
+                .rsplit_once("] ")
+                .map_or(*line, |(_, rest)| rest)
+                .trim();
+            errors.push(message.to_string());
+            continue;
+        };
+        let location = location.trim().trim_end_matches(':').replace('\\', "/");
+        let location = location
+            .split_once("r6/scripts/")
+            .map_or(location.as_str(), |(_, rest)| rest);
+        // Drop the column; file and line are what a user can act on.
+        let location = match location.rsplit_once(':') {
+            Some((head, column))
+                if column.bytes().all(|b| b.is_ascii_digit()) && head.contains(':') =>
+            {
+                head
+            }
+            _ => location,
+        };
+        let message = lines
+            .get(index + 3)
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty() && !line.starts_with('['))
+            .unwrap_or("compile error");
+        errors.push(format!("{location} — {message}"));
+    }
+    if errors.is_empty() {
+        return None;
+    }
+    let total = errors.len();
+    let mut summary = errors.into_iter().take(5).collect::<Vec<_>>().join("; ");
+    if total > 5 {
+        summary.push_str(&format!("; and {} more", total - 5));
+    }
+    Some(format!("Script errors: {summary}"))
+}
 pub fn retain_tool_log(path: &Path, token: &str) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = fs::File::open(path)?;
@@ -525,6 +585,10 @@ pub fn publish_artifacts(
             check_deployment_log(entry.path(), false)?;
             // Retain diagnostics in the session, never in the immutable cache
             // or projected gameplay artifacts.
+            continue;
+        }
+        if relative.starts_with("r6/logs") {
+            // Compiler logs are session diagnostics, never cached artifacts.
             continue;
         }
         if relative.starts_with(".lgm-whiteouts") && entry.file_type().is_file() {
@@ -723,12 +787,34 @@ mod tests {
         assert!(!gameplay.iter().any(|arg| arg == "--launcher-skip"));
     }
     #[test]
+    fn redscript_errors_name_the_failing_scripts() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(redscript_errors(temp.path()).is_none());
+        fs::create_dir_all(temp.path().join("r6/logs")).unwrap();
+        fs::write(
+            temp.path().join("r6/logs/redscript_rCURRENT.log"),
+            "[INFO - Tue] Compiling\n\
+[ERROR - Tue, 28 Oct 2026] [UNRESOLVED_METHOD] At Z:\\game\\r6\\scripts\\Dealer\\Core.reds:12:5:\n\
+    VehicleSystem.EnablePlayerVehicleID(id);\n\
+                  ^^^^^^^^^^^^^^^^^^^^^\n\
+method EnablePlayerVehicleID not found on VehicleSystem\n\
+[ERROR - Tue, 28 Oct 2026] Compilation failed\n",
+        )
+        .unwrap();
+        assert_eq!(
+            redscript_errors(temp.path()).unwrap(),
+            "Script errors: Dealer/Core.reds:12 — method EnablePlayerVehicleID not found on VehicleSystem; Compilation failed"
+        );
+    }
+    #[test]
     fn artifacts_are_atomic_identity_bound_complete_and_tamper_checked() {
         let (temp, generation) = fixture();
         let identity = BuildIdentity::capture(&generation, &"1".repeat(64)).unwrap();
         let output = temp.path().join("output");
         fs::create_dir_all(output.join("r6/cache/modded")).unwrap();
         fs::write(output.join("REDmodLog.txt"), b"Deployment successful\n").unwrap();
+        fs::create_dir_all(output.join("r6/logs")).unwrap();
+        fs::write(output.join("r6/logs/redscript_rCURRENT.log"), b"ok\n").unwrap();
         fs::write(
             output.join("r6/cache/modded/mods.json"),
             br#"{"mods":["fixture"]}"#,
@@ -744,6 +830,7 @@ mod tests {
         fs::create_dir(&store).unwrap();
         let target = publish_artifacts(&output, &store, &identity, &generation).unwrap();
         assert!(!target.join("REDmodLog.txt").exists());
+        assert!(!target.join("r6/logs").exists());
         assert_eq!(
             validate_artifacts(&target, &identity).unwrap().files.len(),
             1

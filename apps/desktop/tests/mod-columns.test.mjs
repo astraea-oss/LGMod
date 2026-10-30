@@ -93,3 +93,8 @@ test("sort preference persists, rejects invalid values and clears when its colum
   assert.equal(normaliseModColumns({sort:{column:"invalid", direction:"desc"}}).sort, null);
   assert.equal(normaliseModColumns({...prefs, visible:["name"]}).sort, null);
 });
+
+test("version sort falls back to download-name labels before unknown versions", () => {
+  const rows = [{id: "a", sourceVersion: "", versionLabel: ""}, {id: "b", sourceVersion: "", versionLabel: "2.0"}, {id: "c", sourceVersion: "1.5", versionLabel: "1.5"}];
+  assert.deepEqual(sortMods(rows, {column: "version", direction: "asc"}).map(row => row.id), ["c", "b", "a"]);
+});

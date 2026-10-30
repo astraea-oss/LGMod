@@ -19,6 +19,19 @@ test("Steam build and folder changes explain re-preparation before launch",()=>{
   assert.deepEqual(legacy,{prepared:true,generationId:'old-plan',state:'prepared',gameBuildId:'20383525'});
 });
 
+test("completed tweak processing with mod errors is a warning, with crash and exit failures taking precedence", () => {
+  const report = {game_started: true, projection_visible: true, cleanup: "unmounted", summary: "Tweak processing completed with errors", frameworks: [{name: "TweakXL", state: "loaded_with_errors", evidence: "Cannot modify item.statModifiers, it's not an array."}], failures: {failures: [], dropped: 0}, graceful_shutdown: true, exit_status: "unknown"};
+  const view = reportView(report);
+  assert.equal(view.tone, "attention");
+  assert.equal(view.title, "TweakXL loaded with errors");
+  assert.equal(view.detail, report.frameworks[0].evidence);
+  assert.match(view.next, /processing completed/i);
+  assert.equal(reportView({...report, crash: {reason: "Access violation"}}).title, "Cyberpunk crashed");
+  assert.equal(reportView({...report, exit_status: "abnormal"}).title, "Game exited abnormally");
+  assert.equal(reportView({...report, graceful_shutdown: false}).title, "Game exit status unconfirmed");
+  assert.equal(reportView({...report, frameworks: [{name: "RedLogger", state: "failed", evidence: "incompatible"}]}).tone, "error");
+});
+
 test("a loaded framework cannot hide an abnormal or unconfirmed game exit", () => {
   const report = {game_started: true, projection_visible: true, frameworks: [], failures: {failures: [], dropped: 0}, cleanup: "unmounted", summary: "Settings retained without publication"};
   assert.equal(reportView({...report, exit_status: "abnormal"}).tone, "error");
