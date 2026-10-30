@@ -327,7 +327,7 @@ fn zip_entries(path: &Path) -> Result<Vec<RawEntry>> {
             .by_index(index)
             .with_context(|| format!("read ZIP entry {index}"))?;
         entries.push(RawEntry {
-            path: file.name().to_owned(),
+            path: file.name().context("decode ZIP entry name")?.into_owned(),
             size: file.size(),
             compressed_size: file.compressed_size(),
             is_directory: file.is_dir(),
@@ -518,10 +518,11 @@ fn extract_zip(
         if entry.is_dir() {
             continue;
         }
+        let name = entry.name().context("decode ZIP entry name")?.into_owned();
         if entry.is_symlink() {
-            bail!("archive contains a link: {}", entry.name());
+            bail!("archive contains a link: {name}");
         }
-        let source_path = normalize_archive_path(entry.name())?;
+        let source_path = normalize_archive_path(&name)?;
         let size = entry.size();
         let Some(destination_path) = mappings.get(&source_path).cloned() else {
             completed = completed.saturating_add(size);

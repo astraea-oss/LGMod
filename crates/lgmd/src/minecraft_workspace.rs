@@ -456,7 +456,13 @@ fn import(
             let valid = if kind == "resourcepacks" {
                 zip.by_name("pack.mcmeta").is_ok()
             } else {
-                zip.file_names().any(|name| name.starts_with("shaders/"))
+                let mut has_shaders = false;
+                for name in zip.file_names() {
+                    has_shaders |= name
+                        .context("decode shader archive entry name")?
+                        .starts_with("shaders/");
+                }
+                has_shaders
             };
             if !valid {
                 bail!("Archive is not a recognized {kind} pack");

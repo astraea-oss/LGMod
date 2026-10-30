@@ -135,8 +135,9 @@ fn inspect_zip<R: Read + Seek>(
     let mut names = std::collections::BTreeSet::new();
     for index in 0..zip.len() {
         let entry = zip.by_index(index)?;
-        if !names.insert(entry.name().to_owned()) {
-            bail!("Duplicate archive entry {}", entry.name());
+        let name = entry.name().context("decode jar entry name")?.into_owned();
+        if !names.insert(name.clone()) {
+            bail!("Duplicate archive entry {name}");
         }
     }
     let manifest = zip_bytes(&mut zip, "META-INF/MANIFEST.MF", METADATA_LIMIT)?
