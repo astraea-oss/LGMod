@@ -19,12 +19,23 @@ pub static LOOKUP_LOCK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_n
 static LAST_LOOKUP: AtomicU64 = AtomicU64::new(0);
 
 pub fn reserve_lookup(now: u64) -> Result<()> {
-    LAST_LOOKUP
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
-            (now.saturating_sub(last) >= 5).then_some(now)
-        })
-        .map_err(|_| anyhow::anyhow!("please wait a few seconds before another Nexus lookup"))?;
-    Ok(())
+    reserve_lookup_on(&LAST_LOOKUP, now)
+}
+
+fn reserve_lookup_on(last_lookup: &AtomicU64, now: u64) -> Result<()> {
+    // Avoid fetch_update's deprecation on newer Rust while retaining MSRV
+    // compatibility and an atomic conditional update.
+    let mut last = last_lookup.load(Ordering::SeqCst);
+    loop {
+        ensure!(
+            now.saturating_sub(last) >= 5,
+            "please wait a few seconds before another Nexus lookup"
+        );
+        match last_lookup.compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Ok(()),
+            Err(current) => last = current,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -353,6 +364,41 @@ pub fn parse(bytes: &[u8], md5: &str) -> Result<Vec<Candidate>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_reservation_preserves_spacing_and_rejects_clock_rollback() {
+        let last = AtomicU64::new(100);
+        for now in [0, 99, 100, 104] {
+            assert!(reserve_lookup_on(&last, now).is_err());
+            assert_eq!(last.load(Ordering::SeqCst), 100);
+        }
+        reserve_lookup_on(&last, 105).unwrap();
+        assert_eq!(last.load(Ordering::SeqCst), 105);
+        assert!(reserve_lookup_on(&last, 109).is_err());
+        reserve_lookup_on(&last, 110).unwrap();
+    }
+
+    #[test]
+    fn concurrent_lookup_reservations_allow_only_one_request_per_slot() {
+        let last = AtomicU64::new(100);
+        let barrier = std::sync::Barrier::new(8);
+        let accepted = std::thread::scope(|scope| {
+            let threads = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        reserve_lookup_on(&last, 105).is_ok()
+                    })
+                })
+                .collect::<Vec<_>>();
+            threads
+                .into_iter()
+                .map(|thread| usize::from(thread.join().unwrap()))
+                .sum::<usize>()
+        });
+        assert_eq!(accepted, 1);
+        assert_eq!(last.load(Ordering::SeqCst), 105);
+    }
 
     #[test]
     fn display_names_and_revoked_choices_survive_reidentification() {
