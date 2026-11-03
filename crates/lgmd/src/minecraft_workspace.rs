@@ -27,6 +27,96 @@ use std::{
 use uuid::Uuid;
 
 static WORKSPACE_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn delete_instance(
+    paths: &AppPaths,
+    database: &Database,
+    request: lgm_proto::daemon::DeleteMinecraftInstanceRequest,
+) -> Result<()> {
+    delete_instance_with(paths, database, request, |directory| {
+        trash::delete(directory).context("Could not move this instance to the system Trash")
+    })
+}
+
+fn delete_instance_with(
+    paths: &AppPaths,
+    database: &Database,
+    request: lgm_proto::daemon::DeleteMinecraftInstanceRequest,
+    move_to_trash: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let _lock = WORKSPACE_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Workspace lock poisoned"))?;
+    let id = lgm_core::game_id::GameId::prism(&request.instance_id)?;
+    if request.instance_id == ".tmp" {
+        bail!("Launcher staging directories cannot be deleted as instances");
+    }
+    let root = if request.instances_directory.is_empty() {
+        prism::default_instances_directory()?
+    } else {
+        PathBuf::from(&request.instances_directory)
+    };
+    if !root.is_absolute() {
+        bail!("Instances folder must be absolute");
+    }
+    let root = root.canonicalize()?;
+    let directory = root.join(&request.instance_id);
+    let metadata = directory.symlink_metadata()?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || directory.canonicalize()? != directory
+        || Path::new(&request.instance_directory) != directory
+    {
+        bail!(
+            "Instance directory changed or is not a direct folder in this library; refresh the list"
+        );
+    }
+    let native = prism::discover(&root)?
+        .instances
+        .into_iter()
+        .find(|i| i.instance_directory == directory);
+    let game_directory = if let Some(instance) = native {
+        instance.game_directory.unwrap_or_else(|| directory.clone())
+    } else {
+        lgm_core::minecraft_discovery::external_profiles(&root)?
+            .into_iter()
+            .find(|i| Path::new(&i.instance_directory) == directory)
+            .map(|i| PathBuf::from(i.game_directory))
+            .context("Instance is no longer recognized; refresh the list")?
+    };
+    // Retain LGMod's stored archives/loadout for restoration from Trash, but
+    // never move a folder while a current or interrupted session still owns it.
+    if let Some((registered_directory, document)) = database.minecraft_workspace(id.as_str())?
+        && Path::new(&registered_directory) == directory
+    {
+        let workspace: Workspace = serde_json::from_str(&document)?;
+        for session in &workspace.sessions {
+            let state = read_session(paths, session)?;
+            if !matches!(state.state.as_str(), "finished" | "failed") {
+                bail!(
+                    "Session {} is {}; finish or recover it before deleting the instance",
+                    state.id,
+                    state.state
+                );
+            }
+        }
+    }
+    if !runtime::java_processes(&game_directory)?.is_empty()
+        || !runtime::java_processes(&directory)?.is_empty()
+    {
+        bail!("This Minecraft instance is running; close it before deleting it");
+    }
+    let reservations = lgmfs::reservation::ReservationStore::open(&paths.reservations_dir)?;
+    let operation = format!("delete-instance-{}", Uuid::new_v4());
+    let token = Uuid::new_v4().to_string();
+    reservations.acquire(&operation, &token, std::slice::from_ref(&directory))?;
+    let result = move_to_trash(&directory);
+    let released = reservations.release(&operation, &token);
+    result?;
+    released
+        .context("Instance moved to Trash, but its deletion reservation could not be released")?;
+    Ok(())
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ManagedMod {
@@ -556,7 +646,7 @@ fn prepare(
         bail!("Resolve missing dependencies, duplicate IDs and invalid metadata before preparing");
     }
     if !override_warnings && inventory.issues.iter().any(|i| i.severity == "warning") {
-        bail!("Review dependency warnings and explicitly allow version warnings before preparing");
+        bail!("Review compatibility warnings and explicitly allow them before preparing");
     }
     if !instance.warnings.is_empty() {
         bail!("Resolve Prism discovery warnings before preparing this instance");
@@ -1149,6 +1239,200 @@ mod tests {
         let database = Database::open(&paths.database).unwrap();
         (temp, paths, database, instances)
     }
+    fn deletion_request(
+        root: &Path,
+        id: &str,
+    ) -> lgm_proto::daemon::DeleteMinecraftInstanceRequest {
+        lgm_proto::daemon::DeleteMinecraftInstanceRequest {
+            instances_directory: root.display().to_string(),
+            instance_id: id.into(),
+            instance_directory: root.join(id).display().to_string(),
+        }
+    }
+
+    #[test]
+    fn instance_deletion_moves_only_the_selected_native_or_external_folder() {
+        let (temp, paths, db, root) = setup();
+        let external = root.join("external");
+        fs::create_dir_all(external.join("saves")).unwrap();
+        fs::write(
+            external.join("minecraftinstance.json"),
+            br#"{"gameTypeID":432,"name":"Identical name","gameVersion":"1.21.1"}"#,
+        )
+        .unwrap();
+        fs::write(external.join("saves/world.dat"), b"external world").unwrap();
+        for id in ["1091500", "external"] {
+            let retained = temp.path().join(format!("trashed-{id}"));
+            delete_instance_with(&paths, &db, deletion_request(&root, id), |directory| {
+                fs::rename(directory, &retained)?;
+                Ok(())
+            })
+            .unwrap();
+            assert!(!root.join(id).exists());
+            let world = if id == "external" {
+                "saves/world.dat"
+            } else {
+                "minecraft/saves/world.dat"
+            };
+            assert!(retained.join(world).is_file());
+            assert!(root.join("other/minecraft/saves/world.dat").is_file());
+            assert!(
+                lgmfs::reservation::ReservationStore::open(&paths.reservations_dir)
+                    .unwrap()
+                    .list()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn instance_deletion_rejects_traversal_stale_paths_links_and_unknown_folders() {
+        let (_temp, paths, db, root) = setup();
+        fs::create_dir(root.join("unknown")).unwrap();
+        fs::create_dir(root.join(".tmp")).unwrap();
+        std::os::unix::fs::symlink(root.join("other"), root.join("alias")).unwrap();
+        let mut stale = deletion_request(&root, "1091500");
+        stale.instance_directory = root.join("other").display().to_string();
+        for request in [
+            stale,
+            deletion_request(&root, "../other"),
+            deletion_request(&root, "/"),
+            deletion_request(&root, "alias"),
+            deletion_request(&root, "unknown"),
+            deletion_request(&root, ".tmp"),
+        ] {
+            assert!(
+                delete_instance_with(&paths, &db, request, |_| panic!(
+                    "invalid target reached Trash"
+                ))
+                .is_err()
+            );
+        }
+        assert!(root.join("1091500/minecraft/saves/world.dat").is_file());
+        assert!(root.join("other/minecraft/saves/world.dat").is_file());
+    }
+
+    #[test]
+    fn instance_deletion_blocks_unresolved_sessions_and_reserved_descendants() {
+        let (_temp, paths, db, root) = setup();
+        let workspace = Workspace {
+            sessions: vec!["interrupted".into()],
+            ..Default::default()
+        };
+        db.save_minecraft_workspace(
+            "prism:1091500",
+            root.join("1091500").to_str().unwrap(),
+            &serde_json::to_string(&workspace).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            delete_instance_with(&paths, &db, deletion_request(&root, "1091500"), |_| panic!(
+                "unresolved session reached Trash"
+            ))
+            .is_err()
+        );
+        let reservations =
+            lgmfs::reservation::ReservationStore::open(&paths.reservations_dir).unwrap();
+        reservations
+            .acquire("held", "token", &[root.join("other/minecraft/mods")])
+            .unwrap();
+        assert!(
+            delete_instance_with(&paths, &db, deletion_request(&root, "other"), |_| panic!(
+                "reserved folder reached Trash"
+            ))
+            .is_err()
+        );
+        reservations.release("held", "token").unwrap();
+        assert!(root.join("other/minecraft/saves/world.dat").is_file());
+    }
+
+    #[test]
+    fn instance_deletion_failure_preserves_files_and_releases_its_reservation() {
+        let (_temp, paths, db, root) = setup();
+        let error = delete_instance_with(&paths, &db, deletion_request(&root, "1091500"), |_| {
+            bail!("Trash is unavailable")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("Trash is unavailable"));
+        assert_eq!(
+            fs::read(root.join("1091500/minecraft/saves/world.dat")).unwrap(),
+            b"unchanged world"
+        );
+        assert!(
+            lgmfs::reservation::ReservationStore::open(&paths.reservations_dir)
+                .unwrap()
+                .list()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn instance_deletion_blocks_a_running_java_process() {
+        let (temp, paths, db, root) = setup();
+        let java = temp.path().join("java");
+        fs::copy("/bin/sleep", &java).unwrap();
+        struct Stop(std::process::Child);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let _child = Stop(
+            Command::new(&java)
+                .arg("60")
+                .current_dir(root.join("1091500/minecraft"))
+                .spawn()
+                .unwrap(),
+        );
+        let error = delete_instance_with(&paths, &db, deletion_request(&root, "1091500"), |_| {
+            panic!("running game reached Trash")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("running"));
+    }
+
+    #[test]
+    fn instance_deletion_moves_fixture_to_system_trash() {
+        if let Some(data) = std::env::var_os("LGM_TEST_INSTANCE_TRASH_ROOT") {
+            let (_temp, paths, db, root) = setup();
+            delete_instance(&paths, &db, deletion_request(&root, "1091500")).unwrap();
+            let trash = PathBuf::from(data).join("Trash");
+            assert!(!root.join("1091500").exists());
+            assert_eq!(
+                fs::read(trash.join("files/1091500/minecraft/saves/world.dat")).unwrap(),
+                b"unchanged world"
+            );
+            assert!(trash.join("info/1091500.trashinfo").is_file());
+            assert!(root.join("other/minecraft/saves/world.dat").is_file());
+            return;
+        }
+        // Isolate Trash environment changes in a child; never mutate the test
+        // runner's environment or use the user's real Trash/instance folders.
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "minecraft_workspace::tests::instance_deletion_moves_fixture_to_system_trash",
+                "--nocapture",
+            ])
+            .env("LGM_TEST_INSTANCE_TRASH_ROOT", &data)
+            .env("XDG_DATA_HOME", &data)
+            .env("HOME", temp.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     fn request(root: &Path, action: &str) -> MinecraftWorkspaceRequest {
         MinecraftWorkspaceRequest {
             game_id: "prism:1091500".into(),
@@ -1209,6 +1493,67 @@ mod tests {
             ),
         });
         (instance, workspace)
+    }
+
+    #[test]
+    fn legacy_forge_metadata_warnings_use_review_gates_and_do_not_hide_server_plugins() {
+        let (_temp, paths, _database, instances) = setup();
+        let folder = instances.join("1091500");
+        fs::write(folder.join("mmc-pack.json"), br#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.12.2"},{"uid":"net.minecraftforge","version":"14.23.0.2491"}]}"#).unwrap();
+        let make_jar = |name: &str, descriptor: &str, data: &[u8]| {
+            let mut zip = zip::ZipWriter::new(
+                fs::File::create(folder.join("minecraft/mods").join(name)).unwrap(),
+            );
+            zip.start_file(descriptor, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(data).unwrap();
+            zip.finish().unwrap();
+        };
+        make_jar(
+            "legacy.jar",
+            "mcmod.info",
+            br#"[{"modid":"legacy","name":"Legacy","version":"1.0"}]"#,
+        );
+        let (instance, mut workspace) = prepared_fixture(&paths, &instances);
+        let report = inventory(&paths, &instance, &workspace).unwrap();
+        assert_eq!(report.jars[0].mods[0].name, "Legacy");
+        assert!(
+            report
+                .issues
+                .iter()
+                .all(|issue| issue.severity == "warning")
+        );
+        assert!(
+            prepare(&paths, &instance, &mut workspace, false)
+                .unwrap_err()
+                .to_string()
+                .contains("Review compatibility warnings")
+        );
+        assert!(prepared_plan(&paths, &instance, &workspace, &report).is_ok());
+        make_jar(
+            "server.jar",
+            "plugin.yml",
+            b"name: ServerPlugin\nmain: example.Server",
+        );
+        assert!(
+            prepare(&paths, &instance, &mut workspace, true)
+                .unwrap_err()
+                .to_string()
+                .contains("Resolve missing dependencies")
+        );
+        workspace.external.insert("server.jar".into(), false);
+        let filtered = inventory(&paths, &instance, &workspace).unwrap();
+        assert!(
+            !filtered
+                .issues
+                .iter()
+                .any(|issue| issue.severity == "blocker")
+        );
+        assert!(folder.join("minecraft/mods/server.jar").is_file());
+        assert_eq!(
+            fs::read(folder.join("minecraft/saves/world.dat")).unwrap(),
+            b"unchanged world"
+        );
     }
 
     #[tokio::test]

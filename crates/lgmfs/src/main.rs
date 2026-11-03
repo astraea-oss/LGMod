@@ -48,6 +48,8 @@ struct Arguments {
     startup_progress: Option<PathBuf>,
     #[arg(long)]
     source_verification_receipt: Option<PathBuf>,
+    #[arg(long)]
+    prepared_verification_receipt: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -163,7 +165,7 @@ fn main() -> Result<()> {
             .context("mountpoint is outside game root")?
     };
     let store_root = arguments.store_root.canonicalize()?;
-    let verified = lgm_core::source_verification::verify(
+    let verified = lgm_core::source_verification::verify_for_launch(
         &generation,
         &store_root,
         arguments.source_verification_receipt.as_ref().map(|path| {
@@ -173,6 +175,7 @@ fn main() -> Result<()> {
                 mount_token: &arguments.mount_token,
             }
         }),
+        arguments.prepared_verification_receipt.as_deref(),
         |completed, total, path| startup.update(Phase::Verifying, completed, total, path),
     )?;
     eprintln!(

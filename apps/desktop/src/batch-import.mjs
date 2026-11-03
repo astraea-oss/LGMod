@@ -31,8 +31,8 @@ export async function importBatch(entries, importOne, onEntry, stopped = () => f
     if (entry.status !== "ready" || !entry.selected) continue;
     onEntry({...entry, status: "importing", message: "Importing…"});
     try {
-      await importOne(entry);
-      onEntry({...entry, status: "imported", selected: false, message: "Imported"});
+      const message = await importOne(entry);
+      onEntry({...entry, status: "imported", selected: false, message: typeof message === "string" && message ? message : "Imported"});
     } catch (error) {
       onEntry({...entry, status: "error", selected: false, message: String(error)});
     }

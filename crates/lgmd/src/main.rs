@@ -213,6 +213,23 @@ impl Lgmd for DaemonService {
         Ok(Response::new(discovered))
     }
 
+    async fn delete_minecraft_instance(
+        &self,
+        request: Request<lgm_proto::daemon::DeleteMinecraftInstanceRequest>,
+    ) -> Result<Response<lgm_proto::daemon::DeleteMinecraftInstanceReply>, Status> {
+        let paths = self.paths.clone();
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || {
+            minecraft_workspace::delete_instance(&paths, &database, request.into_inner())
+        })
+        .await
+        .map_err(|error| Status::internal(format!("Instance deletion task failed: {error}")))?
+        .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
+        Ok(Response::new(
+            lgm_proto::daemon::DeleteMinecraftInstanceReply {},
+        ))
+    }
+
     async fn list_game_sessions(
         &self,
         request: Request<SessionRequest>,
@@ -309,32 +326,53 @@ impl Lgmd for DaemonService {
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
         let paths = self.paths.clone();
         let database = self.database.clone();
-        tokio::task::spawn_blocking(move || {
-            let result = import_archive_inner_with_progress(
-                &paths,
-                &database,
-                integration.game_id(),
-                &PathBuf::from(request.path),
-                &request.expected_sha256,
-                &name,
-                &archive_mappings(request.mappings),
-                &request.update_mod_id,
-                |completed, total, message| {
-                    if database.operation_cancel_requested(&operation_id)? {
-                        bail!("operation cancelled");
-                    }
-                    database.update_operation_progress(&operation_id, completed, total, message)
-                },
-            );
+        tokio::spawn(async move {
+            let import_paths = paths.clone();
+            let import_database = database.clone();
+            let import_id = operation_id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                import_archive_inner_with_progress(
+                    &import_paths,
+                    &import_database,
+                    integration.game_id(),
+                    &PathBuf::from(request.path),
+                    &request.expected_sha256,
+                    &name,
+                    &archive_mappings(request.mappings),
+                    &request.update_mod_id,
+                    |completed, total, message| {
+                        if import_database.operation_cancel_requested(&import_id)? {
+                            bail!("operation cancelled");
+                        }
+                        import_database
+                            .update_operation_progress(&import_id, completed, total, message)
+                    },
+                )
+            })
+            .await;
             match result {
-                Ok(imported) => {
-                    let _ = database.finish_operation(&operation_id, &imported.id);
+                Ok(Ok(imported)) => {
+                    if let Err(error) = source_operation::complete_import(
+                        paths,
+                        database.clone(),
+                        &operation_id,
+                        imported,
+                    )
+                    .await
+                    {
+                        let _ = database.fail_operation(&operation_id, &error.to_string(), false);
+                    }
                 }
-                Err(error) => {
+                failure => {
+                    let error = match failure {
+                        Ok(Err(error)) => error.to_string(),
+                        Err(error) => format!("archive import task failed: {error}"),
+                        Ok(Ok(_)) => unreachable!(),
+                    };
                     let cancelled = database
                         .operation_cancel_requested(&operation_id)
                         .unwrap_or(false);
-                    let _ = database.fail_operation(&operation_id, &error.to_string(), cancelled);
+                    let _ = database.fail_operation(&operation_id, &error, cancelled);
                 }
             }
         });
@@ -1528,6 +1566,12 @@ fn activate_inner(
         bail!(error);
     }
     let mut worker_command = ProcessCommand::new(&worker);
+    worker_command.arg("--prepared-verification-receipt").arg(
+        paths
+            .generations_dir
+            .join(&generation.id)
+            .join("verified-sources.json"),
+    );
     if gameplay {
         let policy_path = session_root.join("policy.json");
         worker_command
@@ -2292,7 +2336,14 @@ fn verify_generation_against(
     discovered: &lgm_core::steam::GameInstallation,
 ) -> Result<(u32, Vec<String>)> {
     let generation = verify_generation_binding(paths, database, generation_id, app_id, discovered)?;
-    generation.verify_sources_beneath(&paths.store_dir)?;
+    lgm_core::source_verification::verify_prepared(
+        &generation,
+        &paths.store_dir,
+        &paths
+            .generations_dir
+            .join(&generation.id)
+            .join("verified-sources.json"),
+    )?;
     Ok((
         generation.entries.len() as u32,
         vec![
@@ -2458,7 +2509,10 @@ fn prepare_inner_with_progress(
     };
 
     let generation_id = Uuid::new_v4().to_string();
-    let mut generation = ProjectionGeneration::resolve(
+    let directory = paths.generations_dir.join(&generation_id);
+    fs::create_dir(&directory)?;
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+    let mut generation = ProjectionGeneration::resolve_prepared(
         generation_id.clone(),
         app_id.to_owned(),
         input.game.build_id.clone(),
@@ -2467,6 +2521,8 @@ fn prepare_inner_with_progress(
         stored_baseline.identity_hash.clone(),
         input.candidates,
         &input.choices,
+        &paths.store_dir,
+        &directory.join("verified-sources.json"),
     )?;
     if !requested_order.is_empty() {
         generation.redmod_order = requested_order.to_vec();
@@ -2493,9 +2549,6 @@ fn prepare_inner_with_progress(
         }
     }
     integration.load_order(&generation)?;
-    let directory = paths.generations_dir.join(&generation_id);
-    fs::create_dir(&directory)?;
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
     let manifest_path = directory.join("manifest.json");
     let manifest_hash = generation.write_atomic(&manifest_path)?;
     database.register_generation(&generation, &manifest_hash, &manifest_path)?;
@@ -4139,6 +4192,154 @@ mod tests {
         );
         assert_eq!(fs::read(game.join("original.bin")).unwrap(), b"original");
         assert!(!game.join("archive").exists());
+    }
+
+    #[test]
+    fn prepare_saves_evidence_launch_reuses_it_and_explicit_verification_rehashes() {
+        let (temp, paths, database, game, _) = recovery_fixture();
+        let archive = temp.path().join("fixture.zip");
+        let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+        zip.start_file(
+            "archive/pc/mod/fixture.archive",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"payload").unwrap();
+        zip.finish().unwrap();
+        let preview = lgm_core::archive::preview_archive(&archive).unwrap();
+        import_archive_inner(&paths, &database, &archive, &preview.sha256, "Fixture").unwrap();
+        let prepared = prepare_inner(&paths, &database, "steam:1091500").unwrap();
+        let stored = database
+            .generation(&prepared.generation_id)
+            .unwrap()
+            .unwrap();
+        let generation = lgm_core::projection::ProjectionGeneration::read_verified(
+            Path::new(&stored.manifest_path),
+            &stored.manifest_hash,
+        )
+        .unwrap();
+        let evidence = paths
+            .generations_dir
+            .join(&prepared.generation_id)
+            .join("verified-sources.json");
+        assert!(evidence.is_file());
+        let stats = lgm_core::source_verification::verify_for_launch(
+            &generation,
+            &paths.store_dir,
+            None,
+            Some(&evidence),
+            |_, _, _| panic!("Prepare → Play must not rehash unchanged payload"),
+        )
+        .unwrap();
+        assert_eq!(stats.hashed_bytes, 0);
+        assert_eq!(stats.reused_files, 1);
+        // Explicit verification must still detect content edits even with a
+        // prepared receipt, and must not publish updated evidence on failure.
+        let before = fs::read(&evidence).unwrap();
+        fs::write(&generation.entries[0].source, b"changed").unwrap();
+        assert!(
+            lgm_core::source_verification::verify_prepared(
+                &generation,
+                &paths.store_dir,
+                &evidence
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&evidence).unwrap(), before);
+        assert_eq!(fs::read(game.join("original.bin")).unwrap(), b"original");
+    }
+
+    #[tokio::test]
+    async fn start_import_finishes_with_the_saved_nexus_identity_and_result_id() {
+        let (temp, paths, database, _, _) = recovery_fixture();
+        let archive = temp.path().join("fixture.zip");
+        let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+        zip.start_file(
+            "archive/pc/mod/fixture.archive",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"payload").unwrap();
+        zip.finish().unwrap();
+        let preview = lgm_core::archive::preview_archive(&archive).unwrap();
+        let imported =
+            import_archive_inner(&paths, &database, &archive, &preview.sha256, "Fixture").unwrap();
+        database
+            .save_nexus_source(
+                &imported.id,
+                &imported.version_id,
+                &imported.archive_hash,
+                &nexus::Source {
+                    md5: "a".repeat(32),
+                    checked_at: 1,
+                    selected_file_id: 42,
+                    candidates: vec![nexus::Candidate {
+                        game_domain: "cyberpunk2077".into(),
+                        mod_id: 7780,
+                        file_id: 42,
+                        mod_name: "Fixture".into(),
+                        file_name: "fixture.zip".into(),
+                        version: "2".into(),
+                        category: None,
+                    }],
+                },
+            )
+            .unwrap();
+        // No retained archive means the full RPC must reuse the saved identity
+        // rather than hashing it or accessing the network.
+        fs::remove_file(
+            paths
+                .archives_dir
+                .join(format!("{}.zip", imported.archive_hash)),
+        )
+        .unwrap();
+        let service = DaemonService {
+            paths: Arc::new(paths),
+            database: Arc::new(database),
+            started_unix_seconds: 0,
+        };
+        let operation = service
+            .start_import(Request::new(ImportArchiveRequest {
+                path: archive.display().to_string(),
+                expected_sha256: preview.sha256,
+                name: "Fixture".into(),
+                game_app_id: "steam:1091500".into(),
+                update_mod_id: imported.id.clone(),
+                mappings: vec![],
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let result = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let result = service
+                    .database
+                    .get_operation(&operation.id)
+                    .unwrap()
+                    .unwrap();
+                if !["queued", "running"].contains(&result.state.as_str()) {
+                    break result;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.state, "succeeded");
+        assert_eq!(result.result_id.as_deref(), Some(imported.id.as_str()));
+        assert!(result.message.contains("Import complete"));
+        assert!(result.message.contains("1 recognised"));
+        assert_eq!(
+            service
+                .database
+                .get_mod(&imported.id)
+                .unwrap()
+                .unwrap()
+                .nexus
+                .unwrap()
+                .selected_file_id,
+            42
+        );
     }
 
     #[tokio::test]

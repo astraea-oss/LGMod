@@ -1149,6 +1149,21 @@ impl Database {
         Ok(())
     }
 
+    /// Import has committed before its optional Nexus stage. Cancellation of
+    /// that stage still reports the saved import and its result ID correctly.
+    pub fn finish_import_operation(&self, id: &str, mod_id: &str, message: &str) -> Result<()> {
+        let changed = self.lock()?.execute(
+            "UPDATE operations SET state = 'succeeded', completed_units = total_units,
+                message = ?3, result_id = ?2, updated_at = ?4 WHERE id = ?1
+                AND kind = 'import' AND state IN ('queued', 'running')",
+            params![id, mod_id, message, unix_seconds()?],
+        )?;
+        if changed != 1 {
+            bail!("import operation is no longer active");
+        }
+        Ok(())
+    }
+
     pub fn fail_operation(&self, id: &str, error: &str, cancelled: bool) -> Result<()> {
         self.lock()?.execute(
             "UPDATE operations SET state = ?2, message = ?3, error = ?3, updated_at = ?4

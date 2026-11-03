@@ -1,5 +1,5 @@
 {
-  "version": 19,
+  "version": 20,
   "package": "lgmod.daemon.v1",
   "services": [
     "Lgmd"
@@ -329,6 +329,24 @@
         "repeated": false
       }
     },
+    "DeleteMinecraftInstanceRequest": {
+      "1": {
+        "name": "instances_directory",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "instance_id",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "instance_directory",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "DeleteMinecraftInstanceReply": {},
     "ListPrismInstancesReply": {
       "1": {
         "name": "instances_directory",
@@ -1640,6 +1658,12 @@
     "ListPrismInstances": {
       "input": "ListPrismInstancesRequest",
       "output": "ListPrismInstancesReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "DeleteMinecraftInstance": {
+      "input": "DeleteMinecraftInstanceRequest",
+      "output": "DeleteMinecraftInstanceReply",
       "clientStream": false,
       "serverStream": false
     },

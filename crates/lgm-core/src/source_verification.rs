@@ -1,6 +1,7 @@
-//! Reuse payload verification only within one launch, including its REDmod
-//! handover. A new launch starts without a receipt. Changed metadata, sources,
-//! digests or game bindings require fresh hashing; receipts never waive checks.
+//! Reuse verified payloads while filesystem identity and timestamps are unchanged.
+//! Prepared evidence is bound to one generation, boot, store and game binding;
+//! session evidence additionally supports REDmod handover. Invalid evidence falls
+//! back to hashing. Explicit verification always hashes all selected bytes.
 use crate::projection::ProjectionGeneration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -54,7 +55,7 @@ struct VerifiedSource {
     stamp: Stamp,
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Binding {
     session_id: String,
@@ -124,10 +125,78 @@ fn open_source(store_root: &Path, source: &Path, size: u64) -> Result<(File, Sta
     Ok((file, Stamp::of(&metadata)))
 }
 
+fn binding_for(
+    generation: &ProjectionGeneration,
+    store_root: &Path,
+    session_id: &str,
+    mount_token: &str,
+) -> Option<Binding> {
+    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    if boot_id.trim().is_empty() {
+        return None;
+    }
+    Some(Binding {
+        session_id: session_id.into(),
+        mount_token: mount_token.into(),
+        boot_id,
+        store_root: store_root.to_path_buf(),
+        game_id: generation.game_app_id.clone(),
+        game_build: generation.game_build_id.clone(),
+        baseline: generation.baseline_identity_sha256.clone(),
+        base_root: generation.base_root.clone(),
+    })
+}
+
+fn prepared_identity(generation: &ProjectionGeneration) -> String {
+    format!("prepared:{}", generation.id)
+}
+
+/// Force a complete verification and publish evidence for this prepared plan.
+pub fn verify_prepared(
+    generation: &ProjectionGeneration,
+    store_root: &Path,
+    receipt: &Path,
+) -> Result<VerificationStats> {
+    verify_inner(
+        generation,
+        store_root,
+        Some(SessionReceipt {
+            path: receipt,
+            session_id: &prepared_identity(generation),
+            mount_token: "prepared-v1",
+        }),
+        None,
+        true,
+        |_, _, _| Ok(()),
+    )
+}
+
+/// Launch may reuse prepared evidence as well as its own REDmod session receipt.
+pub fn verify_for_launch(
+    generation: &ProjectionGeneration,
+    store_root: &Path,
+    session: Option<SessionReceipt<'_>>,
+    prepared: Option<&Path>,
+    progress: impl FnMut(u64, u64, &str) -> Result<()>,
+) -> Result<VerificationStats> {
+    verify_inner(generation, store_root, session, prepared, false, progress)
+}
+
 pub fn verify(
     generation: &ProjectionGeneration,
     store_root: &Path,
     session: Option<SessionReceipt<'_>>,
+    progress: impl FnMut(u64, u64, &str) -> Result<()>,
+) -> Result<VerificationStats> {
+    verify_inner(generation, store_root, session, None, false, progress)
+}
+
+fn verify_inner(
+    generation: &ProjectionGeneration,
+    store_root: &Path,
+    session: Option<SessionReceipt<'_>>,
+    prepared: Option<&Path>,
+    force: bool,
     mut progress: impl FnMut(u64, u64, &str) -> Result<()>,
 ) -> Result<VerificationStats> {
     generation.validate()?;
@@ -139,28 +208,40 @@ pub fn verify(
         if session.session_id.is_empty() || session.mount_token.is_empty() {
             bail!("source verification requires a launch identity");
         }
-        // No reuse across a reboot or when boot identity cannot be read.
-        fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .ok()
-            .filter(|boot| !boot.trim().is_empty())
-            .map(|boot_id| Binding {
-                session_id: session.session_id.into(),
-                mount_token: session.mount_token.into(),
-                boot_id,
-                store_root: store_root.clone(),
-                game_id: generation.game_app_id.clone(),
-                game_build: generation.game_build_id.clone(),
-                baseline: generation.baseline_identity_sha256.clone(),
-                base_root: generation.base_root.clone(),
-            })
+        binding_for(
+            generation,
+            &store_root,
+            session.session_id,
+            session.mount_token,
+        )
     } else {
         None
     };
-    let previous = session
-        .as_ref()
-        .and_then(|session| read_receipt(session.path));
+    let prepared_binding = binding_for(
+        generation,
+        &store_root,
+        &prepared_identity(generation),
+        "prepared-v1",
+    );
+    let previous = if force {
+        None
+    } else {
+        session
+            .as_ref()
+            .and_then(|session| read_receipt(session.path))
+            .filter(|receipt| receipt.version == 1 && Some(&receipt.binding) == binding.as_ref())
+            .or_else(|| {
+                prepared
+                    .and_then(|path| {
+                        crate::worker::check_directory(path.parent()?).ok()?;
+                        read_receipt(path)
+                    })
+                    .filter(|receipt| {
+                        receipt.version == 1 && Some(&receipt.binding) == prepared_binding.as_ref()
+                    })
+            })
+    };
     let cached = previous
-        .filter(|receipt| receipt.version == 1 && Some(&receipt.binding) == binding.as_ref())
         .map(|receipt| {
             receipt
                 .sources
@@ -251,6 +332,22 @@ pub fn verify(
     if total > 0 {
         progress(stats.hashed_bytes, total, "")?;
     }
+    if let (Some(path), Some(binding)) = (prepared, prepared_binding) {
+        // A missing/read-only cache must never stop a correctly verified launch.
+        if path
+            .parent()
+            .is_some_and(|parent| crate::worker::check_directory(parent).is_ok())
+        {
+            let _ = crate::session_report::write_atomic(
+                path,
+                &Receipt {
+                    version: 1,
+                    binding,
+                    sources: sources.clone(),
+                },
+            );
+        }
+    }
     if let (Some(session), Some(binding)) = (session, binding) {
         crate::session_report::write_atomic(
             session.path,
@@ -336,6 +433,164 @@ mod tests {
         fn total(&self) -> u64 {
             self.generation.entries.iter().map(|e| e.size).sum()
         }
+    }
+
+    #[test]
+    fn preparation_evidence_is_reused_across_launches_and_force_verify_still_hashes() {
+        let fixture = Fixture::new();
+        let prepared = fixture.receipt.with_file_name("prepared.json");
+        assert_eq!(
+            verify_prepared(&fixture.generation, &fixture.store, &prepared)
+                .unwrap()
+                .hashed_bytes,
+            fixture.total()
+        );
+        let launch = |session_id: &str| {
+            verify_for_launch(
+                &fixture.generation,
+                &fixture.store,
+                Some(SessionReceipt {
+                    path: &fixture.receipt,
+                    session_id,
+                    mount_token: "token",
+                }),
+                Some(&prepared),
+                |_, _, _| panic!("unchanged prepared payload must not show a hashing phase"),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            launch("launch-one"),
+            VerificationStats {
+                hashed_bytes: 0,
+                reused_files: 2
+            }
+        );
+        assert_eq!(
+            launch("launch-two"),
+            VerificationStats {
+                hashed_bytes: 0,
+                reused_files: 2
+            }
+        );
+        assert_eq!(
+            verify_prepared(&fixture.generation, &fixture.store, &prepared)
+                .unwrap()
+                .hashed_bytes,
+            fixture.total()
+        );
+        assert_eq!(
+            verify(&fixture.generation, &fixture.store, None, |_, _, _| Ok(()))
+                .unwrap()
+                .hashed_bytes,
+            fixture.total()
+        );
+        let receipt: Receipt =
+            serde_json::from_slice(&fs::read(&fixture.receipt).unwrap()).unwrap();
+        assert_eq!(
+            receipt.binding.session_id, "launch-two",
+            "handover retains launch-specific evidence"
+        );
+    }
+
+    #[test]
+    fn changed_prepared_files_are_rehashed_and_evidence_is_refreshed_only_on_success() {
+        let fixture = Fixture::new();
+        let prepared = fixture.receipt.with_file_name("prepared.json");
+        verify_prepared(&fixture.generation, &fixture.store, &prepared).unwrap();
+        let source = &fixture.generation.entries[1].source;
+        let replacement = fixture.store.join("replacement");
+        fs::copy(source, &replacement).unwrap();
+        fs::rename(&replacement, source).unwrap();
+        let check = || {
+            verify_for_launch(
+                &fixture.generation,
+                &fixture.store,
+                None,
+                Some(&prepared),
+                |_, _, _| Ok(()),
+            )
+        };
+        assert_eq!(
+            check().unwrap(),
+            VerificationStats {
+                hashed_bytes: 8,
+                reused_files: 1
+            }
+        );
+        assert_eq!(
+            check().unwrap(),
+            VerificationStats {
+                hashed_bytes: 0,
+                reused_files: 2
+            }
+        );
+        let evidence = fs::read(&prepared).unwrap();
+        let modified = source.metadata().unwrap().modified().unwrap();
+        fs::write(source, b"tampered").unwrap();
+        File::open(source)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        assert!(check().unwrap_err().to_string().contains("hash changed"));
+        assert_eq!(fs::read(&prepared).unwrap(), evidence);
+        fs::remove_file(source).unwrap();
+        assert!(
+            check().is_err(),
+            "missing files must fail even with cached evidence"
+        );
+        symlink(&fixture.generation.entries[0].source, source).unwrap();
+        assert!(check().unwrap_err().to_string().contains("symlink"));
+    }
+
+    #[test]
+    fn missing_invalid_or_foreign_prepared_evidence_falls_back_to_full_hashing() {
+        let fixture = Fixture::new();
+        let prepared = fixture.receipt.with_file_name("prepared.json");
+        let check = || {
+            verify_for_launch(
+                &fixture.generation,
+                &fixture.store,
+                None,
+                Some(&prepared),
+                |_, _, _| Ok(()),
+            )
+            .unwrap()
+        };
+        assert_eq!(check().hashed_bytes, fixture.total());
+        let evidence = fs::read(&prepared).unwrap();
+        for field in [
+            "session_id",
+            "mount_token",
+            "boot_id",
+            "store_root",
+            "game_id",
+            "game_build",
+            "baseline",
+            "base_root",
+        ] {
+            let mut value: serde_json::Value = serde_json::from_slice(&evidence).unwrap();
+            value["binding"][field] = "different".into();
+            fs::write(&prepared, serde_json::to_vec(&value).unwrap()).unwrap();
+            assert_eq!(check().hashed_bytes, fixture.total(), "{field}");
+        }
+        fs::write(&prepared, b"interrupted write").unwrap();
+        assert_eq!(check().hashed_bytes, fixture.total());
+        fs::set_permissions(&prepared, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(check().hashed_bytes, fixture.total());
+        // A read-only/unusable cache location does not prevent verified launch.
+        assert_eq!(
+            verify_for_launch(
+                &fixture.generation,
+                &fixture.store,
+                None,
+                Some(&fixture.store.join("missing/cache.json")),
+                |_, _, _| Ok(())
+            )
+            .unwrap()
+            .hashed_bytes,
+            fixture.total()
+        );
     }
 
     #[test]

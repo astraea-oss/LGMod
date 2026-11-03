@@ -15,6 +15,7 @@ export function UpdateTargetPicker({matches, value, loading, disabled, onChange}
   if (!matches.length) return null;
   return <fieldset className="update-targets" disabled={disabled}>
     <legend>Is this a newer version of an installed mod?</legend>
+    <p className="muted">Suggested from the download name and file paths. Nexus confirms the archive after import.</p>
     {matches.slice(0, 3).map(match => <label key={match.modId} className={`update-target ${value === match.modId ? "selected" : ""}`}>
       <input type="radio" name={name} checked={value === match.modId} onChange={() => onChange(match.modId)} />
       <span>

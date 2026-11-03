@@ -274,6 +274,38 @@ async fn minecraft_library(
 }
 
 #[tauri::command]
+async fn delete_minecraft_instance(
+    instances_directory: String,
+    instance_id: String,
+    instance_directory: String,
+) -> Result<(), String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let ping = client
+        .ping(PingRequest {
+            client_api_version: API_VERSION,
+            client_name: "lgmod-desktop-minecraft".into(),
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    if !ping.compatible {
+        return Err(format!(
+            "Instance deletion needs API {API_VERSION}; restart the updated idle service and app together."
+        ));
+    }
+    client
+        .delete_minecraft_instance(lgm_proto::daemon::DeleteMinecraftInstanceRequest {
+            instances_directory,
+            instance_id,
+            instance_directory,
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?;
+    Ok(())
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn minecraft_workspace(
     game_id: GameId,
@@ -1863,6 +1895,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             library_snapshot,
             minecraft_library,
+            delete_minecraft_instance,
             minecraft_workspace,
             open_minecraft_modrinth_page,
             game_art,

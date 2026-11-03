@@ -1,11 +1,12 @@
-import {useEffect,useId,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
+import {useEffect,useId,useLayoutEffect,useRef,useState,type ReactNode,type RefObject} from 'react';
 import {createPortal} from 'react-dom';
 
 // Keep table menus outside the horizontal scroll area so edge rows and columns
 // can use them without clipping or moving the table underneath the pointer.
-export function InstanceTableMenu({label,icon,children,columns=false}:{label:string;icon:ReactNode;children:ReactNode;columns?:boolean}) {
+export function InstanceTableMenu({label,icon,children,columns=false,buttonRef}:{label:string;icon:ReactNode;children:ReactNode;columns?:boolean;buttonRef?:RefObject<HTMLButtonElement|null>}) {
   const [open,setOpen]=useState(false),[position,setPosition]=useState({left:0,top:0});
-  const anchor=useRef<HTMLButtonElement>(null),popup=useRef<HTMLDivElement>(null);
+  const localAnchor=useRef<HTMLButtonElement>(null),popup=useRef<HTMLDivElement>(null);
+  const anchor=buttonRef??localAnchor;
   const id=useId();
   useLayoutEffect(()=>{
     if(!open)return;

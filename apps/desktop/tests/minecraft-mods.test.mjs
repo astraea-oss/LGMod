@@ -56,3 +56,10 @@ test('both mod screens use the same table component and Minecraft uses atomic bu
  assert(!minecraft.includes('mc-installed-mods'));assert(!minecraft.includes('className="mc-configurations"'));
  assert(minecraft.includes("action('enable_all',{enabled:enabledCount!==allRows.length})"));
 });
+test('legacy metadata keeps review warnings visible and does not present synthetic hook keys as mod IDs',()=>{
+ const snapshot={inventory:{jars:[{path:'/old/opti.jar',filename:'opti.jar',enabled:true,issues:[],mods:[{id:'legacy_tweaker.example.Tweak',name:'OptiFine',version:'HD_U_C5',loader:'forge',dependencies:[],legacyForge:{kind:'tweaker',warnings:['Runtime compatibility requires review']}}]},{path:'/old/plain.jar',filename:'plain.jar',enabled:true,issues:[],mods:[{id:'plain',name:'Plain',version:'unresolved',loader:'forge',dependencies:[],legacyForge:{kind:'metadata_only',warnings:['No verified entry point']}}]}]}};
+ const rows=minecraftModRows(snapshot);
+ assert.equal(rows[0].name,'OptiFine');assert.equal(rows[0].type,'Forge tweaker');assert.equal(rows[0].modId,'');assert.deepEqual(rows[0].issues,['Runtime compatibility requires review']);
+ assert.equal(rows[1].modId,'plain');assert.equal(rows[1].version,'');assert.equal(rows[1].type,'Forge');
+ assert.deepEqual(snapshot.inventory.jars[0].issues,[],'presentation must not mutate retained diagnostics');
+});

@@ -1,16 +1,27 @@
 # Local usability features
 
-Launch payload verification runs in the worker with byte progress. The daemon
-still validates the prepared manifest, registry, baseline and Steam identity
-before starting it; explicit **Verify plan** still hashes all selected files.
-REDmod launches keep a private `verified-sources.json` receipt in that session.
-The completion check and gameplay worker reuse SHA-256 results only when the
-source path, expected digest, size, device/inode and nanosecond mtime/ctime still
-match. New REDmod output is hashed separately. Receipts are bound to the launch
-ID/token, boot, store and game/baseline identity; a missing, invalid or mismatched
-receipt falls back to hashing. Source confinement/symlink checks always run.
-Each new launch verifies its inputs afresh. A handover with only unchanged files
-does not restart the verification progress bar.
+Prepare hashes each selected mod payload once and saves private verification
+evidence alongside the prepared generation. Play reuses that evidence while
+source path, expected SHA-256, size, device/inode and nanosecond mtime/ctime still
+match. Changed files are rehashed; unchanged files do not restart the hashing
+progress bar. Successful launch verification refreshes the evidence for later
+launches of that plan. The evidence is bound to the generation ID, boot, store,
+game build, baseline and installation path. Rebooting or missing, malformed,
+foreign or insecure evidence falls back to hashing, without requiring re-prepare.
+This is a local filesystem metadata cache, not protection against a privileged
+process forging the files and evidence together.
+
+The daemon still validates the prepared manifest, registry, baseline and Steam
+identity before starting the worker; path confinement, symlink, regular-file and
+size checks always run. Explicit **Verify plan** bypasses cached results, hashes
+all selected files, and refreshes the evidence only after success. It does not
+rehash the whole base game. Older prepared plans without evidence are verified
+normally on first launch and then gain evidence automatically.
+
+REDmod launches also keep a private session-bound `verified-sources.json` receipt.
+The completion check and gameplay worker reuse verified input files during the
+handover; new REDmod output is hashed separately. Session receipts remain bound
+to the launch ID/token in addition to boot, store and game/baseline identity.
 
 Steam discovery now invalidates prepared plans whose frozen baseline has a
 different Steam build ID or installation path. Status also detects this mismatch

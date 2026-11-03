@@ -46,3 +46,13 @@ test("stop waits for the current item, never submits the next, and failures are 
 test("oversized batches are rejected before reading any archives", async () => {
   await assert.rejects(previewBatch(Array(101).fill("mod.zip"), [], async () => {throw new Error("must not read");}, () => {}), /100/);
 });
+
+test("successful imports retain Nexus results, including retry notices", async () => {
+  const entries = await previewBatch(["one.zip", "two.zip"], [], async path => preview(path), () => {});
+  const messages = ["Import complete. Nexus identification complete: 1 recognised", "Import complete. Nexus identification was not completed: offline. Retry with Identify Nexus sources."];
+  const results = [];
+  let index = 0;
+  await importBatch(entries, async () => messages[index++], entry => {if (entry.status === "imported") results.push(entry);});
+  assert.deepEqual(results.map(entry => entry.message), messages);
+  assert.ok(results.every(entry => !entry.selected));
+});

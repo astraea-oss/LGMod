@@ -65,6 +65,35 @@ impl ProjectionGeneration {
         Ok(generation)
     }
 
+    /// Resolve and hash once, retaining evidence that launch can reuse.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_prepared(
+        id: String,
+        game_app_id: String,
+        game_build_id: String,
+        base_root: PathBuf,
+        baseline_id: String,
+        baseline_identity_sha256: String,
+        candidates: Vec<ModCandidate>,
+        choices: &HashMap<String, String>,
+        store_root: &Path,
+        receipt: &Path,
+    ) -> Result<Self> {
+        let generation = Self::resolve_inner(
+            id,
+            game_app_id,
+            game_build_id,
+            base_root,
+            baseline_id,
+            baseline_identity_sha256,
+            candidates,
+            choices,
+            false,
+        )?;
+        crate::source_verification::verify_prepared(&generation, store_root, receipt)?;
+        Ok(generation)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn resolve(
         id: String,
@@ -75,6 +104,31 @@ impl ProjectionGeneration {
         baseline_identity_sha256: String,
         candidates: Vec<ModCandidate>,
         choices: &HashMap<String, String>,
+    ) -> Result<Self> {
+        Self::resolve_inner(
+            id,
+            game_app_id,
+            game_build_id,
+            base_root,
+            baseline_id,
+            baseline_identity_sha256,
+            candidates,
+            choices,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_inner(
+        id: String,
+        game_app_id: String,
+        game_build_id: String,
+        base_root: PathBuf,
+        baseline_id: String,
+        baseline_identity_sha256: String,
+        candidates: Vec<ModCandidate>,
+        choices: &HashMap<String, String>,
+        hash_sources: bool,
     ) -> Result<Self> {
         let mut grouped: BTreeMap<String, Vec<ModCandidate>> = BTreeMap::new();
         for candidate in candidates {
@@ -100,7 +154,7 @@ impl ProjectionGeneration {
                     selected.source.display()
                 );
             }
-            if hash_file(&selected.source)? != selected.content_hash {
+            if hash_sources && hash_file(&selected.source)? != selected.content_hash {
                 bail!(
                     "stored mod file hash changed: {}",
                     selected.source.display()

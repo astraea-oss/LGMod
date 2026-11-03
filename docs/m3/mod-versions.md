@@ -32,6 +32,15 @@ older version of the chosen mod switches back to it.
 
 `lgm import <archive> --update <mod-id>` does the same from the CLI.
 
+After the import is saved, LGMod automatically looks up that archive's hash on
+Nexus. This confirms its exact file/version separately from the offline update
+suggestion. Saved identities for the same archive are reused; a new version never
+inherits the old version's file ID. A unique match is selected automatically;
+ambiguous matches offer **Review source choices**. Offline lookup failures keep
+the import successful and explain how to retry with **Identify Nexus sources**.
+Batch imports retain this result for each archive.
+
+
 ## Switching, deleting and merging
 
 - **Versions** in mod details lists every archive, newest first, with the version

@@ -1,5 +1,5 @@
 import type {ModColumn,ColumnId,ColumnPreferences,ModSort} from './mod-columns.mjs';
-export type MinecraftMod={bundled?:boolean;id:string;name:string;version:string;loader:string;dependencies:{id:string;range:unknown;kind:string}[]};
+export type MinecraftMod={legacyForge?:{kind:string;warnings:string[]};bundled?:boolean;id:string;name:string;version:string;loader:string;dependencies:{id:string;range:unknown;kind:string}[]};
 export type ModrinthVersion={projectId:string;versionId:string;projectTitle:string|null;name:string;versionNumber:string;versionType:string;datePublished:string;gameVersions:string[];loaders:string[];fileName:string;metadataWarning:string|null};
 export type ModrinthSource={sha256:string;sha512:string;checkedAt:number;attemptedAt:number;version:ModrinthVersion|null;error:string|null};
 export type MinecraftModRow={id:string;name:string;filename:string;version:string;type:string;source:string;owner:string;sourceStatus:string;modrinth:ModrinthSource|null;modId:string;enabled:boolean;kind:string;managed:boolean;mods:MinecraftMod[];issues:string[]};

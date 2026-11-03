@@ -908,6 +908,7 @@ function App() {
         }
         window.localStorage.removeItem(pendingOperationKey);
         if (current.state !== "succeeded") throw new Error(current.error || current.message || `Import ${current.state}`);
+        return current.message;
         } catch (error) {
           // Do not submit another import when the current operation's outcome
           // is unknown, or keep cascading after a daemon failure.
@@ -1520,10 +1521,10 @@ function App() {
           <button className="button small primary" onClick={() => void chooseArchive()} disabled={!healthy || inspecting || busyAction !== null || session.present}><PlusIcon />{inspecting ? "Inspecting…" : "Add mod"}</button>
         </>}
       </nav>}
-      {integrated && operation && ["identify_sources", "check_nexus_updates"].includes(operation.kind) && <section className="card source-operation" aria-label="Nexus operation" aria-live="polite">
-        <div className="card-head"><strong>{operation.kind === "check_nexus_updates" ? "Check Nexus updates" : "Identify Nexus sources"}</strong><span className="spacer" />{operation.state === "queued" || operation.state === "running" ? <button className="button small" disabled={operation.cancelRequested} onClick={() => void cancelCurrentOperation()}>{operation.cancelRequested ? "Cancelling…" : "Cancel"}</button> : <button className="button small ghost" aria-label="Dismiss Nexus result" onClick={() => setOperation(null)}><CloseIcon /></button>}</div>
+      {integrated && operation && (["identify_sources", "check_nexus_updates"].includes(operation.kind) || (operation.kind === "import" && operation.state === "succeeded")) && <section className="card source-operation" aria-label="Nexus operation" aria-live="polite">
+        <div className="card-head"><strong>{operation.kind === "import" ? "Import mod" : operation.kind === "check_nexus_updates" ? "Check Nexus updates" : "Identify Nexus sources"}</strong><span className="spacer" />{operation.state === "queued" || operation.state === "running" ? <button className="button small" disabled={operation.cancelRequested} onClick={() => void cancelCurrentOperation()}>{operation.cancelRequested ? "Cancelling…" : "Cancel"}</button> : <button className="button small ghost" aria-label="Dismiss Nexus result" onClick={() => setOperation(null)}><CloseIcon /></button>}</div>
         <p className={operation.state === "failed" ? "warn-text" : "muted"}>{operation.message}</p>
-        {operation.kind === "identify_sources" && operation.state !== "queued" && operation.state !== "running" && <div className="source-review-actions">
+        {["identify_sources", "import"].includes(operation.kind) && operation.state !== "queued" && operation.state !== "running" && <div className="source-review-actions">
           {sourceReviewsError ? <><span className="warn-text" role="alert">Couldn’t load source choices: {sourceReviewsError}</span><button className="button small" onClick={() => setSourceReviewsRefresh(value => value + 1)}>Retry source choices</button></>
             : sourceReviewsLoading ? <span className="muted">Loading source choices…</span>
             : sourceReviews.length > 0 ? <button className="button small attention" onClick={() => void inspectMod(sourceReviews[0].id, true)}>Review source choices ({sourceReviews.length})</button>
@@ -1666,6 +1667,7 @@ function App() {
         <section ref={batchDialog} tabIndex={-1} className="dialog batch-dialog" role="dialog" aria-modal="true" aria-labelledby="batch-title" aria-busy={inspecting || installing}>
           <header className="drawer-head"><div><h2 id="batch-title">Import mods</h2><small className="muted">{inspecting ? "Checking archives…" : `${batch.filter(item => item.status === "imported").length} imported · ${batch.filter(item => item.status === "duplicate").length} exact duplicates skipped · ${batch.filter(item => item.status === "error").length} errors`}</small></div><button className="button icon ghost" disabled={inspecting || installing} aria-label="Close batch import" onClick={() => setBatch(null)}><CloseIcon /></button></header>
           <p className="muted">Mods you already have are skipped. Nothing is installed until you confirm.</p>
+          <p className="muted">After import, LGMod sends archive hashes to Nexus to identify their sources. Imports still work offline.</p>
           <div className="batch-entries">
             {batch.map(entry => <article className="batch-entry" key={entry.path}>
               <label className="batch-choice"><input type="checkbox" checked={entry.selected} disabled={entry.status !== "ready" || installing || inspecting} onChange={event => setBatch(current => current?.map(item => item.path === entry.path ? {...item, selected: event.target.checked} : item) ?? null)} /><span data-tooltip={entry.path}>{entry.path.split(/[\\/]/).pop()}</span></label>
@@ -1692,6 +1694,7 @@ function App() {
         <div className="modal-backdrop" role="presentation" onMouseDown={() => { if (!installing) setPreview(null); }}>
           <section className="dialog" role="dialog" aria-modal="true" aria-labelledby="import-title" onMouseDown={(event) => event.stopPropagation()}>
             <header className="drawer-head"><div><h2 id="import-title">{updateTarget ? "Import update" : "Import mod"}</h2><small className="mono muted">{preview.archivePath.split("/").pop()}</small></div><button className="button icon ghost" onClick={() => setPreview(null)} aria-label="Close" disabled={installing}><CloseIcon /></button></header>
+            <p className="muted">After import, LGMod sends the archive hash to Nexus to identify its source. Import still works offline.</p>
             <UpdateTargetPicker matches={updateMatches} value={updateTarget} loading={matchesLoading} disabled={installing} onChange={setUpdateTarget} />
             {updateTarget ? <div className="field"><span>Name</span><strong>{mods.find(item => item.id === updateTarget)?.name ?? updateMatches.find(item => item.modId === updateTarget)?.modName}</strong></div>
               : <label className="field"><span>Name</span><input value={modName} maxLength={120} onChange={(event) => setModName(event.target.value)} /></label>}

@@ -342,3 +342,33 @@ References: [Prism command-line interface](https://prismlauncher.org/wiki/gettin
 [Prism component metadata](https://github.com/PrismLauncher/meta-launcher).
 The concrete `instance.cfg`/`mmc-pack.json` layout was also checked against this
 machine's native Prism instances on 2026-10-17.
+
+## Deleting instances
+
+The instance table's **…** menu and right-click menu include **Delete instance…**.
+The keyboard context-menu key or Shift+F10 opens the same actions. A native
+confirmation names the instance and its exact directory, and explains that its
+worlds, mods and settings will move to the system Trash. **Archive from list**
+remains a separate action that only hides a row.
+
+Deletion supports discovered native Prism instances and recognized external
+profiles in the selected instances folder. The daemon rechecks the exact direct
+child directory and launcher metadata, rejects symlinks and stale/mismatched
+paths, and refuses a running Java game, an unresolved LGMod session, or an
+overlapping filesystem reservation. There is no permanent-delete fallback when
+Trash is unavailable. Successful deletion refreshes discovery and removes that
+row's pin/archive preferences. Stored LGMod archives and workspace records are
+retained so restoring the original folder from Trash can reuse its loadout.
+
+This endpoint uses API 20; rebuild the desktop, daemon and CLI together, then
+restart the service after active sessions finish. Tests use temporary fixtures,
+an isolated Trash environment, and a temporary Java-named process; no real
+instance or user Trash contents are touched.
+
+## Legacy Forge mods
+
+Pre-1.13 Forge instances can use legacy `mcmod.info`, static `@Mod` annotations,
+and verified core-plugin/tweaker declarations in the metadata inspector. See
+[legacy Forge inspection](legacy-forge.md) for supported forms, review warnings,
+limits, and preparation behavior. Unknown metadata is not treated as a verified
+runtime success.

@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package lgmod.daemon.v1;
 
+// API 20 adds validated Minecraft instance deletion to the system Trash.
 // API 19 adds mod versions: importing an archive as a newer version of an
 // installed mod, switching/deleting versions, merging separately imported
 // copies and offline update-target suggestions. API 18 added Nexus update checks.
@@ -14,6 +15,7 @@ service Lgmd {
   rpc GetStatus(StatusRequest) returns (StatusReply);
   rpc ListGames(ListGamesRequest) returns (ListGamesReply);
   rpc ListPrismInstances(ListPrismInstancesRequest) returns (ListPrismInstancesReply);
+  rpc DeleteMinecraftInstance(DeleteMinecraftInstanceRequest) returns (DeleteMinecraftInstanceReply);
   rpc MinecraftWorkspace(MinecraftWorkspaceRequest) returns (MinecraftWorkspaceReply);
   rpc ListGameSessions(SessionRequest) returns (GameSessionsReply);
   rpc PreviewArchive(PreviewArchiveRequest) returns (ArchivePreviewReply);
@@ -129,6 +131,14 @@ message ListGamesReply {
 
 // Discovery-only records. Never reuse Steam app IDs or CP77 mutation requests.
 message ListPrismInstancesRequest { string instances_directory = 1; }
+// Moves one freshly discovered direct child to the system Trash. The exact
+// directory is echoed from discovery to reject a stale or mismatched selection.
+message DeleteMinecraftInstanceRequest {
+  string instances_directory = 1;
+  string instance_id = 2;
+  string instance_directory = 3;
+}
+message DeleteMinecraftInstanceReply {}
 message ListPrismInstancesReply {
   string instances_directory = 1;
   repeated PrismInstance instances = 2;

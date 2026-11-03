@@ -11,6 +11,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod legacy_forge;
+pub use legacy_forge::LegacyForgeInfo;
+
 const METADATA_LIMIT: u64 = 2 * 1024 * 1024;
 pub const JAR_LIMIT: u64 = 512 * 1024 * 1024;
 const NESTED_LIMIT: u64 = 64 * 1024 * 1024;
@@ -35,6 +38,8 @@ pub struct ModMetadata {
     pub bundled: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provided_versions: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_forge: Option<LegacyForgeInfo>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -229,6 +234,7 @@ fn inspect_zip<R: Read + Seek>(
             provides,
             bundled: depth > 0,
             provided_versions: BTreeMap::new(),
+            legacy_forge: None,
         });
         if let Some(items) = q["jars"].as_array() {
             nested.extend(items.iter().filter_map(Value::as_str).map(String::from));
@@ -269,6 +275,7 @@ fn inspect_zip<R: Read + Seek>(
             provides,
             bundled: depth > 0,
             provided_versions: BTreeMap::new(),
+            legacy_forge: None,
         });
         if let Some(items) = value["jars"].as_array() {
             nested.extend(
@@ -331,9 +338,19 @@ fn inspect_zip<R: Read + Seek>(
                     provides: vec![],
                     bundled: depth > 0,
                     provided_versions: BTreeMap::new(),
+                    legacy_forge: None,
                 });
             }
         }
+    }
+    if selected.is_none() {
+        out.extend(legacy_forge::inspect(
+            &mut zip,
+            &names,
+            &manifest_fields,
+            depth,
+            budget,
+        )?);
     }
     // Forge/NeoForge can package their mod inside a descriptor-less outer JAR
     // (Connector uses this). Follow its declared Jar-in-Jar metadata too.
@@ -376,6 +393,9 @@ fn inspect_zip<R: Read + Seek>(
         }
     }
     if out.is_empty() && depth == 0 {
+        if names.contains("plugin.yml") || names.contains("paper-plugin.yml") {
+            bail!("Server plugin descriptor found; this archive is not a supported client mod");
+        }
         bail!("No supported loader metadata in jar");
     }
     if out.len() > 4096 {
@@ -695,6 +715,26 @@ pub fn check_dependencies_with_versions(
             vec![(loader.version.clone(), "Prism".into(), false)],
         );
     }
+    if instance
+        .loader
+        .as_ref()
+        .is_some_and(|l| l.kind == Loader::Forge)
+        && instance
+            .minecraft_version
+            .strip_prefix("1.")
+            .and_then(|rest| rest.split('.').next())
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|v| v < 13)
+    {
+        // FML and MCP are supplied by legacy Forge, but their independent
+        // versions are not declared in Prism's loader component.
+        for id in ["fml", "mcp"] {
+            providers.insert(
+                id.into(),
+                vec![("unresolved".into(), "Prism / Forge".into(), false)],
+            );
+        }
+    }
     let enabled: Vec<_> = jars
         .iter()
         .filter(|j| j.enabled && j.issues.is_empty())
@@ -752,6 +792,22 @@ pub fn check_dependencies_with_versions(
             });
         }
         for m in &jar.mods {
+            if let Some(legacy) = &m.legacy_forge {
+                for detail in &legacy.warnings {
+                    out.push(DependencyIssue {
+                        owner: if matches!(legacy.kind.as_str(), "coremod" | "tweaker") {
+                            m.name.clone()
+                        } else {
+                            m.id.clone()
+                        },
+                        dependency: "legacy Forge inspection".into(),
+                        requirement: String::new(),
+                        installed: String::new(),
+                        severity: "warning".into(),
+                        detail: detail.clone(),
+                    });
+                }
+            }
             let fits = instance.loader.as_ref().is_some_and(|l| {
                 l.kind == m.loader
                     || (l.kind == Loader::Quilt && m.loader == Loader::Fabric)
@@ -776,7 +832,14 @@ pub fn check_dependencies_with_versions(
                 .collect::<std::collections::BTreeSet<_>>()
             {
                 providers.entry(id.clone()).or_default().push((
-                    m.version.clone(),
+                    if m.legacy_forge
+                        .as_ref()
+                        .is_some_and(|l| l.kind == "metadata_only")
+                    {
+                        "unresolved".into()
+                    } else {
+                        m.version.clone()
+                    },
                     jar.filename.clone(),
                     m.bundled,
                 ));
@@ -1364,6 +1427,7 @@ mod catalog_tests {
                 provides: vec![],
                 bundled: false,
                 provided_versions: BTreeMap::new(),
+                legacy_forge: None,
             }],
         };
         assert_eq!(
