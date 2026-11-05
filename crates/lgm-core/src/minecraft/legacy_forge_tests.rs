@@ -363,3 +363,13 @@ fn case_insensitive_manifest_hooks_follow_forge_precedence() {
     assert_eq!(found[0].id, "regular");
     assert_eq!(found[0].legacy_forge.as_ref().unwrap().kind, "mod");
 }
+
+#[test]
+fn modified_utf8_constants_decode_without_failing() {
+    // C0 80 is the JVM encoding of NUL; ED A0 BD ED B8 80 is U+1F600 as CESU-8.
+    assert_eq!(
+        super::modified_utf8(b"a\xc0\x80b\xed\xa0\xbd\xed\xb8\x80").as_deref(),
+        Some("a\0b\u{1f600}")
+    );
+    assert_eq!(super::modified_utf8(b"\xff"), None);
+}

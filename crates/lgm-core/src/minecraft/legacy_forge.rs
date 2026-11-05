@@ -469,11 +469,38 @@ fn utf(cp: &[Constant], index: usize) -> Result<String> {
     let Some(Constant::Utf(bytes)) = cp.get(index) else {
         bail!("Invalid Java UTF8 constant reference")
     };
-    // Strings used for identity/version must be valid UTF-8; unrelated modified
-    // UTF-8 constants are kept as bytes and need not be decoded.
-    Ok(std::str::from_utf8(bytes)
-        .context("Unsupported modified UTF-8 metadata string")?
-        .into())
+    // Class files store JVM "modified UTF-8": NUL is C0 80 and supplementary
+    // characters are CESU-8 surrogate pairs. Decode that exactly.
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Ok(s.into());
+    }
+    modified_utf8(bytes).context("Unsupported modified UTF-8 metadata string")
+}
+fn modified_utf8(bytes: &[u8]) -> Option<String> {
+    let mut units = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let cont = |j: usize| {
+            bytes
+                .get(j)
+                .filter(|c| *c & 0xc0 == 0x80)
+                .map(|c| u16::from(c & 0x3f))
+        };
+        if b & 0x80 == 0 && b != 0 {
+            units.push(u16::from(b));
+            i += 1;
+        } else if b & 0xe0 == 0xc0 {
+            units.push((u16::from(b & 0x1f) << 6) | cont(i + 1)?);
+            i += 2;
+        } else if b & 0xf0 == 0xe0 {
+            units.push((u16::from(b & 0x0f) << 12) | (cont(i + 1)? << 6) | cont(i + 2)?);
+            i += 3;
+        } else {
+            return None;
+        }
+    }
+    String::from_utf16(&units).ok()
 }
 fn annotation(r: &mut Reader<'_>, cp: &[Constant], depth: usize) -> Result<(String, Value)> {
     ensure!(depth < 16, "Java annotation nesting limit exceeded");
@@ -492,7 +519,9 @@ fn annotation(r: &mut Reader<'_>, cp: &[Constant], depth: usize) -> Result<(Stri
 fn element(r: &mut Reader<'_>, cp: &[Constant], depth: usize) -> Result<Value> {
     ensure!(depth < 16, "Java annotation nesting limit exceeded");
     Ok(match r.u1()? {
-        b's' => Value::String(utf(cp, r.u2()?)?),
+        // Unrelated annotations (e.g. kotlin.Metadata) may hold arbitrary
+        // binary-ish strings; only @Mod fields are validated downstream.
+        b's' => utf(cp, r.u2()?).map_or(Value::Null, Value::String),
         b'Z' => {
             let Some(Constant::Integer(v)) = cp.get(r.u2()?) else {
                 bail!("Invalid annotation boolean")

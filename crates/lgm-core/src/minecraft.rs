@@ -343,7 +343,9 @@ fn inspect_zip<R: Read + Seek>(
             }
         }
     }
-    if selected.is_none() {
+    // Pre-1.13 Forge only exists for Forge (or unknown-loader) inspection;
+    // modern NeoForge/Fabric/Quilt libraries are never legacy @Mod jars.
+    if selected.is_none() && matches!(loader, None | Some(Loader::Forge)) {
         out.extend(legacy_forge::inspect(
             &mut zip,
             &names,
@@ -886,8 +888,17 @@ pub fn check_dependencies_with_versions(
             let installed = candidates
                 .and_then(|p| p.first())
                 .map(|(version, _, _)| version.as_str());
+            // (Neo)Forge uses Maven ranges: a bare version such as "21.1.215"
+            // is only a recommended version and accepts any installed version.
+            let soft = matches!(m.loader, Loader::Forge | Loader::NeoForge)
+                && d.range.as_str().is_some_and(|r| {
+                    let r = r.trim();
+                    !r.is_empty() && r != "*" && !r.starts_with(['[', '('])
+                });
             let test_version = |version: &str| {
-                if d.id == "minecraft" {
+                if soft {
+                    Some(true)
+                } else if d.id == "minecraft" {
                     matches_using(version, &d.range, &|a, b| {
                         if let (Some(a), Some(b)) = (versions.get(a), versions.get(b)) {
                             Some(b.cmp(a))
@@ -1394,6 +1405,48 @@ mod tests {
                 .iter()
                 .any(|i| i.dependency == "loader" && i.severity == "blocker")
         );
+    }
+}
+
+#[cfg(test)]
+mod soft_range_tests {
+    use super::*;
+    use serde_json::json;
+    fn jar(loader: Loader, range: &str) -> Jar {
+        Jar {
+            path: "/fixture.jar".into(),
+            filename: "fixture.jar".into(),
+            enabled: true,
+            issues: vec![],
+            mods: vec![ModMetadata {
+                id: "example".into(),
+                name: "Example".into(),
+                version: "1.0".into(),
+                loader,
+                dependencies: vec![Dependency {
+                    id: "minecraft".into(),
+                    range: json!(range),
+                    kind: "required".into(),
+                }],
+                provides: vec![],
+                bundled: false,
+                provided_versions: BTreeMap::new(),
+                legacy_forge: None,
+            }],
+        }
+    }
+    #[test]
+    fn bare_maven_versions_are_soft_requirements_for_forge_loaders() {
+        let mut instance = super::tests::instance();
+        instance.minecraft_version = "1.21.1".into();
+        for loader in [Loader::NeoForge, Loader::Forge] {
+            let issues = check_dependencies(&instance, &[jar(loader, "1.21")]);
+            assert!(!issues.iter().any(|i| i.dependency == "minecraft"), "{issues:?}");
+            let issues = check_dependencies(&instance, &[jar(loader, "[1.21,1.21.1)")]);
+            assert!(issues.iter().any(|i| i.dependency == "minecraft"));
+        }
+        let issues = check_dependencies(&instance, &[jar(Loader::Fabric, "1.21")]);
+        assert!(issues.iter().any(|i| i.dependency == "minecraft"));
     }
 }
 
