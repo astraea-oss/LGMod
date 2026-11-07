@@ -2,7 +2,9 @@ use std::{
     ffi::OsString,
     fs::{self, OpenOptions},
     io::Write,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{Child, Command},
     thread,
@@ -48,10 +50,113 @@ pub struct LaunchRegistration {
     pub visibility_probe: Option<PathBuf>,
     #[serde(default)]
     pub visibility_confirmed: bool,
+    #[serde(default)]
+    pub game_exit: Option<ExitOutcome>,
+    #[serde(default)]
+    pub launcher_exit: Option<ExitOutcome>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exit_observations: Vec<ExitObservation>,
     pub updated_unix_seconds: u64,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ExitOutcome {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    pub core_dumped: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ExitObservation {
+    pub role: String,
+    pub event: String,
+    pub source: String,
+    pub pid: u32,
+    pub start_ticks: u64,
+    pub observed_ms: u64,
+    pub threads: Option<u32>,
+    pub raw_wait_status: Option<i32>,
+    pub outcome: Option<ExitOutcome>,
+}
+
+fn retain_exit_observation(
+    registration: &mut LaunchRegistration,
+    role: &str,
+    event: &str,
+    source: &str,
+    identity: &ProcessIdentity,
+    outcome: Option<ExitOutcome>,
+) {
+    if registration.exit_observations.iter().any(|item| {
+        item.role == role
+            && item.event == event
+            && item.pid == identity.pid
+            && item.start_ticks == identity.start_ticks
+    }) {
+        return;
+    }
+    let threads = fs::read_to_string(format!("/proc/{}/stat", identity.pid))
+        .ok()
+        .and_then(|stat| {
+            stat.rsplit_once(") ")
+                .and_then(|(_, tail)| tail.split_ascii_whitespace().nth(17)?.parse::<u32>().ok())
+        });
+    let raw_wait_status = outcome.as_ref().and_then(|exit| {
+        exit.code.map(|code| code << 8).or_else(|| {
+            exit.signal
+                .map(|signal| signal | if exit.core_dumped { 128 } else { 0 })
+        })
+    });
+    if registration.exit_observations.len() >= 24 {
+        registration.exit_observations.remove(1);
+    }
+    registration.exit_observations.push(ExitObservation {
+        role: role.into(),
+        event: event.into(),
+        source: source.into(),
+        pid: identity.pid,
+        start_ticks: identity.start_ticks,
+        observed_ms: lgm_core::worker::now_ms(),
+        threads,
+        raw_wait_status,
+        outcome,
+    });
+}
+
+impl ExitOutcome {
+    fn from_status(status: std::process::ExitStatus) -> Self {
+        Self {
+            code: status.code(),
+            signal: status.signal(),
+            core_dumped: status.core_dumped(),
+        }
+    }
+    fn clean(&self) -> bool {
+        self.code == Some(0) && self.signal.is_none() && !self.core_dumped
+    }
+}
+
 impl LaunchRegistration {
+    /// A failed game exit always outweighs a successful intermediary wrapper.
+    /// Adopted/legacy sessions without any exit evidence remain unconfirmed.
+    pub fn settings_publishable(&self) -> bool {
+        let outcomes = [self.game_exit.as_ref(), self.launcher_exit.as_ref()];
+        self.game_exit.as_ref().is_some_and(ExitOutcome::clean)
+            && outcomes.iter().flatten().all(|exit| exit.clean())
+    }
+    pub fn exit_status(&self) -> &'static str {
+        if [self.game_exit.as_ref(), self.launcher_exit.as_ref()]
+            .iter()
+            .flatten()
+            .any(|exit| !exit.clean())
+        {
+            "abnormal"
+        } else if self.settings_publishable() {
+            "clean"
+        } else {
+            "unknown"
+        }
+    }
     pub fn read(path: &Path) -> Result<Self> {
         let metadata = path
             .symlink_metadata()
@@ -168,6 +273,9 @@ pub fn launch_and_monitor_in(
         game: None,
         visibility_probe,
         visibility_confirmed: false,
+        game_exit: None,
+        launcher_exit: None,
+        exit_observations: vec![],
         updated_unix_seconds: 0,
     };
     registration.write_atomic(registration_path)?;
@@ -231,6 +339,9 @@ pub fn launch_tool_and_monitor(
         game: None,
         visibility_probe: Some(visibility_probe),
         visibility_confirmed: false,
+        game_exit: None,
+        launcher_exit: None,
+        exit_observations: vec![],
         updated_unix_seconds: 0,
     };
     registration.write_atomic(registration_path)?;
@@ -262,9 +373,66 @@ fn monitor_loop(
     let deadline = Instant::now() + timeout;
     let mut observed_game = registration.game.is_some();
     let mut heartbeat = Instant::now();
+    let mut shutdown_since = None;
     loop {
-        if let Some(child) = launcher.as_deref_mut() {
-            let _ = child.try_wait();
+        if let Some(child) = launcher.as_deref_mut()
+            && let Some(status) = child.try_wait()?
+        {
+            let exit = ExitOutcome::from_status(status);
+            registration.launcher_exit = Some(exit.clone());
+            if let Some(identity) = registration.launcher.clone() {
+                if registration.game.as_ref().is_some_and(|game| {
+                    game.pid == identity.pid && game.start_ticks == identity.start_ticks
+                }) {
+                    registration.game_exit = Some(exit.clone());
+                    retain_exit_observation(
+                        registration,
+                        "game",
+                        "final_exit",
+                        "waitpid",
+                        &identity,
+                        Some(exit.clone()),
+                    );
+                }
+                retain_exit_observation(
+                    registration,
+                    "launcher",
+                    "final_exit",
+                    "waitpid",
+                    &identity,
+                    Some(exit),
+                );
+            }
+        }
+        if let Some(game) = registration.game.clone()
+            && leader_exited_with_live_threads(&game)
+        {
+            retain_exit_observation(
+                registration,
+                "game",
+                "leader_exited_threads_running",
+                "process_pidfd_not_ready",
+                &game,
+                None,
+            );
+        }
+        retain_game_exit(registration);
+        // On adoption this monitor is not the launcher's parent, but it can
+        // still retain a final pidfd/proc observation without reaping it.
+        if launcher.is_none()
+            && registration.launcher_exit.is_none()
+            && let Some(identity) = registration.launcher.clone()
+            && let Some(exit) = observed_exit(&identity)
+        {
+            retain_exit_observation(
+                registration,
+                "launcher",
+                "final_exit",
+                "proc_stat_after_process_pidfd",
+                &identity,
+                Some(exit.clone()),
+            );
+            registration.launcher_exit = Some(exit);
         }
         let matches = tagged_processes(&registration.token, &registration.expected_executable);
         if heartbeat.elapsed() >= Duration::from_secs(1) {
@@ -288,7 +456,42 @@ fn monitor_loop(
                 registration.write_atomic(registration_path)?;
             }
             observed_game = true;
+            shutdown_since = None;
         } else if observed_game {
+            // A crashing Wine process can stop matching cmdline before core
+            // dumping finishes. Keep the view until that exact PID has exited.
+            if registration.game.as_ref().is_some_and(process_is_alive) {
+                thread::sleep(POLL_INTERVAL);
+                continue;
+            }
+            // The group may have exited between the first observation and
+            // this liveness check. Take its final status before finishing.
+            retain_game_exit(registration);
+            let since = shutdown_since.get_or_insert_with(Instant::now);
+            if registration.launcher_exit.is_none()
+                && (launcher.is_some()
+                    || registration.launcher.as_ref().is_some_and(process_is_alive))
+            {
+                if since.elapsed() >= Duration::from_secs(15) {
+                    if let Some(identity) = registration.launcher.clone() {
+                        retain_exit_observation(
+                            registration,
+                            "launcher",
+                            "shutdown_timeout",
+                            "monitor_deadline",
+                            &identity,
+                            None,
+                        );
+                    }
+                    registration.state = LaunchState::Ambiguous;
+                    registration.write_atomic(registration_path)?;
+                    bail!(
+                        "Game process ended but its launcher did not finish within 15 seconds; retain the projection for recovery"
+                    );
+                }
+                thread::sleep(POLL_INTERVAL);
+                continue;
+            }
             if registration.visibility_probe.is_some() && !registration.visibility_confirmed {
                 registration.state = LaunchState::Ambiguous;
                 registration.write_atomic(registration_path)?;
@@ -304,6 +507,126 @@ fn monitor_loop(
         }
         thread::sleep(POLL_INTERVAL);
     }
+}
+
+fn retain_game_exit(registration: &mut LaunchRegistration) {
+    if let Some(game) = registration.game.clone()
+        && let Some(exit) = observed_exit(&game)
+    {
+        let source = if exit.code.is_none() && exit.signal.is_none() {
+            "proc_core_dumping"
+        } else {
+            "proc_stat_after_process_pidfd"
+        };
+        retain_exit_observation(
+            registration,
+            "game",
+            if source == "proc_core_dumping" {
+                "core_dump_in_progress"
+            } else {
+                "final_exit"
+            },
+            source,
+            &game,
+            Some(exit.clone()),
+        );
+        // Preserve positively observed faults, while still retaining a later
+        // exact terminal signal in the diagnostic timeline.
+        if registration
+            .game_exit
+            .as_ref()
+            .is_none_or(ExitOutcome::clean)
+        {
+            registration.game_exit = Some(exit);
+        }
+    }
+}
+
+fn leader_exited_with_live_threads(identity: &ProcessIdentity) -> bool {
+    fs::read_to_string(format!("/proc/{}/stat", identity.pid))
+        .ok()
+        .is_some_and(|stat| {
+            stat.rsplit_once(") ").is_some_and(|(_, tail)| {
+                tail.starts_with("Z ") && thread_group_finished(identity) == Some(false)
+            })
+        })
+}
+
+fn observed_exit(identity: &ProcessIdentity) -> Option<ExitOutcome> {
+    let root = PathBuf::from(format!("/proc/{}", identity.pid));
+    let stat = fs::read_to_string(root.join("stat")).ok()?;
+    let fields: Vec<_> = stat.rsplit_once(") ")?.1.split_ascii_whitespace().collect();
+    if fields.get(19)?.parse::<u64>().ok()? != identity.start_ticks {
+        return None;
+    }
+    if fields.first() == Some(&"Z") {
+        // A zombie leader may still have live shutdown threads. Its temporary
+        // thread exit code is NOT the final process exit code. A process pidfd
+        // (flags=0, never PIDFD_THREAD) becomes readable only at group exit.
+        if thread_group_finished(identity) != Some(true) {
+            return None;
+        }
+        // Re-read after the group-exit observation: the first snapshot may
+        // still contain the leader's old exit code rather than group_exit_code.
+        let final_stat = fs::read_to_string(root.join("stat")).ok()?;
+        let fields: Vec<_> = final_stat
+            .rsplit_once(") ")?
+            .1
+            .split_ascii_whitespace()
+            .collect();
+        if fields.get(19)?.parse::<u64>().ok()? != identity.start_ticks {
+            return None;
+        }
+        let raw = fields.get(49)?.parse::<i32>().ok()?;
+        return Some(ExitOutcome::from_status(
+            std::process::ExitStatus::from_raw(raw),
+        ));
+    }
+    let status = fs::read_to_string(root.join("status")).ok()?;
+    status
+        .lines()
+        .any(|line| {
+            line.strip_prefix("CoreDumping:")
+                .is_some_and(|value| value.trim() == "1")
+        })
+        .then_some(ExitOutcome {
+            code: None,
+            signal: None,
+            core_dumped: true,
+        })
+}
+
+/// None means unavailable/ambiguous, never permission to tear down a view.
+fn thread_group_finished(identity: &ProcessIdentity) -> Option<bool> {
+    let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, identity.pid, 0) };
+    if descriptor < 0 {
+        return None;
+    }
+    let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor as i32) };
+    // Bind the newly opened handle to the same start time before trusting it.
+    let stat = fs::read_to_string(format!("/proc/{}/stat", identity.pid)).ok()?;
+    if stat
+        .rsplit_once(") ")?
+        .1
+        .split_ascii_whitespace()
+        .nth(19)?
+        .parse::<u64>()
+        .ok()?
+        != identity.start_ticks
+    {
+        return None;
+    }
+    let mut poll = libc::pollfd {
+        fd: descriptor.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    if unsafe { libc::poll(&mut poll, 1, 0) } < 0
+        || poll.revents & (libc::POLLERR | libc::POLLNVAL) != 0
+    {
+        return None;
+    }
+    Some(poll.revents & (libc::POLLIN | libc::POLLHUP) != 0)
 }
 
 fn process_sees_path(pid: u32, path: &Path) -> bool {
@@ -402,11 +725,22 @@ pub fn process_is_alive(identity: &ProcessIdentity) -> bool {
     let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", identity.pid)) else {
         return false;
     };
+    let Some((_, tail)) = stat.rsplit_once(") ") else {
+        return false;
+    };
+    if tail
+        .split_ascii_whitespace()
+        .nth(19)
+        .and_then(|value| value.parse::<u64>().ok())
+        != Some(identity.start_ticks)
+    {
+        return false;
+    }
     if stat
         .rsplit_once(") ")
         .is_some_and(|(_, tail)| tail.starts_with("Z "))
     {
-        return false;
+        return thread_group_finished(identity) != Some(true);
     }
     process_identity(identity.pid).is_ok_and(|current| current.start_ticks == identity.start_ticks)
 }
@@ -444,6 +778,168 @@ mod tests {
     }
 
     #[test]
+    fn clean_abnormal_and_unknown_exit_evidence_are_distinct() {
+        let runtime = runtime_directory();
+        let path = runtime.path().join("launch.json");
+        launch_and_monitor(
+            &path,
+            "exit-fixture".into(),
+            "token".into(),
+            "sleep".into(),
+            None,
+            Duration::from_secs(2),
+            &["/bin/sleep".into(), "0.15".into()],
+        )
+        .unwrap();
+        let mut result = LaunchRegistration::read(&path).unwrap();
+        assert_eq!(result.exit_status(), "clean");
+        assert!(result.settings_publishable());
+        let confirmed = result.game_exit.take();
+        assert_eq!(result.exit_status(), "unknown");
+        assert!(
+            !result.settings_publishable(),
+            "wrapper success cannot confirm the game"
+        );
+        result.game_exit = confirmed;
+        result.game_exit = Some(ExitOutcome {
+            code: None,
+            signal: Some(libc::SIGSEGV),
+            core_dumped: true,
+        });
+        assert_eq!(result.exit_status(), "abnormal");
+        assert!(!result.settings_publishable());
+        result.game_exit = None;
+        result.launcher_exit = None;
+        assert_eq!(result.exit_status(), "unknown");
+        assert!(!result.settings_publishable());
+        // Existing durable registrations are readable, but no invented clean exit.
+        let mut legacy = serde_json::to_value(&result).unwrap();
+        legacy.as_object_mut().unwrap().remove("game_exit");
+        legacy.as_object_mut().unwrap().remove("launcher_exit");
+        legacy.as_object_mut().unwrap().remove("exit_observations");
+        let legacy: LaunchRegistration = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy.settings_publishable());
+        assert!(legacy.exit_observations.is_empty());
+    }
+
+    #[test]
+    fn observes_signalled_zombie_without_pid_reuse_or_reaping_it() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let identity = process_identity(child.id()).unwrap();
+        child.kill().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let exit = loop {
+            if let Some(exit) = observed_exit(&identity) {
+                break exit;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(exit.signal, Some(libc::SIGKILL));
+        assert!(!exit.clean());
+        let mut reused = identity.clone();
+        reused.start_ticks += 1;
+        assert!(observed_exit(&reused).is_none());
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn leader_exit_is_not_process_exit_and_shutdown_threads_keep_the_view_alive() {
+        let runtime = runtime_directory();
+        let fixture = runtime.path().join("leader-exit");
+        assert!(
+            Command::new("cc")
+                .args(["-pthread", "-Wall", "-Wextra", "-Werror"])
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/leader-exit.c"))
+                .arg("-o")
+                .arg(&fixture)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for final_code in [0, 7, -libc::SIGTERM] {
+            let release = runtime.path().join(format!("release-{final_code}"));
+            let mut child = Command::new(&fixture)
+                .arg(&release)
+                .arg(final_code.to_string())
+                .spawn()
+                .unwrap();
+            let identity = process_identity(child.id()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let stat = fs::read_to_string(format!("/proc/{}/stat", identity.pid)).unwrap();
+                if stat.rsplit_once(") ").unwrap().1.starts_with("Z ") {
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+            // The old recorder prematurely latched code 5 here, then its
+            // sticky-abnormal rule masked the real final process exit.
+            let premature = observed_exit(&identity);
+            let alive = process_is_alive(&identity);
+            let path = runtime.path().join(format!("launch-{final_code}.json"));
+            let mut registration = LaunchRegistration {
+                version: REGISTRATION_VERSION,
+                session_id: "thread-group-fixture".into(),
+                token: "fixture-token".into(),
+                expected_executable: "leader-exit".into(),
+                state: LaunchState::Running,
+                launcher: None,
+                game: Some(identity.clone()),
+                visibility_probe: None,
+                visibility_confirmed: false,
+                game_exit: None,
+                launcher_exit: None,
+                exit_observations: vec![],
+                updated_unix_seconds: 0,
+            };
+            registration.write_atomic(&path).unwrap();
+            let monitor_path = path.clone();
+            let monitor =
+                thread::spawn(move || adopt_and_monitor(&monitor_path, Duration::from_secs(3)));
+            thread::sleep(Duration::from_millis(100));
+            let prematurely_finished = monitor.is_finished();
+            fs::write(&release, b"finish").unwrap();
+            let exit = loop {
+                if let Some(exit) = observed_exit(&identity) {
+                    break exit;
+                }
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            };
+            monitor.join().unwrap().unwrap();
+            let waited = ExitOutcome::from_status(child.wait().unwrap());
+            let recorded = LaunchRegistration::read(&path).unwrap();
+            assert!(
+                !prematurely_finished,
+                "monitor must not finish while shutdown threads remain"
+            );
+            assert_eq!(recorded.game_exit.as_ref(), Some(&waited));
+            assert_eq!(recorded.settings_publishable(), final_code == 0);
+            assert!(
+                recorded
+                    .exit_observations
+                    .iter()
+                    .any(|item| item.event == "leader_exited_threads_running")
+            );
+            assert!(
+                recorded
+                    .exit_observations
+                    .iter()
+                    .any(|item| item.source == "proc_stat_after_process_pidfd"
+                        && item.outcome.as_ref() == Some(&waited))
+            );
+            assert!(
+                premature.is_none(),
+                "leader-only status must not become game exit: {premature:?}"
+            );
+            assert!(alive, "remaining shutdown threads still own the process");
+            assert_eq!(exit, waited);
+        }
+    }
+
+    #[test]
     fn tracks_tagged_process_after_submission_parent_exits() {
         let runtime = runtime_directory();
         let registration = runtime.path().join("launch.json");
@@ -467,6 +963,56 @@ mod tests {
         assert_eq!(result.state, LaunchState::Finished);
         assert!(result.visibility_confirmed);
         assert_eq!(result.game.unwrap().command, "sleep 0.2");
+    }
+
+    #[test]
+    fn adopted_monitor_retains_launcher_exit_after_game_shutdown() {
+        let runtime = runtime_directory();
+        for code in [0, 7] {
+            let path = runtime.path().join(format!("adopt-{code}.json"));
+            let mut game = Command::new("/bin/sleep").arg("0.05").spawn().unwrap();
+            let mut launcher = Command::new("/bin/sh")
+                .args(["-c", &format!("sleep 0.2; exit {code}")])
+                .spawn()
+                .unwrap();
+            let mut registration = LaunchRegistration {
+                version: REGISTRATION_VERSION,
+                session_id: "adopt-exits".into(),
+                token: "fixture-token".into(),
+                expected_executable: "not-tagged-fixture".into(),
+                state: LaunchState::Running,
+                game: Some(process_identity(game.id()).unwrap()),
+                launcher: Some(process_identity(launcher.id()).unwrap()),
+                visibility_probe: None,
+                visibility_confirmed: false,
+                game_exit: None,
+                launcher_exit: None,
+                exit_observations: vec![],
+                updated_unix_seconds: 0,
+            };
+            registration.write_atomic(&path).unwrap();
+            adopt_and_monitor(&path, Duration::from_secs(2)).unwrap();
+            let recorded = LaunchRegistration::read(&path).unwrap();
+            assert_eq!(
+                recorded.game_exit,
+                Some(ExitOutcome::from_status(game.wait().unwrap()))
+            );
+            assert_eq!(
+                recorded.launcher_exit,
+                Some(ExitOutcome::from_status(launcher.wait().unwrap()))
+            );
+            assert_eq!(
+                recorded.exit_status(),
+                if code == 0 { "clean" } else { "abnormal" }
+            );
+            assert!(
+                recorded
+                    .exit_observations
+                    .iter()
+                    .any(|item| item.role == "launcher"
+                        && item.source == "proc_stat_after_process_pidfd")
+            );
+        }
     }
 
     #[test]
@@ -511,6 +1057,9 @@ mod tests {
             game: None,
             visibility_probe: None,
             visibility_confirmed: false,
+            game_exit: None,
+            launcher_exit: None,
+            exit_observations: vec![],
             updated_unix_seconds: 0,
         };
         registration.write_atomic(&path).unwrap();

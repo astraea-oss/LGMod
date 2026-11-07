@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LGMod · Five update row options</title>
+<style>
+:root{color-scheme:dark;--foreground:#e8eee9;--muted-foreground:#a1a9a4;--border:#344139;--radius:12px;--font-sans:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;--font-mono:ui-monospace,SFMono-Regular,monospace}
+*{box-sizing:border-box}html{scroll-behavior:smooth;background:transparent}body{margin:0;background:transparent;color:var(--foreground);font:13px/1.5 var(--font-sans)}button,input{font:inherit}button{cursor:pointer}button:focus-visible,input:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid #7cf29a;outline-offset:4px}p{margin:0}a{color:inherit}small{font-size:11px}.intro{color:var(--muted-foreground);max-width:65ch;margin-bottom:18px}.intro strong{color:var(--foreground);font-weight:550}.controls{display:flex;align-items:center;flex-wrap:wrap;gap:12px 22px;margin-bottom:22px;font-size:12px}.controls label{display:flex;align-items:center;gap:7px;cursor:pointer}.controls input{accent-color:#7cf29a}.sample-note{color:var(--muted-foreground);font-size:11px;margin-left:auto}.option{margin:0 0 30px;scroll-margin-top:14px}.option-head{display:flex;align-items:flex-start;gap:12px;margin-bottom:11px}.number{display:grid;place-items:center;width:27px;height:27px;flex:none;border:1px solid var(--border);border-radius:8px;font-size:12px;font-weight:600;color:var(--muted-foreground)}.option h2{font-size:15px;line-height:1.5;margin:0;font-weight:600;letter-spacing:-.01em}.option-head p{font-size:12px;color:var(--muted-foreground);margin-top:3px}.recommend{font-size:10px;letter-spacing:.015em;font-weight:500;border:1px solid #7cf29a4a;border-radius:5px;padding:2px 6px;color:#a8eab8;margin-left:6px;white-space:nowrap}.mock{--ink:#e8eee9;--secondary:#9aa79f;--mint:#a4ddcb;--amber:#f0c661;--green:#7cf29a;--line:#a0c8af15;color:var(--ink);background:#060a08;border:1px solid #203027;border-radius:var(--radius);padding:16px;width:100%;container-type:inline-size;transition:max-width .2s;max-width:100%}.narrow .mock{max-width:460px}.mini-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:13px;color:var(--secondary);font-size:11px}.mini-toolbar strong{font-size:12px;font-weight:550;color:#cbd8cf}.check-status{display:flex;align-items:center;gap:5px;font-size:10px;color:#a1ada5}.check-status::before{content:"";width:4px;height:4px;border-radius:50%;background:#7cf29a}.table{width:100%}.row{display:grid;grid-template-columns:27px minmax(0,1fr) 140px 88px 22px;gap:9px;align-items:center;min-height:43px;padding:0 10px;border-bottom:1px solid var(--line);position:relative}.row:last-child{border-bottom:0}.head{min-height:29px;color:var(--secondary);font-size:10px;letter-spacing:.01em}.head .version-head{grid-column:3}.head .date-head{grid-column:4}.head .name-head{grid-column:2}.name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;font-weight:550;color:var(--mint)}.version,.old,.new{font-variant-numeric:tabular-nums;font-size:12px;white-space:nowrap}.version{color:var(--secondary)}.date{color:var(--secondary);font-size:11px;white-space:nowrap}.more{color:#91a097;background:transparent;border:0;padding:2px;font-size:16px;line-height:1}.toggle{display:block;width:26px;height:14px;border-radius:20px;background:#28593c;position:relative}.toggle::after{content:"";position:absolute;width:10px;height:10px;right:2px;top:2px;border-radius:50%;background:var(--green)}.change{display:inline-flex;align-items:center;gap:7px;white-space:nowrap}.old{color:#a0a99f}.arrow{font-size:12px;color:#9f8d56;font-weight:400}.new{color:var(--amber);font-weight:650}.update .date{color:#a7afa8}.legend{margin-top:12px;display:flex;align-items:center;gap:6px;color:var(--secondary);font-size:10px}.legend i{width:5px;height:5px;display:inline-block;border-radius:50%;background:var(--amber)}.tradeoff{font-size:11px;color:var(--muted-foreground);margin:8px 0 0 39px}.tradeoff b{font-weight:550;color:var(--foreground)}
+/* 1: restrained row emphasis, version comparison stays in its own column. */
+.rail .update{background:linear-gradient(90deg,#f0c6610c,#f0c66103);box-shadow:inset 2px 0 var(--amber)}
+/* 2: separate, aligned installed and available columns. */
+.columns .row{grid-template-columns:27px minmax(0,1fr) 70px 74px 88px 22px}.columns .date-head{grid-column:5}.columns .update{background:#f0c66108}.columns .available-head{grid-column:4;color:var(--amber)}.columns .old{color:#a0a99f}.columns .dash{color:#58695d;font-size:11px}.available-cell{display:flex;align-items:center;gap:5px}.available-cell .arrow{font-size:11px}
+/* 3: two lines in one version cell, with a small cue beside the name. */
+.stacked .row{min-height:51px;grid-template-columns:27px minmax(0,1fr) 104px 88px 22px}.stacked .head{min-height:29px}.stacked .update .name::before{content:"↑";font-size:12px;margin-right:6px;color:var(--amber)}.stacked .update{box-shadow:inset 2px 0 #f0c66177}.version-stack{display:grid;gap:1px;line-height:1.45}.version-stack .old{font-size:10px;color:#9ba69e}.version-stack .new{font-size:11px}.version-stack .new span{font-weight:400;color:#c8b272;font-size:9px;margin-left:3px}
+/* 4: a compact comparison capsule, and a name underline. */
+.capsule .update .name{text-decoration:underline;text-decoration-color:#f0c6618c;text-underline-offset:6px;text-decoration-thickness:1px}.version-pill{display:inline-flex;align-items:center;gap:6px;border:1px solid #f0c66140;border-radius:6px;padding:4px 7px;background:#f0c66108}.capsule .update{background:#f0c66104}.version-pill .old{font-size:10px}.version-pill .new{font-size:10px}.version-pill .arrow{font-size:10px}
+/* 5: a highlighted row with a real, expandable review surface. */
+.expandable .update{background:#f0c66109;box-shadow:inset 2px 0 var(--amber)}.expandable .update .more{color:var(--amber);font-size:12px}.update-detail{border-top:1px solid #f0c66118;padding:12px 13px 13px 47px;background:#f0c66106}.update-detail[hidden]{display:none}.update-detail h3{margin:0 0 5px;font-size:11px;font-weight:550;color:#e7d6ac}.update-detail p{color:var(--secondary);font-size:11px;max-width:55ch}.detail-top{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px}.review-button{background:transparent;border:1px solid #f0c66150;border-radius:5px;color:var(--amber);font-size:10px;padding:4px 8px;margin-left:auto;cursor:pointer}.context-link{color:#b6c5bb;text-underline-offset:3px;font-size:10px}.detail-meta{display:flex;gap:9px;flex-wrap:wrap;color:var(--secondary);font-size:10px;margin-top:9px}.only-updates .row:not(.update):not(.head){display:none}.summary-note{border-top:1px solid var(--border);padding-top:13px;color:var(--muted-foreground);font-size:12px}.summary-note strong{color:var(--foreground);font-weight:550}.empty-label{color:#58695d}
+@container (max-width:560px){.row{grid-template-columns:25px minmax(0,1fr) 128px 18px;gap:7px;padding-inline:8px}.row>.date,.date-head{display:none}.columns .row{grid-template-columns:25px minmax(0,1fr) 57px 65px 18px}.stacked .row{grid-template-columns:25px minmax(0,1fr) 99px 18px}.date-head{display:none}.name{font-size:10px}.head{font-size:9px}.update-detail{padding-left:40px}}
+@container (max-width:350px){.row{grid-template-columns:23px minmax(0,1fr) 110px 14px;gap:5px;padding-inline:5px}.change{gap:4px}.old,.new{font-size:10px}.columns .row{grid-template-columns:23px minmax(0,1fr) 48px 53px 14px}.columns .name{font-size:10px}.columns .old,.columns .new{font-size:10px}.stacked .row{grid-template-columns:23px minmax(0,1fr) 86px 14px}.mock .toggle{width:23px}.version-pill{gap:4px;padding:4px}.mini-toolbar{gap:5px}.check-status{font-size:9px}}
+@media(max-width:430px){.option-head{gap:9px}.option h2{font-size:14px}.option-head p{font-size:11px}.recommend{display:inline-block;margin-left:0;margin-top:3px}.tradeoff{margin-left:0}.sample-note{margin-left:0;width:100%}.controls{gap:10px 16px}.mock{padding:16px}.intro{font-size:12px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.mock{transition:none}}
+</style>
+</head>
+<body>
+<p class="intro"><strong>Give the mod name its space back.</strong> Move update information into the version area, with a quiet highlight to make the affected row easy to find.</p>
+<div class="controls" aria-label="Preview controls">
+<label><input type="checkbox" id="narrow"> Narrow table</label>
+<label><input type="checkbox" id="updates-only"> Only update rows</label>
+<span class="sample-note">Example versions · design preview</span>
+</div>
+<main>
+<section class="option" aria-labelledby="title-1">
+<div class="option-head"><span class="number">01</span><div><h2 id="title-1">Amber edge + inline versions <span class="recommend">Recommended</span></h2><p>A thin edge and a soft row tint. Installed → available sits in the existing Version column.</p></div></div>
+<div class="mock rail" data-option="1"></div>
+<p class="tradeoff"><b>Best balance:</b> easy to scan, keeps one-line rows, and frees the name column from the status badge.</p>
+</section>
+<section class="option" aria-labelledby="title-2">
+<div class="option-head"><span class="number">02</span><div><h2 id="title-2">Installed / Available columns</h2><p>Make the comparison explicit with two aligned columns. Available versions carry the amber emphasis.</p></div></div>
+<div class="mock columns" data-option="2"></div>
+<p class="tradeoff"><b>Clearest comparison:</b> especially useful for reviewing many updates; needs one extra column.</p>
+</section>
+<section class="option" aria-labelledby="title-3">
+<div class="option-head"><span class="number">03</span><div><h2 id="title-3">Stacked version cell</h2><p>Installed above, available below. A small upward marker beside the name helps you spot the row.</p></div></div>
+<div class="mock stacked" data-option="3"></div>
+<p class="tradeoff"><b>Best for narrow layouts:</b> fits the comparison in less width, with a slightly taller row.</p>
+</section>
+<section class="option" aria-labelledby="title-4">
+<div class="option-head"><span class="number">04</span><div><h2 id="title-4">Version capsule + name underline</h2><p>Keep the row almost unchanged. Put both versions inside a quiet amber capsule.</p></div></div>
+<div class="mock capsule" data-option="4"></div>
+<p class="tradeoff"><b>Lightest treatment:</b> suits a dense list; the capsule is easier to miss than a highlighted row.</p>
+</section>
+<section class="option" aria-labelledby="title-5">
+<div class="option-head"><span class="number">05</span><div><h2 id="title-5">Highlighted row + inline review</h2><p>Show the version change in the row, then expand release information directly underneath.</p></div></div>
+<div class="mock expandable" data-option="5"></div>
+<p class="tradeoff"><b>Best for acting on an update:</b> review without opening the drawer. Try the chevron to collapse or expand.</p>
+</section>
+</main>
+<p class="summary-note"><strong>My pick: 01.</strong> It solves the crowded name in your screenshot with the smallest layout change. Option 03 is the strongest alternative if you prefer stacked versions.</p>
+<script>
+(()=>{
+const rows=[
+ {name:'Axellysse - Dawn Office Outfit',version:'4',date:'Oct 21, 2026'},
+ {name:'Crowd Umbrellas',version:'1.0.1',latest:'1.0.2',date:'Oct 21, 2026'},
+ {name:'Midnight Arms MA70 BSG Smart LMG',version:'1.1.4',date:'Oct 18, 2026'}
+];
+const change=r=>`<span class="change" aria-label="Installed ${r.version}, available ${r.latest}"><span class="old" title="Installed version">${r.version}</span><span class="arrow" aria-hidden="true">→</span><span class="new" title="Available version">${r.latest}</span></span>`;
+for(const mock of document.querySelectorAll('.mock')){
+ const n=Number(mock.dataset.option);
+ const head=n===2?'<span class="version-head">Installed</span><span class="available-head">Available</span>':'<span class="version-head">Version</span>';
+ mock.innerHTML=`<div class="mini-toolbar"><strong>Cyberpunk 2077 <span style="color:#6f8075;font-weight:400"> / Mods</span></strong><span class="check-status">1 update found</span></div><div class="table" role="table" aria-label="Option ${n} installed mods"><div class="row head" role="row"><span class="name-head" role="columnheader">Name</span>${head}<span class="date-head" role="columnheader">Added</span></div>${rows.map((r,i)=>{
+ let version=`<span class="version">${r.version}</span>`;
+ if(n===2)version=`<span class="${r.latest?'old':'version'}">${r.version}</span><span class="available-cell">${r.latest?`<span class="arrow" aria-hidden="true">↑</span><span class="new">${r.latest}</span>`:'<span class="dash" aria-label="No update">—</span>'}</span>`;
+ else if(r.latest&&n===3)version=`<span class="version-stack"><span class="old" title="Installed version">${r.version} installed</span><span class="new">↑ ${r.latest}<span>available</span></span></span>`;
+ else if(r.latest&&n===4)version=`<span><span class="version-pill" aria-label="Installed ${r.version}, available ${r.latest}"><span class="old">${r.version}</span><span class="arrow" aria-hidden="true">→</span><span class="new">${r.latest}</span></span></span>`;
+ else if(r.latest)version=change(r);
+ const menu=n===5&&r.latest?`<button class="more disclosure" aria-label="Review update for ${r.name}" aria-expanded="true" aria-controls="review-${n}">⌃</button>`:'<span class="more" aria-hidden="true">···</span>';
+ const detail=n===5&&r.latest?`<div class="update-detail" id="review-${n}"><div class="detail-top"><h3>${r.name}</h3><button class="review-button disclosure" aria-expanded="true" aria-controls="review-${n}">Collapse review</button></div><p>Version ${r.latest} is a newer upload in the same update group. Review the author's notes before changing your loadout.</p><div class="detail-meta"><span>Installed ${r.version}</span><span aria-hidden="true">→</span><span style="color:var(--amber)">Available ${r.latest}</span><span>· Example release information</span></div></div>`:'';
+ return `<div class="row${r.latest?' update':''}" role="row"><span class="toggle" aria-hidden="true"></span><span class="name" title="${r.name}" role="cell">${r.name}</span>${version}<span class="date">${r.date}</span>${menu}</div>${detail}`;
+ }).join('')}</div><div class="legend"><i aria-hidden="true"></i>Newer download available · compatibility needs review</div>`;
+}
+document.getElementById('narrow').addEventListener('change',e=>document.body.classList.toggle('narrow',e.target.checked));
+document.getElementById('updates-only').addEventListener('change',e=>document.body.classList.toggle('only-updates',e.target.checked));
+for(const button of document.querySelectorAll('.disclosure'))button.addEventListener('click',()=>{
+ const region=document.getElementById(button.getAttribute('aria-controls'));
+ const expanded=region.hidden;
+ region.hidden=!expanded;
+ for(const control of document.querySelectorAll('.disclosure')){
+  control.setAttribute('aria-expanded',String(expanded));
+  control.textContent=control.classList.contains('more')?(expanded?'⌃':'⌄'):'Collapse review';
+ }
+});
+console.log('Five update row options ready; version numbers are illustrative.');
+})();
+</script>
+</body>
+</html>

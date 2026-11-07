@@ -13,18 +13,29 @@ use md5::Md5;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const QUERY: &str = "query LGModIdentify($md5s:[String!]!){fileHashes(md5s:$md5s){md5 gameId modFileId fileName modFile{name version mod{name modId game{domainName}}}}}";
+const QUERY: &str = "query LGModIdentify($md5s:[String!]!){fileHashes(md5s:$md5s){md5 gameId modFileId fileName modFile{name version mod{name modId category game{domainName}}}}}";
 const MAX_RESPONSE: usize = 1024 * 1024;
 pub static LOOKUP_LOCK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 static LAST_LOOKUP: AtomicU64 = AtomicU64::new(0);
 
 pub fn reserve_lookup(now: u64) -> Result<()> {
-    LAST_LOOKUP
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
-            (now.saturating_sub(last) >= 5).then_some(now)
-        })
-        .map_err(|_| anyhow::anyhow!("please wait a few seconds before another Nexus lookup"))?;
-    Ok(())
+    reserve_lookup_on(&LAST_LOOKUP, now)
+}
+
+fn reserve_lookup_on(last_lookup: &AtomicU64, now: u64) -> Result<()> {
+    // Avoid fetch_update's deprecation on newer Rust while retaining MSRV
+    // compatibility and an atomic conditional update.
+    let mut last = last_lookup.load(Ordering::SeqCst);
+    loop {
+        ensure!(
+            now.saturating_sub(last) >= 5,
+            "please wait a few seconds before another Nexus lookup"
+        );
+        match last_lookup.compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Ok(()),
+            Err(current) => last = current,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -36,6 +47,8 @@ pub struct Candidate {
     pub mod_name: String,
     pub file_name: String,
     pub version: String,
+    #[serde(default)]
+    pub category: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -48,6 +61,29 @@ pub struct Source {
 }
 
 impl Source {
+    pub fn category(&self) -> Option<&str> {
+        let candidate = if self.selected_file_id != 0 {
+            self.candidates
+                .iter()
+                .find(|candidate| candidate.file_id == self.selected_file_id)?
+        } else {
+            self.display_name()?;
+            let first = self.candidates.first()?;
+            if !self
+                .candidates
+                .iter()
+                .all(|candidate| candidate.category == first.category)
+            {
+                return None;
+            }
+            first
+        };
+        candidate
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|category| !category.is_empty())
+    }
     pub fn display_name(&self) -> Option<&str> {
         let candidate = if self.selected_file_id != 0 {
             self.candidates
@@ -158,14 +194,29 @@ async fn lookup_batch_at(
         !hashes.is_empty() && hashes.len() <= 50,
         "invalid Nexus lookup batch size"
     );
+    let bytes = graphql_at(endpoint, QUERY, serde_json::json!({"md5s": hashes})).await?;
+    parse_batch(&bytes, &hashes)
+}
+
+pub async fn graphql(query: &str, variables: serde_json::Value) -> Result<Vec<u8>> {
+    graphql_at("https://api.nexusmods.com/v2/graphql", query, variables).await
+}
+
+async fn graphql_at(endpoint: &str, query: &str, variables: serde_json::Value) -> Result<Vec<u8>> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("LGMod/", env!("CARGO_PKG_VERSION")))
+        .default_headers({
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert("application-name", "LGMod".parse()?);
+            headers.insert("application-version", env!("CARGO_PKG_VERSION").parse()?);
+            headers
+        })
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let mut response = client
         .post(endpoint)
-        .json(&serde_json::json!({"query": QUERY, "variables": {"md5s": hashes}}))
+        .json(&serde_json::json!({"query": query, "variables": variables}))
         .send()
         .await
         .context("Nexus lookup could not connect")?;
@@ -186,7 +237,7 @@ async fn lookup_batch_at(
         );
         bytes.extend_from_slice(&chunk);
     }
-    parse_batch(&bytes, &hashes)
+    Ok(bytes)
 }
 
 fn parse_batch(
@@ -291,6 +342,11 @@ pub fn parse(bytes: &[u8], md5: &str) -> Result<Vec<Candidate>> {
             mod_name: text(&file["mod"]["name"])?,
             file_name: text(&row["fileName"])?,
             version: text(&file["version"])?,
+            category: file["mod"]
+                .get("category")
+                .filter(|value| !value.is_null())
+                .map(text)
+                .transpose()?,
         };
         if let Some(existing) = candidates
             .iter()
@@ -310,6 +366,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lookup_reservation_preserves_spacing_and_rejects_clock_rollback() {
+        let last = AtomicU64::new(100);
+        for now in [0, 99, 100, 104] {
+            assert!(reserve_lookup_on(&last, now).is_err());
+            assert_eq!(last.load(Ordering::SeqCst), 100);
+        }
+        reserve_lookup_on(&last, 105).unwrap();
+        assert_eq!(last.load(Ordering::SeqCst), 105);
+        assert!(reserve_lookup_on(&last, 109).is_err());
+        reserve_lookup_on(&last, 110).unwrap();
+    }
+
+    #[test]
+    fn concurrent_lookup_reservations_allow_only_one_request_per_slot() {
+        let last = AtomicU64::new(100);
+        let barrier = std::sync::Barrier::new(8);
+        let accepted = std::thread::scope(|scope| {
+            let threads = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        reserve_lookup_on(&last, 105).is_ok()
+                    })
+                })
+                .collect::<Vec<_>>();
+            threads
+                .into_iter()
+                .map(|thread| usize::from(thread.join().unwrap()))
+                .sum::<usize>()
+        });
+        assert_eq!(accepted, 1);
+        assert_eq!(last.load(Ordering::SeqCst), 105);
+    }
+
+    #[test]
     fn display_names_and_revoked_choices_survive_reidentification() {
         let first = Candidate {
             game_domain: "cyberpunk2077".into(),
@@ -318,6 +409,7 @@ mod tests {
             mod_name: "Codeware".into(),
             file_name: "Codeware-123-1-2.zip".into(),
             version: "1.2".into(),
+            category: Some("Modders Resources".into()),
         };
         let mut second = first.clone();
         second.file_id = 2;
@@ -328,6 +420,9 @@ mod tests {
             candidates: vec![first.clone(), second],
         };
         assert_eq!(source.display_name(), Some("Codeware"));
+        assert_eq!(source.category(), Some("Modders Resources"));
+        source.candidates[1].category = Some("Utilities".into());
+        assert_eq!(source.category(), None);
         assert_eq!(
             selected_match(Some(&source), std::slice::from_ref(&first)),
             0
@@ -337,6 +432,7 @@ mod tests {
         source.candidates[1].mod_name = "Different mod".into();
         assert_eq!(source.display_name(), None);
         source.selected_file_id = 2;
+        assert_eq!(source.category(), Some("Utilities"));
         assert_eq!(source.display_name(), Some("Different mod"));
         assert_eq!(selected_match(Some(&source), &source.candidates), 2);
         assert_eq!(
@@ -346,6 +442,32 @@ mod tests {
     }
     fn row(game: u64, file_id: u64) -> serde_json::Value {
         serde_json::json!({"md5":"abc", "gameId":game,"modFileId":file_id,"fileName":"example.zip","modFile":{"version":"1.2","mod":{"modId":7780,"name":"Codeware","game":{"domainName":"cyberpunk2077"}}}})
+    }
+
+    #[test]
+    fn category_metadata_is_validated_and_old_cached_sources_remain_readable() {
+        let mut value = row(3333, 1);
+        value["modFile"]["mod"]["category"] = serde_json::json!("Armour and Clothing");
+        let encode = |value| {
+            serde_json::to_vec(&serde_json::json!({"data":{"fileHashes":[value]}})).unwrap()
+        };
+        let candidates = parse(&encode(value.clone()), "abc").unwrap();
+        assert_eq!(
+            candidates[0].category.as_deref(),
+            Some("Armour and Clothing")
+        );
+        let mut legacy = serde_json::to_value(&candidates[0]).unwrap();
+        legacy.as_object_mut().unwrap().remove("category");
+        let legacy: Candidate = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.category.is_none());
+        value["modFile"]["mod"]["category"] = serde_json::Value::Null;
+        assert!(
+            parse(&encode(value.clone()), "abc").unwrap()[0]
+                .category
+                .is_none()
+        );
+        value["modFile"]["mod"]["category"] = serde_json::json!("bad\ncategory");
+        assert!(parse(&encode(value), "abc").is_err());
     }
     fn response(rows: Vec<serde_json::Value>) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({"data":{"fileHashes": rows}})).unwrap()

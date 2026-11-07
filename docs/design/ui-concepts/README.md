@@ -2,6 +2,10 @@
 
 Clickable mockups from the October 2026 desktop UI redesign. Open `index.html` directly in a browser; no server is needed.
 
+[Nexus update rows](nexus-update-options.html) compares five treatments for row
+highlighting and installed → available versions. It includes narrow-table and
+update-only previews with illustrative data.
+
 - **Overview**: the five layout options, the heading clean-up, and an inventory of every action in the old `App.tsx`.
 - **1–5**: the layouts, each with a Library view and a Game › Mods view. They share live mock data, so toggles, Prepare, Play, menus and import all respond. Link straight to one with `#2` or `#2-mods`.
 - **Components**: Play button states, the import dialog, Steam setup, retained settings, the session report and errors.

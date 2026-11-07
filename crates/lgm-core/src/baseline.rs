@@ -251,7 +251,7 @@ pub fn hash_file(path: &Path) -> Result<String> {
     hash_file_with_progress(path, |_| Ok(()))
 }
 
-fn hash_file_with_progress(
+pub(crate) fn hash_file_with_progress(
     path: &Path,
     mut progress: impl FnMut(u64) -> Result<()>,
 ) -> Result<String> {

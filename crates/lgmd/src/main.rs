@@ -12,6 +12,15 @@ use std::{
 use anyhow::{Context, Result, bail};
 use fs2::FileExt;
 use lgm_core::paths::AppPaths;
+use lgm_core::{
+    game_id::GameId,
+    integration::{Capability, GameIntegration, Integration, LaunchMode},
+};
+use lgm_proto::daemon::{
+    DuplicateMod, DuplicateMods, FindModMatchesRequest, MergeModsRequest, ModConfiguration,
+    ModConfigurationRequest, ModConfigurations, ModMatch, ModMatches, ModVersion,
+    ModVersionRequest, SaveModConfigurationRequest, SetAllModsEnabledRequest,
+};
 use lgm_proto::{
     API_VERSION,
     daemon::{
@@ -34,8 +43,15 @@ use tokio_stream::Stream;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status, transport::Server};
 
+mod cleanup;
 mod database;
+mod identity;
+mod minecraft;
+mod minecraft_workspace;
+mod mod_matching;
+mod modrinth;
 mod nexus;
+mod nexus_updates;
 mod source_operation;
 
 use database::Database;
@@ -48,8 +64,79 @@ struct DaemonService {
     started_unix_seconds: u64,
 }
 
+// tonic owns this by-value error contract at the RPC boundary.
+#[allow(clippy::result_large_err)]
+fn require_integration(value: &str, capability: Capability) -> Result<Integration, Status> {
+    let integration =
+        Integration::parse(value).map_err(|error| Status::invalid_argument(error.to_string()))?;
+    integration
+        .require(capability)
+        .map_err(|error| Status::failed_precondition(error.to_string()))?;
+    Ok(integration)
+}
+
+#[allow(clippy::result_large_err)]
+fn require_mod_integration(
+    database: &Database,
+    mod_id: &str,
+    capability: Capability,
+) -> Result<Integration, Status> {
+    let id = database
+        .mod_game_id(mod_id)
+        .map_err(|error| Status::not_found(error.to_string()))?;
+    require_integration(id.as_str(), capability)
+}
+
+fn capabilities_message(integration: &impl GameIntegration) -> lgm_proto::daemon::GameCapabilities {
+    let caps = integration.capabilities();
+    lgm_proto::daemon::GameCapabilities {
+        family: integration.family().into(),
+        launch_mode: match integration.launch_mode() {
+            LaunchMode::Steam => "steam",
+            LaunchMode::Prism => "prism",
+            LaunchMode::Unavailable => "unavailable",
+        }
+        .into(),
+        can_import: caps.import,
+        can_manage_mods: caps.manage_mods,
+        can_prepare: caps.prepare,
+        can_activate: caps.activate,
+        can_launch: caps.launch,
+        can_settings: caps.settings,
+        can_conflicts: caps.conflicts,
+        can_nexus: caps.nexus,
+        can_load_order: caps.load_order,
+    }
+}
+
 #[tonic::async_trait]
 impl Lgmd for DaemonService {
+    async fn minecraft_workspace(
+        &self,
+        request: Request<lgm_proto::daemon::MinecraftWorkspaceRequest>,
+    ) -> Result<Response<lgm_proto::daemon::MinecraftWorkspaceReply>, Status> {
+        let paths = self.paths.clone();
+        let database = self.database.clone();
+        let request = request.into_inner();
+        let workspace_json = if matches!(
+            request.action.as_str(),
+            "identify_sources" | "refresh_sources"
+        ) {
+            minecraft_workspace::identify(paths, database, request)
+                .await
+                .map_err(|error| Status::failed_precondition(format!("{error:#}")))?
+        } else {
+            tokio::task::spawn_blocking(move || {
+                minecraft_workspace::execute(&paths, &database, request)
+            })
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?
+            .map_err(|error| Status::failed_precondition(format!("{error:#}")))?
+        };
+        Ok(Response::new(lgm_proto::daemon::MinecraftWorkspaceReply {
+            workspace_json,
+        }))
+    }
     type WatchOperationStream =
         Pin<Box<dyn Stream<Item = Result<Operation, Status>> + Send + 'static>>;
 
@@ -79,10 +166,13 @@ impl Lgmd for DaemonService {
         request: Request<ListGamesRequest>,
     ) -> Result<Response<ListGamesReply>, Status> {
         if request.into_inner().refresh {
-            let discovered = tokio::task::spawn_blocking(lgm_core::steam::discover_cyberpunk)
-                .await
-                .map_err(|error| Status::internal(format!("game discovery task failed: {error}")))?
-                .map_err(|error| Status::internal(format!("game discovery failed: {error}")))?;
+            let discovered =
+                tokio::task::spawn_blocking(|| Integration::cyberpunk().discover_steam())
+                    .await
+                    .map_err(|error| {
+                        Status::internal(format!("game discovery task failed: {error}"))
+                    })?
+                    .map_err(|error| Status::internal(format!("game discovery failed: {error}")))?;
             self.database
                 .store_discovery(discovered.as_ref())
                 .map_err(|error| Status::internal(format!("store game discovery: {error}")))?;
@@ -92,29 +182,80 @@ impl Lgmd for DaemonService {
             .list_games()
             .map_err(|error| Status::internal(format!("list games: {error}")))?
             .into_iter()
-            .map(|game| Game {
-                app_id: game.app_id,
-                name: game.name,
-                platform: game.platform,
-                install_path: game.install_path,
-                build_id: game.build_id,
-                runtime: game.runtime,
-                state: game.state,
+            .map(|game| -> Result<Game> {
+                Ok(Game {
+                    capabilities: Some(capabilities_message(&Integration::parse(&game.app_id)?)),
+                    app_id: game.app_id,
+                    name: game.name,
+                    platform: game.platform,
+                    install_path: game.install_path,
+                    build_id: game.build_id,
+                    runtime: game.runtime,
+                    state: game.state,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()
+            .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(ListGamesReply { games }))
+    }
+
+    async fn list_prism_instances(
+        &self,
+        request: Request<lgm_proto::daemon::ListPrismInstancesRequest>,
+    ) -> Result<Response<lgm_proto::daemon::ListPrismInstancesReply>, Status> {
+        let directory = request.into_inner().instances_directory;
+        let discovered = tokio::task::spawn_blocking(move || minecraft::discover(&directory))
+            .await
+            .map_err(|error| Status::internal(format!("Prism discovery task failed: {error}")))?
+            .map_err(|error| {
+                Status::invalid_argument(format!("Prism discovery failed: {error:#}"))
+            })?;
+        Ok(Response::new(discovered))
+    }
+
+    async fn delete_minecraft_instance(
+        &self,
+        request: Request<lgm_proto::daemon::DeleteMinecraftInstanceRequest>,
+    ) -> Result<Response<lgm_proto::daemon::DeleteMinecraftInstanceReply>, Status> {
+        let paths = self.paths.clone();
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || {
+            minecraft_workspace::delete_instance(&paths, &database, request.into_inner())
+        })
+        .await
+        .map_err(|error| Status::internal(format!("Instance deletion task failed: {error}")))?
+        .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
+        Ok(Response::new(
+            lgm_proto::daemon::DeleteMinecraftInstanceReply {},
+        ))
+    }
+
+    async fn list_game_sessions(
+        &self,
+        request: Request<SessionRequest>,
+    ) -> Result<Response<lgm_proto::daemon::GameSessionsReply>, Status> {
+        let id = request.into_inner().game_app_id;
+        require_integration(&id, Capability::ReadRegistry)?;
+        let session_ids = self
+            .database
+            .session_ids_for_game(&id)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(lgm_proto::daemon::GameSessionsReply {
+            session_ids,
+        }))
     }
 
     async fn preview_archive(
         &self,
         request: Request<PreviewArchiveRequest>,
     ) -> Result<Response<ArchivePreviewReply>, Status> {
-        let path = PathBuf::from(request.into_inner().path);
-        let preview =
-            tokio::task::spawn_blocking(move || lgm_core::archive::preview_archive(&path))
-                .await
-                .map_err(|error| Status::internal(format!("archive preview task failed: {error}")))?
-                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let request = request.into_inner();
+        let integration = require_integration(&request.game_id, Capability::Import)?;
+        let path = PathBuf::from(request.path);
+        let preview = tokio::task::spawn_blocking(move || integration.preview_archive(&path))
+            .await
+            .map_err(|error| Status::internal(format!("archive preview task failed: {error}")))?
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let files = preview
             .files
             .into_iter()
@@ -146,9 +287,7 @@ impl Lgmd for DaemonService {
         request: Request<ImportArchiveRequest>,
     ) -> Result<Response<ImportArchiveReply>, Status> {
         let request = request.into_inner();
-        if request.game_app_id != lgm_core::steam::CYBERPUNK_APP_ID {
-            return Err(Status::invalid_argument("unsupported game"));
-        }
+        let integration = require_integration(&request.game_app_id, Capability::Import)?;
         let name = validate_mod_name(&request.name).map_err(Status::invalid_argument)?;
         let paths = self.paths.clone();
         let database = self.database.clone();
@@ -156,10 +295,12 @@ impl Lgmd for DaemonService {
             import_archive_inner_with_progress(
                 &paths,
                 &database,
+                integration.game_id(),
                 &PathBuf::from(request.path),
                 &request.expected_sha256,
                 &name,
                 &archive_mappings(request.mappings),
+                &request.update_mod_id,
                 |_, _, _| Ok(()),
             )
         })
@@ -176,9 +317,7 @@ impl Lgmd for DaemonService {
         request: Request<ImportArchiveRequest>,
     ) -> Result<Response<Operation>, Status> {
         let request = request.into_inner();
-        if request.game_app_id != lgm_core::steam::CYBERPUNK_APP_ID {
-            return Err(Status::invalid_argument("unsupported game"));
-        }
+        let integration = require_integration(&request.game_app_id, Capability::Import)?;
         let name = validate_mod_name(&request.name).map_err(Status::invalid_argument)?;
         let operation_id = Uuid::new_v4().to_string();
         let operation = self
@@ -187,30 +326,53 @@ impl Lgmd for DaemonService {
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
         let paths = self.paths.clone();
         let database = self.database.clone();
-        tokio::task::spawn_blocking(move || {
-            let result = import_archive_inner_with_progress(
-                &paths,
-                &database,
-                &PathBuf::from(request.path),
-                &request.expected_sha256,
-                &name,
-                &archive_mappings(request.mappings),
-                |completed, total, message| {
-                    if database.operation_cancel_requested(&operation_id)? {
-                        bail!("operation cancelled");
-                    }
-                    database.update_operation_progress(&operation_id, completed, total, message)
-                },
-            );
+        tokio::spawn(async move {
+            let import_paths = paths.clone();
+            let import_database = database.clone();
+            let import_id = operation_id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                import_archive_inner_with_progress(
+                    &import_paths,
+                    &import_database,
+                    integration.game_id(),
+                    &PathBuf::from(request.path),
+                    &request.expected_sha256,
+                    &name,
+                    &archive_mappings(request.mappings),
+                    &request.update_mod_id,
+                    |completed, total, message| {
+                        if import_database.operation_cancel_requested(&import_id)? {
+                            bail!("operation cancelled");
+                        }
+                        import_database
+                            .update_operation_progress(&import_id, completed, total, message)
+                    },
+                )
+            })
+            .await;
             match result {
-                Ok(imported) => {
-                    let _ = database.finish_operation(&operation_id, &imported.id);
+                Ok(Ok(imported)) => {
+                    if let Err(error) = source_operation::complete_import(
+                        paths,
+                        database.clone(),
+                        &operation_id,
+                        imported,
+                    )
+                    .await
+                    {
+                        let _ = database.fail_operation(&operation_id, &error.to_string(), false);
+                    }
                 }
-                Err(error) => {
+                failure => {
+                    let error = match failure {
+                        Ok(Err(error)) => error.to_string(),
+                        Err(error) => format!("archive import task failed: {error}"),
+                        Ok(Ok(_)) => unreachable!(),
+                    };
                     let cancelled = database
                         .operation_cancel_requested(&operation_id)
                         .unwrap_or(false);
-                    let _ = database.fail_operation(&operation_id, &error.to_string(), cancelled);
+                    let _ = database.fail_operation(&operation_id, &error, cancelled);
                 }
             }
         });
@@ -221,9 +383,11 @@ impl Lgmd for DaemonService {
         &self,
         request: Request<ListModsRequest>,
     ) -> Result<Response<ListModsReply>, Status> {
+        let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::ReadRegistry)?;
         let mods = self
             .database
-            .list_mods(&request.into_inner().game_app_id)
+            .list_mods(&request.game_app_id)
             .map_err(|error| Status::internal(format!("list mods: {error}")))?
             .into_iter()
             .map(stored_mod_message)
@@ -235,12 +399,19 @@ impl Lgmd for DaemonService {
         &self,
         request: Request<GetModRequest>,
     ) -> Result<Response<GetModReply>, Status> {
+        let request = request.into_inner();
+        require_mod_integration(&self.database, &request.mod_id, Capability::ReadRegistry)?;
         let details = self
             .database
-            .get_mod(&request.into_inner().mod_id)
+            .get_mod(&request.mod_id)
             .map_err(|error| Status::internal(format!("read mod: {error}")))?
             .ok_or_else(|| Status::not_found("mod does not exist"))?;
+        let versions = self
+            .database
+            .list_versions(&request.mod_id)
+            .map_err(|error| Status::internal(format!("read mod versions: {error}")))?;
         Ok(Response::new(GetModReply {
+            versions: versions.into_iter().map(mod_version_message).collect(),
             nexus: details.nexus.map(nexus_source_message),
             r#mod: Some(stored_mod_message(details.r#mod)),
             files: details
@@ -269,12 +440,14 @@ impl Lgmd for DaemonService {
         request: Request<lgm_proto::daemon::IdentifyModSourceRequest>,
     ) -> Result<Response<lgm_proto::daemon::NexusSource>, Status> {
         let request = request.into_inner();
+        let integration =
+            require_mod_integration(&self.database, &request.mod_id, Capability::Nexus)?;
         let _permit = nexus::LOOKUP_LOCK
             .try_acquire()
             .map_err(|_| Status::resource_exhausted("another Nexus lookup is in progress"))?;
         let (version_id, sha256, format) = self
             .database
-            .archive_identity(&request.mod_id)
+            .archive_identity(integration.game_id(), &request.mod_id)
             .map_err(|e| Status::not_found(e.to_string()))?;
         let previous = self
             .database
@@ -319,9 +492,7 @@ impl Lgmd for DaemonService {
         request: Request<lgm_proto::daemon::IdentifySourcesRequest>,
     ) -> Result<Response<Operation>, Status> {
         let request = request.into_inner();
-        if request.game_app_id != lgm_core::steam::CYBERPUNK_APP_ID {
-            return Err(Status::invalid_argument("unsupported game"));
-        }
+        require_integration(&request.game_app_id, Capability::Nexus)?;
         let permit = nexus::LOOKUP_LOCK
             .try_acquire()
             .map_err(|_| Status::resource_exhausted("another Nexus lookup is in progress"))?;
@@ -344,6 +515,31 @@ impl Lgmd for DaemonService {
         Ok(Response::new(stored_operation_message(operation)))
     }
 
+    async fn start_check_nexus_updates(
+        &self,
+        request: Request<lgm_proto::daemon::CheckNexusUpdatesRequest>,
+    ) -> Result<Response<Operation>, Status> {
+        let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::Nexus)?;
+        let permit = nexus::LOOKUP_LOCK
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("another Nexus lookup is in progress"))?;
+        let id = Uuid::new_v4().to_string();
+        let operation = self
+            .database
+            .create_operation(&id, "check_nexus_updates", &request.game_app_id)
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        let database = self.database.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(error) = nexus_updates::run(database.clone(), &id, request.refresh).await {
+                let cancelled = database.operation_cancel_requested(&id).unwrap_or(false);
+                let _ = database.fail_operation(&id, &error.to_string(), cancelled);
+            }
+        });
+        Ok(Response::new(stored_operation_message(operation)))
+    }
+
     async fn select_mod_source(
         &self,
         request: Request<lgm_proto::daemon::SelectModSourceRequest>,
@@ -352,6 +548,7 @@ impl Lgmd for DaemonService {
             .try_acquire()
             .map_err(|_| Status::resource_exhausted("another Nexus lookup is in progress"))?;
         let request = request.into_inner();
+        require_mod_integration(&self.database, &request.mod_id, Capability::Nexus)?;
         let source = self
             .database
             .select_nexus_source(&request.mod_id, request.file_id)
@@ -364,6 +561,7 @@ impl Lgmd for DaemonService {
         request: Request<RenameModRequest>,
     ) -> Result<Response<Mod>, Status> {
         let request = request.into_inner();
+        require_mod_integration(&self.database, &request.mod_id, Capability::ManageMods)?;
         let name = validate_mod_name(&request.name).map_err(Status::invalid_argument)?;
         let updated = self
             .database
@@ -376,9 +574,11 @@ impl Lgmd for DaemonService {
         &self,
         request: Request<RemoveModRequest>,
     ) -> Result<Response<Mod>, Status> {
+        let request = request.into_inner();
+        require_mod_integration(&self.database, &request.mod_id, Capability::ManageMods)?;
         let removed = self
             .database
-            .remove_mod(&request.into_inner().mod_id)
+            .remove_mod(&request.mod_id)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         Ok(Response::new(stored_mod_message(removed)))
     }
@@ -388,6 +588,7 @@ impl Lgmd for DaemonService {
         request: Request<SetModEnabledRequest>,
     ) -> Result<Response<SetModEnabledReply>, Status> {
         let request = request.into_inner();
+        require_mod_integration(&self.database, &request.mod_id, Capability::ManageMods)?;
         let updated = self
             .database
             .set_mod_enabled(&request.mod_id, request.enabled)
@@ -397,13 +598,103 @@ impl Lgmd for DaemonService {
         }))
     }
 
+    async fn set_all_mods_enabled(
+        &self,
+        request: Request<SetAllModsEnabledRequest>,
+    ) -> Result<Response<ListModsReply>, Status> {
+        let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::ManageMods)?;
+        self.database
+            .set_all_mods_enabled(&request.game_app_id, request.enabled)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        let mods = self
+            .database
+            .list_mods(&request.game_app_id)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(ListModsReply {
+            mods: mods.into_iter().map(stored_mod_message).collect(),
+        }))
+    }
+
+    async fn list_mod_configurations(
+        &self,
+        request: Request<ListModsRequest>,
+    ) -> Result<Response<ModConfigurations>, Status> {
+        let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::ReadRegistry)?;
+        let configurations = self
+            .database
+            .list_configurations(&request.game_app_id)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(ModConfigurations {
+            configurations: configurations
+                .into_iter()
+                .map(configuration_message)
+                .collect(),
+        }))
+    }
+
+    async fn save_mod_configuration(
+        &self,
+        request: Request<SaveModConfigurationRequest>,
+    ) -> Result<Response<ModConfiguration>, Status> {
+        let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::ManageMods)?;
+        let saved = self
+            .database
+            .save_configuration(&request.game_app_id, &request.name)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(Response::new(configuration_message(saved)))
+    }
+
+    async fn apply_mod_configuration(
+        &self,
+        request: Request<ModConfigurationRequest>,
+    ) -> Result<Response<ListModsReply>, Status> {
+        let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::ManageMods)?;
+        self.database
+            .apply_configuration(&request.game_app_id, &request.configuration_id)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        let mods = self
+            .database
+            .list_mods(&request.game_app_id)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(ListModsReply {
+            mods: mods.into_iter().map(stored_mod_message).collect(),
+        }))
+    }
+
+    async fn delete_mod_configuration(
+        &self,
+        request: Request<ModConfigurationRequest>,
+    ) -> Result<Response<ModConfigurations>, Status> {
+        let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::ManageMods)?;
+        self.database
+            .delete_configuration(&request.game_app_id, &request.configuration_id)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        let configurations = self
+            .database
+            .list_configurations(&request.game_app_id)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(ModConfigurations {
+            configurations: configurations
+                .into_iter()
+                .map(configuration_message)
+                .collect(),
+        }))
+    }
+
     async fn list_conflicts(
         &self,
         request: Request<ListConflictsRequest>,
     ) -> Result<Response<ListConflictsReply>, Status> {
+        let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::ReadRegistry)?;
         let conflicts = self
             .database
-            .list_conflicts(&request.into_inner().game_app_id)
+            .list_conflicts(&request.game_app_id)
             .map_err(|error| Status::internal(format!("list conflicts: {error}")))?
             .into_iter()
             .map(stored_conflict_message)
@@ -416,6 +707,7 @@ impl Lgmd for DaemonService {
         request: Request<SetConflictWinnerRequest>,
     ) -> Result<Response<SetConflictWinnerReply>, Status> {
         let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::Conflicts)?;
         let conflict = self
             .database
             .set_conflict_winner(
@@ -434,9 +726,7 @@ impl Lgmd for DaemonService {
         request: Request<PrepareRequest>,
     ) -> Result<Response<PrepareReply>, Status> {
         let app_id = request.into_inner().game_app_id;
-        if app_id != lgm_core::steam::CYBERPUNK_APP_ID {
-            return Err(Status::invalid_argument("unsupported game"));
-        }
+        require_integration(&app_id, Capability::Prepare)?;
         let paths = self.paths.clone();
         let database = self.database.clone();
         let reply = tokio::task::spawn_blocking(move || prepare_inner(&paths, &database, &app_id))
@@ -450,9 +740,11 @@ impl Lgmd for DaemonService {
         &self,
         request: Request<PreparationStatusRequest>,
     ) -> Result<Response<PreparationStatusReply>, Status> {
+        let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::ReadRegistry)?;
         let status = self
             .database
-            .latest_preparation(&request.into_inner().game_app_id)
+            .latest_preparation(&request.game_app_id)
             .map_err(|error| Status::internal(format!("read preparation status: {error}")))?;
         Ok(Response::new(match status {
             Some(value) => PreparationStatusReply {
@@ -478,6 +770,7 @@ impl Lgmd for DaemonService {
         request: Request<VerifyGenerationRequest>,
     ) -> Result<Response<VerifyGenerationReply>, Status> {
         let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::Prepare)?;
         let generation_id = if request.generation_id.is_empty() {
             self.database
                 .latest_preparation(&request.game_app_id)
@@ -518,11 +811,9 @@ impl Lgmd for DaemonService {
         request: Request<StartPrepareRequest>,
     ) -> Result<Response<Operation>, Status> {
         let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::Prepare)?;
         let app_id = request.game_app_id;
         let redmod_order = request.redmod_order;
-        if app_id != lgm_core::steam::CYBERPUNK_APP_ID {
-            return Err(Status::invalid_argument("unsupported game"));
-        }
         let operation_id = Uuid::new_v4().to_string();
         let operation = self
             .database
@@ -620,6 +911,7 @@ impl Lgmd for DaemonService {
         request: Request<SessionRequest>,
     ) -> Result<Response<Session>, Status> {
         let app_id = request.into_inner().game_app_id;
+        require_integration(&app_id, Capability::ReadRegistry)?;
         let session = self
             .database
             .active_session(&app_id)
@@ -651,8 +943,12 @@ impl Lgmd for DaemonService {
                     .map(|session| stored_session_message(session, false))
                     .unwrap_or_default();
                 reply.game_app_id = app_id;
-                reply.launch_options =
-                    steam_launch_options().map_err(|error| Status::internal(error.to_string()))?;
+                if Integration::parse(&reply.game_app_id)
+                    .is_ok_and(|integration| integration.launch_mode() == LaunchMode::Steam)
+                {
+                    reply.launch_options = steam_launch_options()
+                        .map_err(|error| Status::internal(error.to_string()))?;
+                }
                 attach_session_report(&self.paths, &self.database, &mut reply);
                 reply
             }
@@ -664,9 +960,7 @@ impl Lgmd for DaemonService {
         request: Request<ActivateRequest>,
     ) -> Result<Response<Session>, Status> {
         let app_id = request.into_inner().game_app_id;
-        if app_id != lgm_core::steam::CYBERPUNK_APP_ID {
-            return Err(Status::invalid_argument("unsupported game"));
-        }
+        require_integration(&app_id, Capability::Activate)?;
         let paths = self.paths.clone();
         let database = self.database.clone();
         let session =
@@ -694,12 +988,10 @@ impl Lgmd for DaemonService {
 
     async fn launch(&self, request: Request<ActivateRequest>) -> Result<Response<Session>, Status> {
         let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::Launch)?;
         let app_id = request.game_app_id;
         let diagnostic_logging = request.diagnostic_logging;
         let deployment_only = request.deployment_only;
-        if app_id != lgm_core::steam::CYBERPUNK_APP_ID {
-            return Err(Status::invalid_argument("unsupported game"));
-        }
         let paths = self.paths.clone();
         let database = self.database.clone();
         let session = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -724,7 +1016,7 @@ impl Lgmd for DaemonService {
                 return Err(error);
             }
             match ProcessCommand::new("steam")
-                .args(["-applaunch", "1091500", "--launcher-skip"])
+                .args(Integration::parse(&app_id)?.launch_arguments()?)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -759,6 +1051,7 @@ impl Lgmd for DaemonService {
         request: Request<ClaimLaunchRequest>,
     ) -> Result<Response<LaunchTicket>, Status> {
         let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::Launch)?;
         let app_id = request.game_app_id;
         let session = self
             .database
@@ -776,11 +1069,14 @@ impl Lgmd for DaemonService {
             .generation(&session.generation_id)
             .map_err(|error| Status::internal(error.to_string()))?
             .ok_or_else(|| Status::failed_precondition("generation is missing"))?;
-        let entry = generation
-            .entries
-            .first()
-            .ok_or_else(|| Status::failed_precondition("generation contains no mod files"))?;
-        let visibility_probe = Path::new(&session.mount_root).join(&entry.destination);
+        let visibility_probe = launch_visibility_probe(&session, &generation).map_err(|error| {
+            let _ = self.database.set_launch_state(&session.id, "ambiguous");
+            let _ = self.database.mark_session_recovery_required(
+                &session.id,
+                &format!("Steam launch handoff failed: {error}. Deactivate before retrying."),
+            );
+            Status::failed_precondition(error.to_string())
+        })?;
         let build_path = self
             .paths
             .sessions_dir
@@ -871,19 +1167,18 @@ impl Lgmd for DaemonService {
         &self,
         request: Request<SessionRequest>,
     ) -> Result<Response<SettingsStatus>, Status> {
-        settings_status_inner(
-            &self.paths,
-            &self.database,
-            &request.into_inner().game_app_id,
-        )
-        .map(Response::new)
-        .map_err(|error| Status::failed_precondition(error.to_string()))
+        let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::Settings)?;
+        settings_status_inner(&self.paths, &self.database, &request.game_app_id)
+            .map(Response::new)
+            .map_err(|error| Status::failed_precondition(error.to_string()))
     }
     async fn reset_settings(
         &self,
         request: Request<ResetSettingsRequest>,
     ) -> Result<Response<SettingsStatus>, Status> {
         let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::Settings)?;
         let status = settings_status_inner(&self.paths, &self.database, &request.game_app_id)
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
         if !status
@@ -903,6 +1198,163 @@ impl Lgmd for DaemonService {
         }))
         .await
     }
+
+    async fn set_mod_version(
+        &self,
+        request: Request<ModVersionRequest>,
+    ) -> Result<Response<Mod>, Status> {
+        let request = request.into_inner();
+        require_mod_integration(&self.database, &request.mod_id, Capability::ManageMods)?;
+        let updated = self
+            .database
+            .set_active_version(&request.mod_id, &request.version_id)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(Response::new(stored_mod_message(updated)))
+    }
+
+    async fn delete_mod_version(
+        &self,
+        request: Request<ModVersionRequest>,
+    ) -> Result<Response<Mod>, Status> {
+        let request = request.into_inner();
+        require_mod_integration(&self.database, &request.mod_id, Capability::ManageMods)?;
+        let updated = self
+            .database
+            .delete_version(&request.mod_id, &request.version_id)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(Response::new(stored_mod_message(updated)))
+    }
+
+    async fn merge_mods(
+        &self,
+        request: Request<MergeModsRequest>,
+    ) -> Result<Response<Mod>, Status> {
+        let request = request.into_inner();
+        let target = require_mod_integration(
+            &self.database,
+            &request.target_mod_id,
+            Capability::ManageMods,
+        )?;
+        let source = require_mod_integration(
+            &self.database,
+            &request.source_mod_id,
+            Capability::ManageMods,
+        )?;
+        if target.game_id() != source.game_id() {
+            return Err(Status::invalid_argument(
+                "both mods must belong to the same game",
+            ));
+        }
+        let merged = self
+            .database
+            .merge_mods(&request.target_mod_id, &request.source_mod_id)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(Response::new(stored_mod_message(merged)))
+    }
+
+    async fn find_mod_matches(
+        &self,
+        request: Request<FindModMatchesRequest>,
+    ) -> Result<Response<ModMatches>, Status> {
+        let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::ReadRegistry)?;
+        if request.destinations.len() > 100_000 || request.archive_name.len() > 4096 {
+            return Err(Status::invalid_argument("archive is too large to match"));
+        }
+        let installed = self
+            .database
+            .match_inputs(&request.game_app_id)
+            .map_err(|error| Status::internal(format!("read mods: {error}")))?;
+        let matches = if request.mod_id.is_empty() {
+            let destinations = request
+                .destinations
+                .iter()
+                .filter(|path| !path.is_empty())
+                .map(|path| path.to_lowercase())
+                .collect();
+            mod_matching::find_matches(
+                &mod_matching::Subject {
+                    name: &request.archive_name,
+                    file_name: &request.archive_name,
+                    nexus_mod_id: 0,
+                    destinations: &destinations,
+                    exclude_mod_id: None,
+                },
+                &installed,
+            )
+        } else {
+            let subject = installed
+                .iter()
+                .find(|item| item.mod_id == request.mod_id)
+                .ok_or_else(|| Status::not_found("mod does not exist"))?;
+            mod_matching::find_matches(
+                &mod_matching::Subject {
+                    name: &subject.name,
+                    file_name: &subject.original_filename,
+                    nexus_mod_id: subject.nexus_mod_id,
+                    destinations: &subject.destinations,
+                    exclude_mod_id: Some(&subject.mod_id),
+                },
+                &installed,
+            )
+        };
+        Ok(Response::new(ModMatches {
+            matches: matches.into_iter().map(mod_match_message).collect(),
+        }))
+    }
+
+    async fn find_duplicate_mods(
+        &self,
+        request: Request<ListModsRequest>,
+    ) -> Result<Response<DuplicateMods>, Status> {
+        let request = request.into_inner();
+        require_integration(&request.game_app_id, Capability::ReadRegistry)?;
+        let installed = self
+            .database
+            .match_inputs(&request.game_app_id)
+            .map_err(|error| Status::internal(format!("read mods: {error}")))?;
+        let pairs = tokio::task::spawn_blocking(move || mod_matching::duplicate_pairs(&installed))
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(DuplicateMods {
+            pairs: pairs
+                .into_iter()
+                .map(|pair| DuplicateMod {
+                    source_mod_id: pair.source_mod_id,
+                    target: Some(mod_match_message(pair.target)),
+                })
+                .collect(),
+        }))
+    }
+}
+
+fn mod_match_message(value: mod_matching::Match) -> ModMatch {
+    ModMatch {
+        mod_id: value.mod_id,
+        mod_name: value.mod_name,
+        version: value.version,
+        confidence: value.confidence.as_str().to_owned(),
+        reasons: value.reasons,
+        shared_files: value.shared_files,
+        added_files: value.added_files,
+        removed_files: value.removed_files,
+    }
+}
+
+fn mod_version_message(value: database::StoredVersion) -> ModVersion {
+    ModVersion {
+        id: value.id,
+        archive_hash: value.archive_hash,
+        archive_format: value.archive_format,
+        imported_at: value.imported_at,
+        file_count: value.file_count,
+        original_filename: value.original_filename,
+        archive_size: value.archive_size,
+        version: value.version,
+        version_from_filename: value.version_from_filename,
+        nexus_file_id: value.nexus_file_id,
+        active: value.active,
+    }
 }
 
 fn settings_status_inner(
@@ -910,6 +1362,7 @@ fn settings_status_inner(
     database: &Database,
     app_id: &str,
 ) -> Result<SettingsStatus> {
+    Integration::parse(app_id)?.require(Capability::Settings)?;
     let Some(prepared) = database.latest_preparation(app_id)? else {
         return Ok(SettingsStatus::default());
     };
@@ -920,7 +1373,7 @@ fn settings_status_inner(
         Path::new(&generation.manifest_path),
         &generation.manifest_hash,
     )?;
-    let policy = lgm_core::policy::WritePolicy::cp77(&resolved, Path::new(""));
+    let policy = Integration::parse(app_id)?.write_policy(&resolved, Path::new(""))?;
     let resets = database.settings_resets(app_id)?;
     let mut seen = std::collections::BTreeSet::new();
     let mut decisions = Vec::new();
@@ -989,10 +1442,13 @@ fn activate_inner(
 ) -> Result<database::StoredSession> {
     use lgmfs::mountinfo::{identity_for, verify_lgm_mount};
 
+    let integration = Integration::parse(app_id)?;
+    integration.require(Capability::Activate)?;
+
     if let Some(session) = database.active_session(app_id)? {
         bail!("session {} is already {}", session.id, session.state);
     }
-    if cyberpunk_is_running()? {
+    if game_is_running(app_id)? {
         bail!("Cyberpunk 2077 is already running; close it before activating mods");
     }
     let prepared = database
@@ -1001,9 +1457,12 @@ fn activate_inner(
     if prepared.state != "prepared" {
         bail!("the current mod loadout is not prepared");
     }
-    let discovered = lgm_core::steam::discover_cyberpunk()?
+    let discovered = integration
+        .discover_steam()?
         .context("Cyberpunk 2077 is no longer discoverable through Steam")?;
-    verify_generation_against(
+    // The worker verifies payload bytes before mounting and reports progress.
+    // Keep the registry/build/baseline gates here without a duplicate hash pass.
+    let resolved = verify_generation_binding(
         paths,
         database,
         &prepared.generation_id,
@@ -1014,23 +1473,21 @@ fn activate_inner(
         .generation(&prepared.generation_id)?
         .context("prepared generation is missing")?;
     let mut mount_root = select_mount_root(&generation)?;
-    let resolved = lgm_core::projection::ProjectionGeneration::read_verified(
-        Path::new(&generation.manifest_path),
-        &generation.manifest_hash,
-    )?;
-    let redmod_order = lgm_core::redmod::order(&resolved)?;
+    let redmod_order = integration.load_order(&resolved)?;
     let redmod_build = gameplay && !redmod_order.is_empty();
     if redmod_build {
         mount_root = PathBuf::from(&generation.baseline.install_path).canonicalize()?;
     }
     let prefix = mount_root.strip_prefix(Path::new(&generation.baseline.install_path))?;
-    let gameplay_policy = gameplay.then(|| {
-        if redmod_build {
+    let gameplay_policy = if gameplay {
+        Some(if redmod_build {
             lgm_core::policy::WritePolicy::redmod_build(&resolved)
         } else {
-            lgm_core::policy::WritePolicy::cp77(&resolved, prefix)
-        }
-    });
+            integration.write_policy(&resolved, prefix)?
+        })
+    } else {
+        None
+    };
     if gameplay
         && settings_status_inner(paths, database, app_id)?
             .decisions
@@ -1093,11 +1550,6 @@ fn activate_inner(
         }
         lgm_core::session_report::write_atomic(&session_root.join("policy.json"), policy)?;
     }
-    let worker_log = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(session_root.join("worker.log"))?;
     database.create_session(
         &session_id,
         app_id,
@@ -1114,6 +1566,12 @@ fn activate_inner(
         bail!(error);
     }
     let mut worker_command = ProcessCommand::new(&worker);
+    worker_command.arg("--prepared-verification-receipt").arg(
+        paths
+            .generations_dir
+            .join(&generation.id)
+            .join("verified-sources.json"),
+    );
     if gameplay {
         let policy_path = session_root.join("policy.json");
         worker_command
@@ -1122,12 +1580,15 @@ fn activate_inner(
             .arg(policy_path);
         if redmod_build {
             worker_command.args(["--redmod-build", "--retain-reservation"]);
+            worker_command
+                .arg("--source-verification-receipt")
+                .arg(session_root.join("verified-sources.json"));
         }
     }
     worker_command
         .arg("--diagnostics")
         .arg(session_root.join("failures.json"));
-    let mut child = match worker_command
+    worker_command
         .arg("--generation")
         .arg(&generation.manifest_path)
         .arg("--generation-sha256")
@@ -1143,20 +1604,28 @@ fn activate_inner(
         .arg("--session-id")
         .arg(&session_id)
         .arg("--mount-token")
-        .arg(&mount_token)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(worker_log.try_clone()?))
-        .stderr(Stdio::from(worker_log))
-        .spawn()
-    {
+        .arg(&mount_token);
+    let child = match lgmfs::supervisor::spawn(
+        worker_command,
+        &session_root,
+        &session_id,
+        &generation.id,
+        if redmod_build {
+            lgm_core::worker::Role::RedmodBuild
+        } else if gameplay {
+            lgm_core::worker::Role::Gameplay
+        } else {
+            lgm_core::worker::Role::Inspection
+        },
+    ) {
         Ok(child) => child,
         Err(error) => {
             database.mark_session_failed(&session_id, &error.to_string())?;
             return Err(error).context("start lgmfs worker");
         }
     };
-    database.set_session_worker(&session_id, child.id())?;
-    let deadline = Instant::now() + Duration::from_secs(8);
+    database.set_session_worker(&session_id, child.identity.pid)?;
+    let mut startup_watch = lgm_core::startup::Watch::new(Instant::now());
     loop {
         if identity_for(&mount_root)?.is_some() {
             if let Err(error) = verify_lgm_mount(&mount_root, &session_id, &mount_token) {
@@ -1165,25 +1634,44 @@ fn activate_inner(
             }
             return database.mark_session_mounted(&session_id);
         }
-        if let Some(status) = child.try_wait()? {
-            let error = format!("lgmfs exited before mounting ({status})");
+        if let Some(status) = child.exited()? {
+            let error = format!("lgmfs exited before mounting ({})", status.describe());
             database.mark_session_failed(&session_id, &error)?;
             bail!(error);
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let error = "lgmfs did not publish its mount within 8 seconds";
+        let progress = lgm_core::worker::progress(&session_root, &session_id, child.identity.pid);
+        if let Some(error) = startup_watch.timeout(Instant::now(), progress) {
+            let _ = child.terminate_startup(&error);
+            let _ = child.wait_exit();
             if identity_for(&mount_root)?.is_some() {
-                database.mark_session_recovery_required(&session_id, error)?;
+                database.mark_session_recovery_required(&session_id, &error)?;
             } else {
                 lgmfs::reservation::ReservationStore::open(&paths.reservations_dir)?
                     .release(&session_id, &mount_token)?;
-                database.mark_session_failed(&session_id, error)?;
+                database.mark_session_failed(&session_id, &error)?;
             }
             bail!(error);
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_for_worker_exit(directory: &Path, session_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match lgm_core::worker::current_record(directory, session_id) {
+            Ok(Some(record))
+                if (record.exit.is_none() || record.state == "exited_pending_logs")
+                    && record
+                        .supervisor
+                        .as_ref()
+                        .is_some_and(lgm_core::worker::Identity::alive) => {}
+            _ => return,
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -1292,6 +1780,7 @@ fn complete_redmod_inner(
     let session = database
         .session(&request.session_id)?
         .context("REDmod session missing")?;
+    Integration::parse(&session.game_app_id)?.require(Capability::LoadOrder)?;
     let (token, state, _) = database
         .launch_record(&session.id)?
         .context("REDmod launch missing")?;
@@ -1307,11 +1796,26 @@ fn complete_redmod_inner(
     let stored = database
         .generation(&record.input_generation)?
         .context("build generation missing")?;
+    if stored.game_app_id != session.game_app_id {
+        bail!("REDmod generation belongs to another game");
+    }
     let input = ProjectionGeneration::read_verified(
         Path::new(&stored.manifest_path),
         &stored.manifest_hash,
     )?;
-    input.verify_sources_beneath(&paths.store_dir)?;
+    if GameId::from_frozen_manifest(&input.game_app_id)?.as_str() != session.game_app_id {
+        bail!("REDmod manifest belongs to another game");
+    }
+    lgm_core::source_verification::verify(
+        &input,
+        &paths.store_dir,
+        Some(lgm_core::source_verification::SessionReceipt {
+            path: &directory.join("verified-sources.json"),
+            session_id: &session.id,
+            mount_token: &session.mount_token,
+        }),
+        |_, _, _| Ok(()),
+    )?;
     let identity = record
         .identity
         .clone()
@@ -1347,7 +1851,7 @@ fn complete_redmod_inner(
         if redmod_producer_running(paths, &session.id, &token)? {
             bail!("REDmod still has live tool processes; refusing transition");
         }
-        if cyberpunk_is_running()? {
+        if game_is_running(&session.game_app_id)? {
             bail!("Cyberpunk started before REDmod transition");
         }
         if redmod::BuildIdentity::capture(&input, &identity.runtime_identity)? != identity {
@@ -1373,6 +1877,11 @@ fn complete_redmod_inner(
             Path::new(&session.mount_root),
             &session.id,
             &session.mount_token,
+        )?;
+        lgm_core::worker::request_shutdown(
+            &directory,
+            &session.id,
+            "REDmod build view replaced by gameplay view",
         )?;
         if !ProcessCommand::new("fusermount3")
             .args(["-u", &session.mount_root])
@@ -1447,7 +1956,8 @@ fn complete_redmod_inner(
         let output = paths.outputs_dir.join(format!("{}-game", session.id));
         fs::create_dir(&output)?;
         fs::set_permissions(&output, fs::Permissions::from_mode(0o700))?;
-        let policy = lgm_core::policy::WritePolicy::cp77(&final_generation, Path::new(""));
+        let policy = Integration::parse(&session.game_app_id)?
+            .write_policy(&final_generation, Path::new(""))?;
         let mut selected = std::collections::BTreeSet::new();
         let resets = database.settings_resets(&session.game_app_id)?;
         for (id, previous, rowid) in database.retained_outputs(&session.game_app_id)? {
@@ -1483,10 +1993,9 @@ fn complete_redmod_inner(
         record.phase = "gameplay".into();
         record.cache_reused = request.exit_code == -2;
         lgm_core::session_report::write_atomic(&directory.join("redmod.json"), &record)?;
-        let log = OpenOptions::new()
-            .append(true)
-            .open(directory.join("worker.log"))?;
-        let mut worker = ProcessCommand::new(worker_executable()?)
+        wait_for_worker_exit(&directory, &session.id);
+        let mut worker_command = ProcessCommand::new(worker_executable()?);
+        worker_command
             .args(["--gameplay", "--generation"])
             .arg(&manifest)
             .arg("--generation-sha256")
@@ -1507,25 +2016,34 @@ fn complete_redmod_inner(
             .arg(directory.join("policy.json"))
             .arg("--diagnostics")
             .arg(directory.join("failures.json"))
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log)
-            .spawn()?;
-        database.set_session_worker(&session.id, worker.id())?;
-        let deadline = Instant::now() + Duration::from_secs(8);
+            .arg("--source-verification-receipt")
+            .arg(directory.join("verified-sources.json"));
+        let worker = lgmfs::supervisor::spawn(
+            worker_command,
+            &directory,
+            &session.id,
+            &final_generation.id,
+            lgm_core::worker::Role::Gameplay,
+        )?;
+        database.set_session_worker(&session.id, worker.identity.pid)?;
+        let mut startup_watch = lgm_core::startup::Watch::new(Instant::now());
         loop {
             if lgmfs::mountinfo::verify_lgm_mount(&gameplay_root, &session.id, &session.mount_token)
                 .is_ok()
             {
                 break;
             }
-            if worker.try_wait()?.is_some() {
-                bail!("gameplay worker exited during REDmod transition");
+            if let Some(exit) = worker.exited()? {
+                bail!(
+                    "gameplay worker exited during REDmod transition: {}",
+                    exit.describe()
+                );
             }
-            if Instant::now() >= deadline {
-                let _ = worker.kill();
-                let _ = worker.wait();
-                bail!("gameplay view timed out after REDmod deployment");
+            let progress = lgm_core::worker::progress(&directory, &session.id, worker.identity.pid);
+            if let Some(error) = startup_watch.timeout(Instant::now(), progress) {
+                let _ = worker.terminate_startup(&error);
+                let _ = worker.wait_exit();
+                bail!("gameplay view startup failed after REDmod deployment: {error}");
             }
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -1539,15 +2057,20 @@ fn complete_redmod_inner(
         record.phase = "failed".into();
         let _ = lgm_core::session_report::write_atomic(&directory.join("redmod.json"), &record);
         database.set_launch_state(&session.id, "ambiguous")?;
+        let scripts = redmod::redscript_errors(Path::new(&session.output_root))
+            .map(|errors| format!(". {errors}"))
+            .unwrap_or_default();
         database.mark_session_recovery_required(
             &session.id,
-            &format!("REDmod deployment failed; game not launched: {error}"),
+            &format!("REDmod deployment failed; game not launched: {error}{scripts}"),
         )?;
     }
     result
 }
 
-fn cyberpunk_is_running() -> Result<bool> {
+fn game_is_running(game_id: &str) -> Result<bool> {
+    let integration = Integration::parse(game_id)?;
+    let executable = integration.executable()?;
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
         if !entry
@@ -1565,7 +2088,7 @@ fn cyberpunk_is_running() -> Result<bool> {
         if lgmfs::launch::matches_executable(
             command_line.split(|byte| *byte == 0).next(),
             &command_name,
-            "Cyberpunk2077.exe",
+            executable,
         ) {
             return Ok(true);
         }
@@ -1586,11 +2109,27 @@ fn deactivate_inner(
     let session = database
         .session(session_id)?
         .context("session does not exist")?;
+    Integration::parse(&session.game_app_id)?.require(Capability::Activate)?;
+    let directory = paths.sessions_dir.join(session_id);
+    if !directory.exists() {
+        fs::create_dir(&directory)?;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+    }
+    let cleanup_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(directory.join("cleanup.lock"))?;
+    cleanup_lock
+        .try_lock_exclusive()
+        .context("session cleanup is already in progress")?;
     if !matches!(session.state.as_str(), "mounted" | "recovery_required") {
         bail!("session is not mounted");
     }
     let mount_root = PathBuf::from(&session.mount_root);
-    if cyberpunk_is_running()? {
+    if game_is_running(&session.game_app_id)? {
         bail!("close Cyberpunk before deactivating the projection");
     }
     let build_lock = paths.sessions_dir.join(session_id).join("redmod.lock");
@@ -1616,16 +2155,12 @@ fn deactivate_inner(
                 database.mark_session_recovery_required(session_id, &error.to_string())?;
                 return Err(error);
             }
-            let status = ProcessCommand::new("fusermount3")
-                .arg("-u")
-                .arg(&mount_root)
-                .status()
-                .context("run fusermount3")?;
-            if !status.success() {
-                let error = "regular unmount failed; the session requires recovery";
-                database.mark_session_recovery_required(session_id, error)?;
-                bail!(error);
-            }
+            lgm_core::worker::request_shutdown(
+                &directory,
+                &session.id,
+                "regular session deactivation",
+            )?;
+            cleanup::regular_unmount(&mount_root, &session.id, &session.mount_token, &directory)?;
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         while identity_for(&mount_root)?.is_some() {
@@ -1636,6 +2171,7 @@ fn deactivate_inner(
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        wait_for_worker_exit(&directory, &session.id);
         ReservationStore::open(&paths.reservations_dir)?
             .release(&session.id, &session.mount_token)?;
         if let Some((token, state, _)) = database.launch_record(session_id)? {
@@ -1657,7 +2193,28 @@ fn deactivate_inner(
             if !report.exists() {
                 let directory = paths.sessions_dir.join(&session.id);
                 if let Some(mut health) = collect_session_report(paths, database, &session)? {
+                    let exit_safe =
+                        lgmfs::launch::LaunchRegistration::read(&directory.join("launch.json"))
+                            .is_ok_and(|registration| {
+                                registration.session_id == session.id
+                                    && registration.token == token
+                                    && registration.state == lgmfs::launch::LaunchState::Finished
+                                    && (registration.settings_publishable()
+                                        || health.shutdown_confirmed()
+                                            && registration.exit_status() == "unknown"
+                                            && registration.launcher_exit.as_ref().is_some_and(
+                                                |exit| {
+                                                    exit.code == Some(0)
+                                                        && exit.signal.is_none()
+                                                        && !exit.core_dumped
+                                                },
+                                            ))
+                                    && health.crash.is_none()
+                            });
                     health.cleanup = "unmounted".into();
+                    if !exit_safe {
+                        health.summary = "Game exit was abnormal or unconfirmed; captured settings retained without publication".into();
+                    }
                     if let Some(error) = &session.error {
                         health.summary =
                             format!("Session recovered; settings were not published: {error}");
@@ -1677,12 +2234,13 @@ fn deactivate_inner(
                         &policy,
                         &health.confirmed_owners(&policy),
                         state == "finished"
+                            && exit_safe
+                            && health.failures.dropped == 0
                             && session.error.is_none()
                             && health
-                                .frameworks
+                                .worker_attempts
                                 .iter()
-                                .all(|framework| framework.state == "initialized")
-                            && health.failures.failures.is_empty(),
+                                .all(|attempt| attempt.state == "expected_exit"),
                     )?;
                     lgm_core::session_report::write_atomic(
                         &directory.join("report.json"),
@@ -1711,32 +2269,47 @@ fn deactivate_inner(
     cleanup
 }
 
+/// Empty loadouts still have an identity-checked FUSE view. Probe an original
+/// game file in that view instead of requiring an enabled mod's first file.
+/// The monitor compares the probe's device/inode through the game's /proc root;
+/// this does not bypass projection visibility checks for an unmodded launch.
+fn launch_visibility_probe(
+    session: &database::StoredSession,
+    generation: &database::StoredGeneration,
+) -> Result<PathBuf> {
+    let integration = Integration::parse(&session.game_app_id)?;
+    integration.require(Capability::Launch)?;
+    if session.game_app_id != generation.game_app_id {
+        bail!("session generation belongs to another game");
+    }
+    let destination = generation
+        .entries
+        .first()
+        .map(|entry| entry.destination.as_str())
+        .unwrap_or(integration.executable_path()?);
+    let mount = Path::new(&session.mount_root);
+    let base = Path::new(&generation.baseline.install_path);
+    // Subtree gameplay mounts use game-relative destinations. REDmod's private
+    // build view instead projects the entire game into an external mount root.
+    let path = if mount.starts_with(base) { base } else { mount }.join(destination);
+    if !path.starts_with(mount)
+        || !path.canonicalize()?.starts_with(mount.canonicalize()?)
+        || !path.symlink_metadata()?.file_type().is_file()
+    {
+        bail!("launch visibility probe is not a regular file inside this session's projection");
+    }
+    Ok(path)
+}
+
 fn select_mount_root(generation: &database::StoredGeneration) -> Result<PathBuf> {
-    let game_root = PathBuf::from(&generation.baseline.install_path).canonicalize()?;
-    let mut roots = Vec::new();
-    for entry in &generation.entries {
-        let destination = Path::new(&entry.destination);
-        let mut parent = destination.parent().unwrap_or(Path::new(""));
-        loop {
-            let candidate = game_root.join(parent);
-            if candidate.is_dir() {
-                roots.push(candidate.canonicalize()?);
-                break;
-            }
-            parent = parent.parent().unwrap_or(Path::new(""));
-        }
-    }
-    let mut selected = roots.first().cloned().unwrap_or_else(|| game_root.clone());
-    while roots.iter().any(|root| !root.starts_with(&selected)) {
-        selected = selected
-            .parent()
-            .context("mount-root selection escaped the game installation")?
-            .to_path_buf();
-        if !selected.starts_with(&game_root) {
-            bail!("mount-root selection escaped the game installation");
-        }
-    }
-    Ok(selected)
+    Integration::parse(&generation.game_app_id)?.mount_root(
+        Path::new(&generation.baseline.install_path),
+        &generation
+            .entries
+            .iter()
+            .map(|entry| entry.destination.as_str())
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn prepare_inner(paths: &AppPaths, database: &Database, app_id: &str) -> Result<PrepareReply> {
@@ -1749,7 +2322,8 @@ fn verify_generation_inner(
     generation_id: &str,
     app_id: &str,
 ) -> Result<(u32, Vec<String>)> {
-    let discovered = lgm_core::steam::discover_cyberpunk()?
+    let discovered = Integration::parse(app_id)?
+        .discover_steam()?
         .context("Cyberpunk 2077 is no longer discoverable through Steam")?;
     verify_generation_against(paths, database, generation_id, app_id, &discovered)
 }
@@ -1761,6 +2335,34 @@ fn verify_generation_against(
     app_id: &str,
     discovered: &lgm_core::steam::GameInstallation,
 ) -> Result<(u32, Vec<String>)> {
+    let generation = verify_generation_binding(paths, database, generation_id, app_id, discovered)?;
+    lgm_core::source_verification::verify_prepared(
+        &generation,
+        &paths.store_dir,
+        &paths
+            .generations_dir
+            .join(&generation.id)
+            .join("verified-sources.json"),
+    )?;
+    Ok((
+        generation.entries.len() as u32,
+        vec![
+            "Manifest bytes and schema".into(),
+            "Database generation entries".into(),
+            "Observed baseline binding and root identity".into(),
+            "Current Steam build and installation path".into(),
+            "Selected mod payload sizes and SHA-256 hashes".into(),
+        ],
+    ))
+}
+
+fn verify_generation_binding(
+    paths: &AppPaths,
+    database: &Database,
+    generation_id: &str,
+    app_id: &str,
+    discovered: &lgm_core::steam::GameInstallation,
+) -> Result<lgm_core::projection::ProjectionGeneration> {
     use lgm_core::{baseline::ObservedBaseline, projection::ProjectionGeneration};
 
     let stored = database
@@ -1782,7 +2384,7 @@ fn verify_generation_against(
             .map(|entry| entry.destination.as_str()),
     )?;
     if generation.id != stored.id
-        || generation.game_app_id != stored.game_app_id
+        || GameId::from_frozen_manifest(&generation.game_app_id)?.as_str() != stored.game_app_id
         || generation.baseline_id != stored.baseline.id
         || generation.baseline_identity_sha256 != stored.baseline.identity_hash
         || generation.game_build_id != stored.baseline.build_id
@@ -1803,28 +2405,25 @@ fn verify_generation_against(
         bail!("baseline manifest does not match its database binding");
     }
     baseline.verify_root_identity()?;
-    if discovered.app_id != stored.game_app_id
-        || discovered.build_id != generation.game_build_id
-        || discovered.install_path.canonicalize()? != generation.base_root.canonicalize()?
-    {
-        bail!("the discovered Steam installation no longer matches this generation");
+    if GameId::from_legacy_steam(&discovered.app_id)?.as_str() != stored.game_app_id {
+        bail!("The prepared plan belongs to another Steam game");
+    }
+    if discovered.build_id != generation.game_build_id {
+        bail!(
+            "Steam build changed (prepared {}, installed {}). Refresh LGMod and prepare again.",
+            generation.game_build_id,
+            discovered.build_id
+        );
+    }
+    if discovered.install_path.canonicalize()? != generation.base_root.canonicalize()? {
+        bail!("The Steam installation folder changed. Refresh LGMod and prepare again.");
     }
     let mut manifest_entries = generation.entries.clone();
     manifest_entries.sort_by_key(|entry| entry.destination.to_lowercase());
     if manifest_entries != stored.entries {
         bail!("generation entries do not match the database registry");
     }
-    generation.verify_sources_beneath(&paths.store_dir)?;
-    Ok((
-        generation.entries.len() as u32,
-        vec![
-            "Manifest bytes and schema".into(),
-            "Database generation entries".into(),
-            "Observed baseline binding and root identity".into(),
-            "Current Steam build and installation path".into(),
-            "Selected mod payload sizes and SHA-256 hashes".into(),
-        ],
-    ))
+    Ok(generation)
 }
 
 fn prepare_inner_with_progress(
@@ -1835,6 +2434,9 @@ fn prepare_inner_with_progress(
     mut progress: impl FnMut(u64, u64, &Path) -> Result<()>,
 ) -> Result<PrepareReply> {
     use lgm_core::{baseline::ObservedBaseline, projection::ProjectionGeneration};
+
+    let integration = Integration::parse(app_id)?;
+    integration.require(Capability::Prepare)?;
 
     if database.active_session(app_id)?.is_some() {
         bail!("deactivate the active projection before preparing another loadout");
@@ -1907,7 +2509,10 @@ fn prepare_inner_with_progress(
     };
 
     let generation_id = Uuid::new_v4().to_string();
-    let mut generation = ProjectionGeneration::resolve(
+    let directory = paths.generations_dir.join(&generation_id);
+    fs::create_dir(&directory)?;
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+    let mut generation = ProjectionGeneration::resolve_prepared(
         generation_id.clone(),
         app_id.to_owned(),
         input.game.build_id.clone(),
@@ -1916,6 +2521,8 @@ fn prepare_inner_with_progress(
         stored_baseline.identity_hash.clone(),
         input.candidates,
         &input.choices,
+        &paths.store_dir,
+        &directory.join("verified-sources.json"),
     )?;
     if !requested_order.is_empty() {
         generation.redmod_order = requested_order.to_vec();
@@ -1928,7 +2535,7 @@ fn prepare_inner_with_progress(
             &stored.manifest_hash,
         )?;
         if !previous.redmod_order.is_empty() {
-            let selected = lgm_core::redmod::order(&generation)?;
+            let selected = integration.load_order(&generation)?;
             generation.redmod_order = previous
                 .redmod_order
                 .into_iter()
@@ -1941,10 +2548,7 @@ fn prepare_inner_with_progress(
             }
         }
     }
-    lgm_core::redmod::order(&generation)?;
-    let directory = paths.generations_dir.join(&generation_id);
-    fs::create_dir(&directory)?;
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+    integration.load_order(&generation)?;
     let manifest_path = directory.join("manifest.json");
     let manifest_hash = generation.write_atomic(&manifest_path)?;
     database.register_generation(&generation, &manifest_hash, &manifest_path)?;
@@ -1995,24 +2599,62 @@ fn import_archive_inner(
     import_archive_inner_with_progress(
         paths,
         database,
+        Integration::cyberpunk().game_id(),
         archive,
         expected_sha256,
         name,
         &[],
+        "",
         |_, _, _| Ok(()),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn import_archive_inner_with_progress(
     paths: &AppPaths,
     database: &Database,
+    game_id: &GameId,
     archive: &Path,
     expected_sha256: &str,
     name: &str,
     mappings: &[lgm_core::archive::ArchiveMapping],
+    update_mod_id: &str,
     mut progress: impl FnMut(u64, u64, &str) -> Result<()>,
 ) -> Result<database::StoredMod> {
-    let mod_id = Uuid::new_v4().to_string();
+    Integration::for_id(game_id.clone()).require(Capability::Import)?;
+    let new_version = !update_mod_id.is_empty();
+    if let Some(existing) = database.imported_archive(game_id, expected_sha256)? {
+        // Never trust the caller's hash to identify arbitrary input. Validate
+        // the archive, but avoid extracting or changing the installed entry.
+        progress(0, 0, "Checking already-installed archive")?;
+        let preview = lgm_core::archive::preview_archive_mapped(archive, mappings)?;
+        if preview.sha256 != expected_sha256 {
+            bail!("archive changed since preview");
+        }
+        if new_version && existing.id == update_mod_id {
+            // An older version of this mod: use it again rather than skipping.
+            database.activate_archive(update_mod_id, expected_sha256)?;
+            progress(
+                1,
+                1,
+                "Already installed as a version of this mod; switched to it",
+            )?;
+            return database
+                .get_mod(update_mod_id)?
+                .map(|details| details.r#mod)
+                .context("updated mod missing");
+        }
+        progress(1, 1, "Skipped exact duplicate: already installed")?;
+        return Ok(existing);
+    }
+    let mod_id = if new_version {
+        if database.mod_game_id(update_mod_id)? != *game_id {
+            bail!("The mod to update belongs to another game");
+        }
+        update_mod_id.to_owned()
+    } else {
+        Uuid::new_v4().to_string()
+    };
     let version_id = Uuid::new_v4().to_string();
     let staging = paths.staging_dir.join(format!("import-{version_id}"));
     let mod_root = paths.store_dir.join(&mod_id);
@@ -2036,8 +2678,12 @@ fn import_archive_inner_with_progress(
             operation_total,
             "Publishing extracted payload",
         )?;
-        fs::create_dir(&mod_root)?;
-        fs::set_permissions(&mod_root, fs::Permissions::from_mode(0o700))?;
+        // Merged mods keep earlier versions under their original folder, so a
+        // new version's mod folder may not exist yet.
+        if !new_version || !mod_root.is_dir() {
+            fs::create_dir(&mod_root)?;
+            fs::set_permissions(&mod_root, fs::Permissions::from_mode(0o700))?;
+        }
         let store_path = mod_root.join(&version_id);
         fs::rename(&staging, &store_path).context("publish imported mod into immutable store")?;
         progress(operation_total, operation_total, "Caching original archive")?;
@@ -2048,6 +2694,7 @@ fn import_archive_inner_with_progress(
             "Recording provenance and file registry",
         )?;
         database.register_import(
+            game_id,
             &mod_id,
             &version_id,
             name,
@@ -2057,6 +2704,7 @@ fn import_archive_inner_with_progress(
                 archive_size: archive.metadata()?.len(),
             },
             &extracted,
+            new_version,
         )?;
         registered = true;
         Ok(database
@@ -2068,8 +2716,14 @@ fn import_archive_inner_with_progress(
         if staging.exists() {
             let _ = fs::remove_dir_all(&staging);
         }
-        if mod_root.exists() {
-            let _ = fs::remove_dir_all(&mod_root);
+        // Never remove an existing mod's folder, which holds its other versions.
+        let created = if new_version {
+            mod_root.join(&version_id)
+        } else {
+            mod_root
+        };
+        if created.exists() {
+            let _ = fs::remove_dir_all(&created);
         }
     }
     result
@@ -2114,6 +2768,35 @@ fn nexus_source_message(source: nexus::Source) -> lgm_proto::daemon::NexusSource
     }
 }
 
+fn configuration_message(value: database::StoredConfiguration) -> ModConfiguration {
+    ModConfiguration {
+        id: value.id,
+        name: value.name,
+        created_at: value.created_at,
+        mod_count: value.mod_count,
+        enabled_count: value.enabled_count,
+    }
+}
+
+fn nexus_update_message(value: nexus_updates::Update) -> lgm_proto::daemon::NexusUpdate {
+    lgm_proto::daemon::NexusUpdate {
+        checked_at: value.checked_at,
+        nexus_mod_id: value.nexus_mod_id,
+        installed_file_id: value.installed_file_id,
+        installed_version: value.installed_version,
+        state: value.state,
+        reason: value.reason,
+        latest: value.latest.map(|file| lgm_proto::daemon::NexusUpdateFile {
+            file_id: file.file_id,
+            name: file.name,
+            version: file.version,
+            category: file.category,
+            uploaded_at: file.uploaded_at,
+            changelog: file.changelog,
+        }),
+    }
+}
+
 fn stored_mod_message(value: database::StoredMod) -> Mod {
     Mod {
         id: value.id,
@@ -2126,6 +2809,10 @@ fn stored_mod_message(value: database::StoredMod) -> Mod {
         source_version: value.metadata.source_version,
         nexus_mod_id: value.metadata.nexus_mod_id,
         archive_format: value.metadata.archive_format,
+        nexus_category: value.metadata.nexus_category,
+        nexus_update: value.metadata.nexus_update.map(nexus_update_message),
+        version_count: value.metadata.version_count,
+        version_label: value.metadata.version_label,
     }
 }
 
@@ -2159,6 +2846,13 @@ fn stored_operation_message(value: database::StoredOperation) -> Operation {
 }
 
 fn stored_session_message(value: database::StoredSession, present: bool) -> Session {
+    let launch_options = if Integration::parse(&value.game_app_id)
+        .is_ok_and(|integration| integration.launch_mode() == LaunchMode::Steam)
+    {
+        steam_launch_options().unwrap_or_default()
+    } else {
+        String::new()
+    };
     Session {
         id: value.id,
         game_app_id: value.game_app_id,
@@ -2170,7 +2864,7 @@ fn stored_session_message(value: database::StoredSession, present: bool) -> Sess
         present,
         output_root: value.output_root,
         launch_state: String::new(),
-        launch_options: steam_launch_options().unwrap_or_default(),
+        launch_options,
         report_json: String::new(),
         report_path: String::new(),
     }
@@ -2181,6 +2875,7 @@ fn collect_session_report(
     database: &Database,
     session: &database::StoredSession,
 ) -> Result<Option<lgm_core::session_report::SessionReport>> {
+    Integration::parse(&session.game_app_id)?.require(Capability::Launch)?;
     let directory = paths.sessions_dir.join(&session.id);
     let policy_path = directory.join("policy.json");
     if !policy_path.is_file() {
@@ -2202,14 +2897,83 @@ fn collect_session_report(
             .is_some_and(|record| record.visibility_confirmed),
         &session.state,
     )?;
+    report.worker_attempts = lgm_core::worker::observations(&directory, &session.id)?;
+    report.graceful_shutdown = report.shutdown_confirmed();
+    if let Some(failure) = report
+        .worker_attempts
+        .iter()
+        .find(|attempt| !matches!(attempt.state.as_str(), "running" | "expected_exit"))
+    {
+        report.summary = failure.detail.clone();
+    } else if let Some(error) = &session.error {
+        report.summary = error.clone();
+    }
+    for attempt in &report.worker_attempts {
+        let attempt_dir = lgm_core::worker::attempt_path(&directory, &attempt.record.intent)?;
+        for name in ["stdout.log", "stderr.log", "supervisor.log"] {
+            if let Ok(text) = lgm_core::worker::log_tail(&attempt_dir, name)
+                && !text.is_empty()
+            {
+                report.logs.push(lgm_core::session_report::LogExcerpt {
+                    path: PathBuf::from(format!(
+                        "[worker {:?} {}]/{name}",
+                        attempt.record.intent.role, attempt.record.intent.attempt_id
+                    )),
+                    text,
+                });
+            }
+        }
+    }
     let launch = database.launch_record(&session.id)?;
+    if let Some((_, _, requested_at)) = &launch {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let ended = if session.state == "unmounted" {
+            lgm_core::crash::report_end(&directory.join("report.json")).unwrap_or(now)
+        } else {
+            now
+        };
+        report.crash =
+            lgm_core::crash::latest(&lgm_core::steam::steam_roots(), *requested_at, ended)?;
+        if let Some(crash) = &report.crash {
+            report.logs.push(lgm_core::session_report::LogExcerpt {
+                path: "[Cyberpunk crash report]".into(),
+                text: crash.reason.clone(),
+            });
+            report.summary =
+                "Cyberpunk crashed; settings from this session were quarantined".into();
+        }
+    }
+    if let Some(record) = &registration
+        && record.session_id == session.id
+        && launch
+            .as_ref()
+            .is_some_and(|(token, _, _)| token == &record.token)
+        && record.state == lgmfs::launch::LaunchState::Finished
+    {
+        report.exit_status = Some(record.exit_status().into());
+    }
+    if report.crash.is_some() {
+        report.exit_status = Some("abnormal".into());
+    }
     let token = launch
         .as_ref()
         .map(|(token, _, _)| token.as_str())
         .or_else(|| registration.as_ref().map(|record| record.token.as_str()))
         .unwrap_or_default();
+    if let Some(record) = &registration {
+        report.logs.push(lgm_core::session_report::LogExcerpt {
+            path: "[game and Proton exit observations]".into(),
+            text: serde_json::to_string_pretty(&serde_json::json!({
+                "game_exit": record.game_exit,
+                "launcher_exit": record.launcher_exit,
+                "observations": record.exit_observations,
+                "note": "A leader-only exit is not process completion. Missing evidence is unknown, not success."
+            }))?,
+        });
+    }
     for log in &mut report.logs {
-        log.text = lgm_core::session_report::redact_text(&log.text, token);
+        log.text = lgm_core::session_report::redact_text(&log.text, token)
+            .replace(&session.mount_token, "[mount identity redacted]");
     }
     for framework in &mut report.frameworks {
         framework.evidence = lgm_core::session_report::redact_text(&framework.evidence, token);
@@ -2258,7 +3022,12 @@ fn attach_session_report(paths: &AppPaths, database: &Database, reply: &mut Sess
     let report_path = paths.sessions_dir.join(&reply.id).join("report.json");
     reply.report_path = report_path.display().to_string();
     let result = if !reply.present && report_path.exists() {
-        fs::read_to_string(&report_path).map_err(anyhow::Error::from)
+        (|| -> Result<String> {
+            let mut report: lgm_core::session_report::SessionReport =
+                serde_json::from_reader(File::open(&report_path)?)?;
+            report.refresh_diagnostics();
+            Ok(serde_json::to_string(&report)?)
+        })()
     } else {
         (|| -> Result<String> {
             let session = database
@@ -2277,15 +3046,65 @@ fn attach_session_report(paths: &AppPaths, database: &Database, reply: &mut Sess
     }
 }
 
+fn worker_health_issue(
+    paths: &AppPaths,
+    session: &database::StoredSession,
+) -> Result<Option<String>> {
+    let record = match lgm_core::worker::current_record(
+        &paths.sessions_dir.join(&session.id),
+        &session.id,
+    ) {
+        Ok(record) => record,
+        Err(error) => {
+            return Ok(Some(format!(
+                "Worker evidence is unavailable or invalid: {error}"
+            )));
+        }
+    };
+    if let Some(record) = record {
+        if record.worker.as_ref().map(|identity| identity.pid) != session.worker_pid
+            || record.intent.generation_id != session.generation_id
+        {
+            return Ok(Some(
+                "Worker evidence does not match this session's worker/generation".into(),
+            ));
+        }
+        let alive = record
+            .worker
+            .as_ref()
+            .is_some_and(lgm_core::worker::Identity::alive);
+        let observation = lgm_core::worker::Observation::from_record(record);
+        if observation.state != "running" {
+            return Ok(Some(observation.detail));
+        }
+        if !alive {
+            return Ok(Some(
+                "Filesystem worker stopped; its supervisor's exit record is pending".into(),
+            ));
+        }
+    } else if session
+        .worker_pid
+        .is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+    {
+        return Ok(Some("Legacy filesystem worker disappeared; its exit reason was not recorded and its mount may be disconnected".into()));
+    }
+    Ok(None)
+}
+
 fn reconcile_gameplay(paths: &AppPaths, database: &Database) -> Result<()> {
     use lgmfs::launch::{LaunchRegistration, LaunchState};
-    let Some(session) = database.active_session(lgm_core::steam::CYBERPUNK_APP_ID)? else {
+    let Some(session) = database.active_session(lgm_core::game_id::CYBERPUNK_GAME_ID)? else {
         return Ok(());
     };
     if session.state == "preparing" {
         return Ok(());
     }
-    if recover_absent_projection(paths, database, &session, cyberpunk_is_running()?)? {
+    if recover_absent_projection(
+        paths,
+        database,
+        &session,
+        game_is_running(&session.game_app_id)?,
+    )? {
         return Ok(());
     }
     if session.state == "draining" {
@@ -2305,6 +3124,19 @@ fn reconcile_gameplay(paths: &AppPaths, database: &Database) -> Result<()> {
         database.mark_session_recovery_required(
             &session.id,
             "Projection mount disappeared or changed identity. Close the game and deactivate.",
+        )?;
+        return Ok(());
+    }
+    // A dead FUSE worker is not evidence that Steam moved the installation.
+    if let Some(issue) = worker_health_issue(paths, &session)? {
+        if database.launch_record(&session.id)?.is_some() {
+            database.set_launch_state(&session.id, "ambiguous")?;
+        }
+        database.mark_session_recovery_required(
+            &session.id,
+            &format!(
+                "{issue}. Close the game, then recover this session; captured output is retained."
+            ),
         )?;
         return Ok(());
     }
@@ -2335,7 +3167,7 @@ fn reconcile_gameplay(paths: &AppPaths, database: &Database) -> Result<()> {
     let generation = database
         .generation(&session.generation_id)?
         .context("active generation is missing")?;
-    let current = lgm_core::steam::discover_cyberpunk()?;
+    let current = Integration::parse(&session.game_app_id)?.discover_steam()?;
     if current.as_ref().is_none_or(|game| {
         game.build_id != generation.baseline.build_id
             || game.install_path != Path::new(&generation.baseline.install_path)
@@ -2436,6 +3268,15 @@ async fn main() -> Result<()> {
     let _lock = acquire_process_lock(&paths)?;
     prepare_socket(&paths).await?;
     let database = Arc::new(Database::open(&paths.database)?);
+    if std::env::args().any(|arg| arg == "--repair-retained-settings") {
+        let repaired = repair_retained_settings(
+            &paths,
+            &database,
+            std::env::args().any(|arg| arg == "--dry-run"),
+        )?;
+        println!("{}", serde_json::to_string_pretty(&repaired)?);
+        return Ok(());
+    }
     // Reconcile durable state before accepting activation/launch requests.
     if let Err(error) = reconcile_gameplay(&paths, &database) {
         tracing::warn!(%error, "startup recovery needs attention");
@@ -2485,6 +3326,140 @@ fn acquire_process_lock(paths: &AppPaths) -> Result<File> {
     Ok(lock)
 }
 
+/// Re-evaluate old quarantined revisions without inventing health or changing
+/// any captured bytes. The original reports remain in a private backup.
+fn repair_retained_settings(
+    paths: &AppPaths,
+    database: &Database,
+    dry_run: bool,
+) -> Result<Vec<serde_json::Value>> {
+    let game = lgm_core::game_id::CYBERPUNK_GAME_ID;
+    if database.active_session(game)?.is_some() || game_is_running(game)? {
+        bail!("Close Cyberpunk and finish its session before reviewing retained settings");
+    }
+    let mut results = Vec::new();
+    for (id, output, _) in database.retained_outputs(game)?.into_iter().take(32) {
+        let directory = paths.sessions_dir.join(&id);
+        let marker = directory.join("settings-review-v7.json");
+        if marker.exists() {
+            continue;
+        }
+        let state_path = directory.join("state.json");
+        if !state_path.is_file() {
+            continue;
+        }
+        let previous: lgm_core::state::StateSnapshot =
+            serde_json::from_reader(File::open(&state_path)?)?;
+        if !previous.published_owners.is_empty() {
+            continue;
+        }
+        let Some(session) = database.session(&id)? else {
+            continue;
+        };
+        let Some((token, _, _)) = database.launch_record(&id)? else {
+            continue;
+        };
+        let registration =
+            match lgmfs::launch::LaunchRegistration::read(&directory.join("launch.json")) {
+                Ok(record) => record,
+                Err(_) => continue,
+            };
+        if registration.session_id != id
+            || registration.token != token
+            || registration.state != lgmfs::launch::LaunchState::Finished
+        {
+            continue;
+        }
+        let Some(mut report) = collect_session_report(paths, database, &session)? else {
+            continue;
+        };
+        let shutdown_safe = (registration.settings_publishable()
+            || report.shutdown_confirmed()
+                && registration.exit_status() == "unknown"
+                && registration.launcher_exit.as_ref().is_some_and(|exit| {
+                    exit.code == Some(0) && exit.signal.is_none() && !exit.core_dumped
+                }))
+            && report.crash.is_none()
+            && session.error.is_none()
+            && report.failures.dropped == 0
+            && report
+                .worker_attempts
+                .iter()
+                .all(|attempt| attempt.state == "expected_exit");
+        let owners = if shutdown_safe {
+            report.confirmed_owners(&previous.policy)
+        } else {
+            Default::default()
+        };
+        if owners.is_empty() && report.crash.is_none() {
+            continue;
+        }
+        // Verify sealed settings against the old hashes before reclassifying
+        // them. Neither a changed file nor a link can become a saved revision.
+        for file in &previous.files {
+            if previous
+                .policy
+                .rule(&file.path, if file.deleted { "unlink" } else { "write" })
+                .is_none_or(|rule| rule.category != "settings" || !owners.contains(&rule.owner))
+            {
+                continue;
+            }
+            let mut backing = PathBuf::from(&output);
+            for component in file.backing.components() {
+                if !matches!(component, std::path::Component::Normal(_)) {
+                    bail!("Unsafe retained path");
+                }
+                backing.push(component);
+                if backing.symlink_metadata()?.file_type().is_symlink() {
+                    bail!("Retained settings traverse a symlink");
+                }
+            }
+            if !backing.is_file()
+                || backing.metadata()?.len() != file.size
+                || lgm_core::baseline::hash_file(&backing)? != file.sha256
+            {
+                bail!("Retained settings changed: {}", file.path.display());
+            }
+        }
+        let result = serde_json::json!({"session": id, "settingsOwners": owners.len(), "crash": report.crash.is_some(), "dryRun": dry_run});
+        if !dry_run {
+            let report_path = directory.join("report.json");
+            let modified = report_path.metadata()?.modified()?;
+            let backup = directory.join("settings-review-v7-backup");
+            fs::create_dir_all(&backup)?;
+            fs::set_permissions(&backup, fs::Permissions::from_mode(0o700))?;
+            for name in ["state.json", "report.json"] {
+                let original = fs::read(directory.join(name))?;
+                let destination = backup.join(name);
+                if !destination.exists() {
+                    let mut file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(destination)?;
+                    std::io::Write::write_all(&mut file, &original)?;
+                    file.sync_all()?;
+                }
+            }
+            if !owners.is_empty() {
+                lgm_core::state::seal(
+                    Path::new(&output),
+                    &state_path,
+                    &previous.policy,
+                    &owners,
+                    true,
+                )?;
+                report.summary.push_str("; compatible settings recovered for healthy mods after verified framework shutdown");
+            }
+            lgm_core::session_report::write_atomic(&report_path, &report)?;
+            File::open(&report_path)?.set_times(fs::FileTimes::new().set_modified(modified))?;
+            lgm_core::session_report::write_atomic(&marker, &result)?;
+        }
+        results.push(result);
+    }
+    Ok(results)
+}
+
 async fn prepare_socket(paths: &AppPaths) -> Result<()> {
     if !paths.socket.exists() {
         return Ok(());
@@ -2512,8 +3487,671 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use lgm_core::steam::{GameInstallation, GameState};
+    use lgm_proto::daemon::IdentifySourcesRequest;
     use tempfile::TempDir;
     use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[tokio::test]
+    async fn prism_discovery_rpc_does_not_register_or_activate_a_steam_game() {
+        let (temp, paths, database, game, _) = recovery_fixture();
+        let root = temp.path().join("prism-instances");
+        let instance = root.join("1091500");
+        fs::create_dir_all(instance.join("minecraft")).unwrap();
+        fs::write(
+            instance.join("instance.cfg"),
+            "[General]\nname=Same numeric folder as Steam\n",
+        )
+        .unwrap();
+        fs::write(
+            instance.join("mmc-pack.json"),
+            r#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"26.3"}]}"#,
+        )
+        .unwrap();
+        let games_before = database.list_games().unwrap().len();
+        let mods_before = database.list_mods("steam:1091500").unwrap().len();
+        let original = fs::read(game.join("original.bin")).unwrap();
+        let service = DaemonService {
+            paths: Arc::new(paths),
+            database: Arc::new(database),
+            started_unix_seconds: 0,
+        };
+        let reply = service
+            .list_prism_instances(Request::new(lgm_proto::daemon::ListPrismInstancesRequest {
+                instances_directory: root.display().to_string(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(reply.instances.len(), 1);
+        assert_eq!(reply.instances[0].game_id, "prism:1091500");
+        assert!(reply.instances[0].can_import); // Dedicated workspace RPC; generic Steam actions remain denied below.
+        for id in ["prism:1091500", "prism:other", "steam:1086940", "1091500"] {
+            let expected = if id == "1091500" {
+                tonic::Code::InvalidArgument
+            } else {
+                tonic::Code::FailedPrecondition
+            };
+            macro_rules! denied {
+                ($method:ident, $request:expr) => {
+                    assert_eq!(
+                        service
+                            .$method(Request::new($request))
+                            .await
+                            .unwrap_err()
+                            .code(),
+                        expected,
+                        "{} for {id}",
+                        stringify!($method)
+                    );
+                };
+            }
+            denied!(
+                preview_archive,
+                PreviewArchiveRequest {
+                    game_id: id.into(),
+                    path: "/must-not-open.zip".into()
+                }
+            );
+            denied!(
+                prepare,
+                PrepareRequest {
+                    game_app_id: id.into()
+                }
+            );
+            denied!(
+                verify_generation,
+                VerifyGenerationRequest {
+                    game_app_id: id.into(),
+                    ..Default::default()
+                }
+            );
+            denied!(
+                set_all_mods_enabled,
+                SetAllModsEnabledRequest {
+                    game_app_id: id.into(),
+                    enabled: false
+                }
+            );
+            denied!(
+                save_mod_configuration,
+                SaveModConfigurationRequest {
+                    game_app_id: id.into(),
+                    name: "Do not save".into()
+                }
+            );
+            denied!(
+                apply_mod_configuration,
+                ModConfigurationRequest {
+                    game_app_id: id.into(),
+                    configuration_id: "foreign".into()
+                }
+            );
+            denied!(
+                delete_mod_configuration,
+                ModConfigurationRequest {
+                    game_app_id: id.into(),
+                    configuration_id: "foreign".into()
+                }
+            );
+            denied!(
+                get_settings_status,
+                SessionRequest {
+                    game_app_id: id.into()
+                }
+            );
+            denied!(
+                reset_settings,
+                ResetSettingsRequest {
+                    game_app_id: id.into(),
+                    owner: "foreign".into()
+                }
+            );
+            denied!(
+                start_identify_sources,
+                IdentifySourcesRequest {
+                    game_app_id: id.into(),
+                    refresh: false
+                }
+            );
+            denied!(
+                start_check_nexus_updates,
+                lgm_proto::daemon::CheckNexusUpdatesRequest {
+                    game_app_id: id.into(),
+                    refresh: false
+                }
+            );
+            denied!(
+                set_conflict_winner,
+                SetConflictWinnerRequest {
+                    game_app_id: id.into(),
+                    ..Default::default()
+                }
+            );
+            denied!(
+                claim_launch,
+                ClaimLaunchRequest {
+                    game_app_id: id.into(),
+                    runtime_identity: String::new()
+                }
+            );
+            assert!(
+                service
+                    .activate(Request::new(ActivateRequest {
+                        game_app_id: id.into(),
+                        ..Default::default()
+                    }))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                service
+                    .launch(Request::new(ActivateRequest {
+                        game_app_id: id.into(),
+                        ..Default::default()
+                    }))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                service
+                    .start_import(Request::new(ImportArchiveRequest {
+                        game_app_id: id.into(),
+                        ..Default::default()
+                    }))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                service
+                    .start_prepare(Request::new(StartPrepareRequest {
+                        game_app_id: id.into(),
+                        ..Default::default()
+                    }))
+                    .await
+                    .is_err()
+            );
+            assert!(service.database.active_session(id).unwrap().is_none());
+        }
+        assert_eq!(service.database.list_games().unwrap().len(), games_before);
+        assert_eq!(
+            service.database.list_mods("steam:1091500").unwrap().len(),
+            mods_before
+        );
+        assert_eq!(fs::read(game.join("original.bin")).unwrap(), original);
+        let reply = service
+            .get_active_session(Request::new(SessionRequest {
+                game_app_id: "prism:1091500".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(reply.launch_options.is_empty());
+        assert_eq!(reply.game_app_id, "prism:1091500");
+        assert!(
+            service
+                .list_game_sessions(Request::new(SessionRequest {
+                    game_app_id: "prism:1091500".into()
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .session_ids
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn migrated_registry_verifies_legacy_frozen_plan_without_rehashing_baseline() {
+        let (_temp, paths, database, game, generation_id) = recovery_fixture();
+        let stored = database.generation(&generation_id).unwrap().unwrap();
+        let manifest = Path::new(&stored.manifest_path);
+        let mut frozen = lgm_core::projection::ProjectionGeneration::read_verified(
+            manifest,
+            &stored.manifest_hash,
+        )
+        .unwrap();
+        frozen.game_app_id = "1091500".into();
+        let hash = frozen.write_atomic(manifest).unwrap();
+        // Simulate the original pre-migration immutable bytes and the migrated
+        // ownership row. Do not rewrite the manifest during verification.
+        let conn = rusqlite::Connection::open(&paths.database).unwrap();
+        conn.execute(
+            "UPDATE projection_generations SET manifest_hash=?1 WHERE id=?2",
+            rusqlite::params![hash, generation_id],
+        )
+        .unwrap();
+        let before = fs::read(manifest).unwrap();
+        let baseline_before = fs::read(&stored.baseline.manifest_path).unwrap();
+        let discovered = GameInstallation {
+            app_id: "1091500".into(),
+            name: "fixture".into(),
+            platform: "steam".into(),
+            install_path: game,
+            build_id: "42".into(),
+            runtime: None,
+            state: GameState::Found,
+        };
+        verify_generation_against(
+            &paths,
+            &database,
+            &generation_id,
+            "steam:1091500",
+            &discovered,
+        )
+        .unwrap();
+        assert_eq!(fs::read(manifest).unwrap(), before);
+        assert_eq!(
+            fs::read(&stored.baseline.manifest_path).unwrap(),
+            baseline_before
+        );
+        assert!(
+            verify_generation_against(
+                &paths,
+                &database,
+                &generation_id,
+                "prism:1091500",
+                &discovered
+            )
+            .is_err()
+        );
+        frozen.game_app_id = "prism:1091500".into();
+        let hash = frozen.write_atomic(manifest).unwrap();
+        conn.execute(
+            "UPDATE projection_generations SET manifest_hash=?1 WHERE id=?2",
+            rusqlite::params![hash, generation_id],
+        )
+        .unwrap();
+        assert!(
+            verify_generation_against(
+                &paths,
+                &database,
+                &generation_id,
+                "steam:1091500",
+                &discovered
+            )
+            .is_err()
+        );
+        OpenOptions::new()
+            .append(true)
+            .open(manifest)
+            .unwrap()
+            .write_all(b" ")
+            .unwrap();
+        assert!(
+            verify_generation_against(
+                &paths,
+                &database,
+                &generation_id,
+                "steam:1091500",
+                &discovered
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn worker_health_uses_bound_identities_and_keeps_missing_exit_evidence_unknown() {
+        use lgm_core::worker::{self, Identity, Intent, Record, Role};
+        let (_temp, paths, database, game, generation) = recovery_fixture();
+        let directory = paths.sessions_dir.join("health");
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let workers = directory.join("workers");
+        fs::create_dir(&workers).unwrap();
+        fs::set_permissions(&workers, fs::Permissions::from_mode(0o700)).unwrap();
+        let intent = Intent {
+            version: 1,
+            attempt_id: Uuid::new_v4().to_string(),
+            session_id: "health".into(),
+            generation_id: generation.clone(),
+            role: Role::Gameplay,
+            created_ms: worker::now_ms(),
+        };
+        let attempt = workers.join(&intent.attempt_id);
+        fs::create_dir(&attempt).unwrap();
+        fs::set_permissions(&attempt, fs::Permissions::from_mode(0o700)).unwrap();
+        lgm_core::session_report::write_atomic(&directory.join("worker-current.json"), &intent)
+            .unwrap();
+        lgm_core::session_report::write_atomic(&attempt.join("intent.json"), &intent).unwrap();
+        database
+            .create_session(
+                "health",
+                "steam:1091500",
+                &generation,
+                "nonce",
+                &game,
+                &paths.outputs_dir.join("health"),
+            )
+            .unwrap();
+        database.set_session_worker("health", u32::MAX).unwrap();
+        let session = database.session("health").unwrap().unwrap();
+        assert!(
+            worker_health_issue(&paths, &session)
+                .unwrap()
+                .unwrap()
+                .contains("evidence")
+        );
+        let mut record = Record {
+            intent,
+            supervisor: None,
+            worker: Some(Identity {
+                pid: u32::MAX,
+                start_ticks: 0,
+                boot_id: "unavailable".into(),
+            }),
+            state: "ready".into(),
+            updated_ms: 0,
+            ready_ms: None,
+            ended_ms: None,
+            exit: None,
+            error: None,
+            shutdown_reason: None,
+            progress: None,
+        };
+        lgm_core::session_report::write_atomic(&attempt.join("status.json"), &record).unwrap();
+        assert!(
+            worker_health_issue(&paths, &session)
+                .unwrap()
+                .unwrap()
+                .contains("exit reason unavailable")
+        );
+        record.exit = Some(worker::Exit {
+            code: None,
+            signal: Some(9),
+            core_dumped: false,
+        });
+        lgm_core::session_report::write_atomic(&attempt.join("status.json"), &record).unwrap();
+        assert!(
+            worker_health_issue(&paths, &session)
+                .unwrap()
+                .unwrap()
+                .contains("SIGKILL")
+        );
+        record.intent.generation_id = "foreign-generation".into();
+        lgm_core::session_report::write_atomic(&attempt.join("status.json"), &record).unwrap();
+        assert!(
+            worker_health_issue(&paths, &session)
+                .unwrap()
+                .unwrap()
+                .contains("identity mismatch")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires usable /dev/fuse and built lgmfs; no Steam/game launch"]
+    fn disconnected_supervised_worker_is_reported_before_discovery_without_automatic_unmount() {
+        let (_temp, paths, database, game, generation) = recovery_fixture();
+        let directory = paths.sessions_dir.join("worker-loss");
+        let output = paths.outputs_dir.join("worker-loss");
+        for path in [&directory, &output] {
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let stored = database.generation(&generation).unwrap().unwrap();
+        let resolved = lgm_core::projection::ProjectionGeneration::read_verified(
+            Path::new(&stored.manifest_path),
+            &stored.manifest_hash,
+        )
+        .unwrap();
+        lgm_core::session_report::write_atomic(
+            &directory.join("policy.json"),
+            &lgm_core::policy::WritePolicy::cp77(&resolved, Path::new("")),
+        )
+        .unwrap();
+        database
+            .create_session(
+                "worker-loss",
+                "steam:1091500",
+                &generation,
+                "fixture-nonce",
+                &game,
+                &output,
+            )
+            .unwrap();
+        let mut command = ProcessCommand::new(worker_executable().unwrap());
+        command
+            .arg("--generation")
+            .arg(&stored.manifest_path)
+            .arg("--generation-sha256")
+            .arg(&stored.manifest_hash)
+            .arg("--mountpoint")
+            .arg(&game)
+            .arg("--store-root")
+            .arg(&paths.store_dir)
+            .arg("--output-root")
+            .arg(&output)
+            .arg("--reservation-dir")
+            .arg(&paths.reservations_dir)
+            .args([
+                "--session-id",
+                "worker-loss",
+                "--mount-token",
+                "fixture-nonce",
+            ]);
+        let handle = lgmfs::supervisor::spawn(
+            command,
+            &directory,
+            "worker-loss",
+            &generation,
+            lgm_core::worker::Role::Inspection,
+        )
+        .unwrap();
+        database
+            .set_session_worker("worker-loss", handle.identity.pid)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lgmfs::mountinfo::verify_lgm_mount(&game, "worker-loss", "fixture-nonce").is_err() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        database.mark_session_mounted("worker-loss").unwrap();
+        database
+            .request_launch("worker-loss", "fixture-launch-token")
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::kill(handle.identity.pid as i32, libc::SIGKILL) },
+            0
+        );
+        handle.wait_exit().unwrap();
+        assert_eq!(
+            fs::metadata(&game).unwrap_err().raw_os_error(),
+            Some(libc::ENOTCONN)
+        );
+        reconcile_gameplay(&paths, &database).unwrap();
+        let session = database.session("worker-loss").unwrap().unwrap();
+        assert_eq!(session.state, "recovery_required");
+        assert!(session.error.as_ref().unwrap().contains("SIGKILL"));
+        assert!(!session.error.as_ref().unwrap().contains("Steam game build"));
+        lgmfs::mountinfo::verify_lgm_mount(&game, "worker-loss", "fixture-nonce").unwrap();
+        let health = collect_session_report(&paths, &database, &session)
+            .unwrap()
+            .unwrap();
+        assert_eq!(health.worker_attempts[0].state, "unexpected_exit");
+        assert!(
+            health
+                .logs
+                .iter()
+                .all(|log| !log.text.contains("fixture-nonce"))
+        );
+        // Explicit cleanup only, after the failure was surfaced to the caller.
+        deactivate_inner(&paths, &database, "worker-loss").unwrap();
+        assert!(lgmfs::mountinfo::identity_for(&game).unwrap().is_none());
+        assert_eq!(fs::read(game.join("original.bin")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn launch_probe_handles_empty_subtree_and_private_build_views_without_escaping_mount() {
+        let (temp, _paths, database, game, id) = recovery_fixture();
+        let mut generation = database.generation(&id).unwrap().unwrap();
+        assert!(generation.entries.is_empty());
+        let executable = game.join("bin/x64/Cyberpunk2077.exe");
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        let mut session = database::StoredSession {
+            id: "fixture".into(),
+            game_app_id: "steam:1091500".into(),
+            generation_id: id,
+            state: "mounted".into(),
+            mount_token: "fixture".into(),
+            mount_root: game.display().to_string(),
+            output_root: String::new(),
+            worker_pid: None,
+            error: None,
+        };
+        assert!(launch_visibility_probe(&session, &generation).is_err());
+        fs::write(&executable, b"fixture executable, never run").unwrap();
+        assert_eq!(select_mount_root(&generation).unwrap(), game);
+        assert_eq!(
+            launch_visibility_probe(&session, &generation).unwrap(),
+            executable
+        );
+        generation
+            .entries
+            .push(lgm_core::projection::ProjectionGenerationEntry {
+                destination: "bin/x64/payload.ini".into(),
+                source: temp.path().join("source"),
+                mod_id: "fixture".into(),
+                mod_name: "Fixture".into(),
+                content_sha256: "a".repeat(64),
+                size: 1,
+            });
+        let payload = game.join("bin/x64/payload.ini");
+        fs::write(&payload, b"x").unwrap();
+        session.mount_root = game.join("bin/x64").display().to_string();
+        assert_eq!(
+            launch_visibility_probe(&session, &generation).unwrap(),
+            payload
+        );
+        session.mount_root = game.join("archive").display().to_string();
+        fs::create_dir(&session.mount_root).unwrap();
+        assert!(launch_visibility_probe(&session, &generation).is_err());
+        let private = temp.path().join("private-view");
+        fs::create_dir_all(private.join("bin/x64")).unwrap();
+        fs::write(private.join("bin/x64/payload.ini"), b"x").unwrap();
+        session.mount_root = private.display().to_string();
+        assert_eq!(
+            launch_visibility_probe(&session, &generation).unwrap(),
+            private.join("bin/x64/payload.ini")
+        );
+        fs::remove_file(private.join("bin/x64/payload.ini")).unwrap();
+        std::os::unix::fs::symlink(payload, private.join("bin/x64/payload.ini")).unwrap();
+        assert!(launch_visibility_probe(&session, &generation).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires /dev/fuse and built lgmfs; fixture only, never launches Steam or Cyberpunk"]
+    async fn empty_loadout_claims_a_steam_ticket_with_a_visible_original_file() {
+        let (_temp, paths, database, game, id) = recovery_fixture();
+        fs::create_dir_all(game.join("bin/x64")).unwrap();
+        fs::write(
+            game.join("bin/x64/Cyberpunk2077.exe"),
+            b"fixture, never run",
+        )
+        .unwrap();
+        let stored = database.generation(&id).unwrap().unwrap();
+        let output = paths.outputs_dir.join("empty-loadout");
+        let directory = paths.sessions_dir.join("empty-loadout");
+        fs::create_dir(&output).unwrap();
+        fs::create_dir(&directory).unwrap();
+        let resolved = lgm_core::projection::ProjectionGeneration::read_verified(
+            Path::new(&stored.manifest_path),
+            &stored.manifest_hash,
+        )
+        .unwrap();
+        assert!(resolved.entries.is_empty());
+        lgm_core::session_report::write_atomic(
+            &directory.join("policy.json"),
+            &lgm_core::policy::WritePolicy::cp77(&resolved, Path::new("")),
+        )
+        .unwrap();
+        database
+            .create_session(
+                "empty-loadout",
+                "steam:1091500",
+                &id,
+                "fixture-mount-token",
+                &game,
+                &output,
+            )
+            .unwrap();
+        let mut worker = ProcessCommand::new(worker_executable().unwrap())
+            .arg("--generation")
+            .arg(&stored.manifest_path)
+            .arg("--generation-sha256")
+            .arg(&stored.manifest_hash)
+            .arg("--mountpoint")
+            .arg(&game)
+            .arg("--store-root")
+            .arg(&paths.store_dir)
+            .arg("--output-root")
+            .arg(&output)
+            .arg("--reservation-dir")
+            .arg(&paths.reservations_dir)
+            .args([
+                "--session-id",
+                "empty-loadout",
+                "--mount-token",
+                "fixture-mount-token",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lgmfs::mountinfo::verify_lgm_mount(&game, "empty-loadout", "fixture-mount-token")
+            .is_err()
+        {
+            assert!(Instant::now() < deadline);
+            assert!(worker.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        database.mark_session_mounted("empty-loadout").unwrap();
+        database
+            .request_launch("empty-loadout", "fixture-launch-token")
+            .unwrap();
+        let service = DaemonService {
+            paths: Arc::new(paths),
+            database: Arc::new(database),
+            started_unix_seconds: 0,
+        };
+        let ticket = service
+            .claim_launch(Request::new(ClaimLaunchRequest {
+                game_app_id: "steam:1091500".into(),
+                runtime_identity: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!ticket.redmod_build && !ticket.modded);
+        assert_eq!(
+            Path::new(&ticket.visibility_probe),
+            game.join("bin/x64/Cyberpunk2077.exe")
+        );
+        assert_eq!(
+            fs::read(&ticket.visibility_probe).unwrap(),
+            b"fixture, never run"
+        );
+        assert_eq!(
+            service
+                .database
+                .launch_record("empty-loadout")
+                .unwrap()
+                .unwrap()
+                .1,
+            "claimed"
+        );
+        service
+            .database
+            .set_launch_state("empty-loadout", "ambiguous")
+            .unwrap();
+        deactivate_inner(&service.paths, &service.database, "empty-loadout").unwrap();
+        worker.wait().unwrap();
+        assert!(lgmfs::mountinfo::identity_for(&game).unwrap().is_none());
+        assert_eq!(fs::read(game.join("original.bin")).unwrap(), b"original");
+        assert_eq!(
+            fs::read(game.join("bin/x64/Cyberpunk2077.exe")).unwrap(),
+            b"fixture, never run"
+        );
+    }
 
     #[tokio::test]
     async fn mapped_import_rpc_records_the_reviewed_destination() {
@@ -2535,11 +4173,12 @@ mod tests {
                 path: archive.display().to_string(),
                 expected_sha256: preview.sha256,
                 name: "Mapped fixture".into(),
-                game_app_id: "1091500".into(),
+                game_app_id: "steam:1091500".into(),
                 mappings: vec![lgm_proto::daemon::ArchiveMapping {
                     source_path: "flat.archive".into(),
                     destination: "archive/pc/mod/mapped.archive".into(),
                 }],
+                update_mod_id: String::new(),
             }))
             .await
             .unwrap()
@@ -2553,6 +4192,262 @@ mod tests {
         );
         assert_eq!(fs::read(game.join("original.bin")).unwrap(), b"original");
         assert!(!game.join("archive").exists());
+    }
+
+    #[test]
+    fn prepare_saves_evidence_launch_reuses_it_and_explicit_verification_rehashes() {
+        let (temp, paths, database, game, _) = recovery_fixture();
+        let archive = temp.path().join("fixture.zip");
+        let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+        zip.start_file(
+            "archive/pc/mod/fixture.archive",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"payload").unwrap();
+        zip.finish().unwrap();
+        let preview = lgm_core::archive::preview_archive(&archive).unwrap();
+        import_archive_inner(&paths, &database, &archive, &preview.sha256, "Fixture").unwrap();
+        let prepared = prepare_inner(&paths, &database, "steam:1091500").unwrap();
+        let stored = database
+            .generation(&prepared.generation_id)
+            .unwrap()
+            .unwrap();
+        let generation = lgm_core::projection::ProjectionGeneration::read_verified(
+            Path::new(&stored.manifest_path),
+            &stored.manifest_hash,
+        )
+        .unwrap();
+        let evidence = paths
+            .generations_dir
+            .join(&prepared.generation_id)
+            .join("verified-sources.json");
+        assert!(evidence.is_file());
+        let stats = lgm_core::source_verification::verify_for_launch(
+            &generation,
+            &paths.store_dir,
+            None,
+            Some(&evidence),
+            |_, _, _| panic!("Prepare → Play must not rehash unchanged payload"),
+        )
+        .unwrap();
+        assert_eq!(stats.hashed_bytes, 0);
+        assert_eq!(stats.reused_files, 1);
+        // Explicit verification must still detect content edits even with a
+        // prepared receipt, and must not publish updated evidence on failure.
+        let before = fs::read(&evidence).unwrap();
+        fs::write(&generation.entries[0].source, b"changed").unwrap();
+        assert!(
+            lgm_core::source_verification::verify_prepared(
+                &generation,
+                &paths.store_dir,
+                &evidence
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&evidence).unwrap(), before);
+        assert_eq!(fs::read(game.join("original.bin")).unwrap(), b"original");
+    }
+
+    #[tokio::test]
+    async fn start_import_finishes_with_the_saved_nexus_identity_and_result_id() {
+        let (temp, paths, database, _, _) = recovery_fixture();
+        let archive = temp.path().join("fixture.zip");
+        let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+        zip.start_file(
+            "archive/pc/mod/fixture.archive",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"payload").unwrap();
+        zip.finish().unwrap();
+        let preview = lgm_core::archive::preview_archive(&archive).unwrap();
+        let imported =
+            import_archive_inner(&paths, &database, &archive, &preview.sha256, "Fixture").unwrap();
+        database
+            .save_nexus_source(
+                &imported.id,
+                &imported.version_id,
+                &imported.archive_hash,
+                &nexus::Source {
+                    md5: "a".repeat(32),
+                    checked_at: 1,
+                    selected_file_id: 42,
+                    candidates: vec![nexus::Candidate {
+                        game_domain: "cyberpunk2077".into(),
+                        mod_id: 7780,
+                        file_id: 42,
+                        mod_name: "Fixture".into(),
+                        file_name: "fixture.zip".into(),
+                        version: "2".into(),
+                        category: None,
+                    }],
+                },
+            )
+            .unwrap();
+        // No retained archive means the full RPC must reuse the saved identity
+        // rather than hashing it or accessing the network.
+        fs::remove_file(
+            paths
+                .archives_dir
+                .join(format!("{}.zip", imported.archive_hash)),
+        )
+        .unwrap();
+        let service = DaemonService {
+            paths: Arc::new(paths),
+            database: Arc::new(database),
+            started_unix_seconds: 0,
+        };
+        let operation = service
+            .start_import(Request::new(ImportArchiveRequest {
+                path: archive.display().to_string(),
+                expected_sha256: preview.sha256,
+                name: "Fixture".into(),
+                game_app_id: "steam:1091500".into(),
+                update_mod_id: imported.id.clone(),
+                mappings: vec![],
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let result = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let result = service
+                    .database
+                    .get_operation(&operation.id)
+                    .unwrap()
+                    .unwrap();
+                if !["queued", "running"].contains(&result.state.as_str()) {
+                    break result;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.state, "succeeded");
+        assert_eq!(result.result_id.as_deref(), Some(imported.id.as_str()));
+        assert!(result.message.contains("Import complete"));
+        assert!(result.message.contains("1 recognised"));
+        assert_eq!(
+            service
+                .database
+                .get_mod(&imported.id)
+                .unwrap()
+                .unwrap()
+                .nexus
+                .unwrap()
+                .selected_file_id,
+            42
+        );
+    }
+
+    #[tokio::test]
+    async fn update_import_adds_an_active_version_and_reimport_switches_back() {
+        let (temp, paths, database, game, _) = recovery_fixture();
+        let write_archive = |name: &str, payload: &[u8]| {
+            let archive = temp.path().join(name);
+            let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+            zip.start_file("archive/pc/mod/suit.archive", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(payload).unwrap();
+            zip.finish().unwrap();
+            archive
+        };
+        let first = write_archive("Suit-500-1-0-1600000000.zip", b"version one");
+        let second = write_archive("Suit-500-2-0-1700000000.zip", b"version two");
+        let service = DaemonService {
+            paths: Arc::new(paths),
+            database: Arc::new(database),
+            started_unix_seconds: 0,
+        };
+        let import = |archive: &Path, update: &str| {
+            let preview = lgm_core::archive::preview_archive(archive).unwrap();
+            service.import_archive(Request::new(ImportArchiveRequest {
+                path: archive.display().to_string(),
+                expected_sha256: preview.sha256,
+                name: "Suit".into(),
+                game_app_id: "steam:1091500".into(),
+                mappings: Vec::new(),
+                update_mod_id: update.into(),
+            }))
+        };
+        let original = import(&first, "")
+            .await
+            .unwrap()
+            .into_inner()
+            .r#mod
+            .unwrap();
+        // The update matches the installed mod by its Nexus download name and files.
+        let matches = service
+            .find_mod_matches(Request::new(FindModMatchesRequest {
+                game_app_id: "steam:1091500".into(),
+                archive_name: "Suit-500-2-0-1700000000.zip".into(),
+                destinations: vec!["archive/pc/mod/suit.archive".into()],
+                mod_id: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .matches;
+        assert_eq!(matches[0].mod_id, original.id);
+        assert_eq!(matches[0].confidence, "likely");
+
+        let updated = import(&second, &original.id)
+            .await
+            .unwrap()
+            .into_inner()
+            .r#mod
+            .unwrap();
+        assert_eq!(updated.id, original.id);
+        assert_ne!(updated.version_id, original.version_id);
+        assert_eq!(
+            (updated.version_count, updated.version_label.as_str()),
+            (2, "2.0")
+        );
+        assert_eq!(
+            service.database.list_mods("steam:1091500").unwrap().len(),
+            1
+        );
+        assert!(
+            service
+                .database
+                .list_conflicts("steam:1091500")
+                .unwrap()
+                .is_empty()
+        );
+        let details = service
+            .get_mod(Request::new(GetModRequest {
+                mod_id: original.id.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(details.versions.len(), 2);
+        assert!(details.versions[0].active && details.versions[0].version == "2.0");
+        assert!(
+            Path::new(&service.paths.store_dir)
+                .join(&original.id)
+                .join(&updated.version_id)
+                .is_dir()
+        );
+
+        // Importing the older archive again for this mod reuses its version.
+        let switched = import(&first, &original.id)
+            .await
+            .unwrap()
+            .into_inner()
+            .r#mod
+            .unwrap();
+        assert_eq!(switched.version_id, original.version_id);
+        assert_eq!(switched.version_count, 2);
+        // An update for a mod that no longer exists never creates a stray copy.
+        assert!(
+            import(&write_archive("other.zip", b"three"), "missing")
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(game.join("original.bin")).unwrap(), b"original");
     }
 
     #[test]
@@ -2583,7 +4478,7 @@ mod tests {
             "REDmod fixture",
         )
         .unwrap();
-        let prepared = prepare_inner(&paths, &database, "1091500").unwrap();
+        let prepared = prepare_inner(&paths, &database, "steam:1091500").unwrap();
         let mut generation_id = prepared.generation_id;
         for (id, cache_attempt) in [
             ("build-one", false),
@@ -2648,7 +4543,14 @@ mod tests {
             )
             .unwrap();
             database
-                .create_session(id, "1091500", &input.id, "fixture-token", &view, &output)
+                .create_session(
+                    id,
+                    "steam:1091500",
+                    &input.id,
+                    "fixture-token",
+                    &view,
+                    &output,
+                )
                 .unwrap();
             let mut worker = ProcessCommand::new(worker_executable().unwrap())
                 .args([
@@ -2673,6 +4575,8 @@ mod tests {
                 .arg(directory.join("policy.json"))
                 .arg("--diagnostics")
                 .arg(directory.join("failures.json"))
+                .arg("--source-verification-receipt")
+                .arg(directory.join("verified-sources.json"))
                 .stdout(Stdio::null())
                 .stderr(Stdio::inherit())
                 .spawn()
@@ -2726,10 +4630,10 @@ mod tests {
                 let abandoned = restarted.session(id).unwrap().unwrap();
                 assert!(!recover_absent_projection(&paths, &restarted, &abandoned, true).unwrap());
                 assert!(recover_absent_projection(&paths, &restarted, &abandoned, false).unwrap());
-                assert!(restarted.active_session("1091500").unwrap().is_none());
+                assert!(restarted.active_session("steam:1091500").unwrap().is_none());
                 assert_eq!(
                     restarted
-                        .latest_preparation("1091500")
+                        .latest_preparation("steam:1091500")
                         .unwrap()
                         .unwrap()
                         .state,
@@ -2896,6 +4800,35 @@ mod tests {
                 manifest_final.entries, stored_final.entries,
                 "final generation must pass registry verification on the next launch"
             );
+            let reused: Vec<_> = manifest_final
+                .entries
+                .iter()
+                .filter(|entry| {
+                    input.entries.iter().any(|prior| {
+                        prior.source == entry.source
+                            && prior.content_sha256 == entry.content_sha256
+                            && prior.size == entry.size
+                    })
+                })
+                .collect();
+            let new_bytes: u64 = manifest_final.entries.iter().map(|e| e.size).sum::<u64>()
+                - reused.iter().map(|e| e.size).sum::<u64>();
+            let expected = format!(
+                "Source verification: {new_bytes} bytes hashed, {} unchanged files reused",
+                reused.len()
+            );
+            let (attempt, _) = lgm_core::worker::current(&directory, id).unwrap().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !fs::read_to_string(attempt.join("stderr.log"))
+                .unwrap_or_default()
+                .contains(&expected)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "gameplay worker must reuse verified build inputs: {expected}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
             if id == "gameplay-interrupted" {
                 let log = Path::new("r6/cache/fixture.log");
                 fs::write(game.join(log), b"unconfirmed gameplay diagnostic").unwrap();
@@ -2920,7 +4853,7 @@ mod tests {
                 let restarted = Database::open(&paths.database).unwrap();
                 let abandoned = restarted.session(id).unwrap().unwrap();
                 assert!(recover_absent_projection(&paths, &restarted, &abandoned, false).unwrap());
-                assert!(restarted.active_session("1091500").unwrap().is_none());
+                assert!(restarted.active_session("steam:1091500").unwrap().is_none());
                 let state: lgm_core::state::StateSnapshot =
                     serde_json::from_reader(File::open(directory.join("state.json")).unwrap())
                         .unwrap();
@@ -3004,11 +4937,14 @@ mod tests {
             import_archive_inner(&paths, &database, &archive, &preview.sha256, name).unwrap()
         };
         let prepare = |order: &[String]| {
-            let prepared =
-                prepare_inner_with_progress(&paths, &database, "1091500", order, |_, _, _| {
-                    panic!("loadout change must not hash the game baseline")
-                })
-                .unwrap();
+            let prepared = prepare_inner_with_progress(
+                &paths,
+                &database,
+                "steam:1091500",
+                order,
+                |_, _, _| panic!("loadout change must not hash the game baseline"),
+            )
+            .unwrap();
             assert!(!prepared.baseline_created);
             let stored = database
                 .generation(&prepared.generation_id)
@@ -3149,7 +5085,7 @@ mod tests {
                 state: GameState::Found,
             }))
             .unwrap();
-        let generation = prepare_inner(&paths, &database, "1091500")
+        let generation = prepare_inner(&paths, &database, "steam:1091500")
             .unwrap()
             .generation_id;
         (temp, paths, database, game, generation)
@@ -3184,7 +5120,7 @@ mod tests {
         database
             .create_session(
                 "interrupted",
-                "1091500",
+                "steam:1091500",
                 &generation,
                 "token",
                 &game,
@@ -3206,10 +5142,10 @@ mod tests {
         assert!(!recover_absent_projection(&paths, &database, &session, true).unwrap());
         assert_eq!(reservations.list().unwrap().len(), 1);
         assert!(recover_absent_projection(&paths, &database, &session, false).unwrap());
-        assert!(database.active_session("1091500").unwrap().is_none());
+        assert!(database.active_session("steam:1091500").unwrap().is_none());
         assert_eq!(
             database
-                .latest_preparation("1091500")
+                .latest_preparation("steam:1091500")
                 .unwrap()
                 .unwrap()
                 .state,
@@ -3228,7 +5164,7 @@ mod tests {
         drop(database);
         let database = Database::open(&paths.database).unwrap();
         reconcile_gameplay(&paths, &database).unwrap();
-        assert!(database.active_session("1091500").unwrap().is_none());
+        assert!(database.active_session("steam:1091500").unwrap().is_none());
     }
 
     #[test]
@@ -3237,7 +5173,14 @@ mod tests {
         let output = paths.outputs_dir.join("setup");
         fs::create_dir(&output).unwrap();
         let session = database
-            .create_session("setup", "1091500", &generation, "token", &game, &output)
+            .create_session(
+                "setup",
+                "steam:1091500",
+                &generation,
+                "token",
+                &game,
+                &output,
+            )
             .unwrap();
         assert!(!recover_absent_projection(&paths, &database, &session, false).unwrap());
         drop(database);
@@ -3245,7 +5188,7 @@ mod tests {
         let session = database.session("setup").unwrap().unwrap();
         assert_eq!(session.state, "recovery_required");
         assert!(recover_absent_projection(&paths, &database, &session, false).unwrap());
-        assert!(database.active_session("1091500").unwrap().is_none());
+        assert!(database.active_session("steam:1091500").unwrap().is_none());
     }
 
     #[test]
@@ -3262,7 +5205,7 @@ mod tests {
         let _session = database
             .create_session(
                 "foreign",
-                "1091500",
+                "steam:1091500",
                 &generation,
                 "not-proc",
                 Path::new("/proc"),
@@ -3272,7 +5215,7 @@ mod tests {
         database.mark_session_mounted("foreign").unwrap();
         let session = database.session("foreign").unwrap().unwrap();
         assert!(!recover_absent_projection(&paths, &database, &session, false).unwrap());
-        assert!(database.active_session("1091500").unwrap().is_some());
+        assert!(database.active_session("steam:1091500").unwrap().is_some());
         assert!(
             lgmfs::mountinfo::identity_for(Path::new("/proc"))
                 .unwrap()
@@ -3288,7 +5231,14 @@ mod tests {
         let directory = paths.sessions_dir.join("draining");
         fs::create_dir(&directory).unwrap();
         database
-            .create_session("draining", "1091500", &generation, "token", &game, &output)
+            .create_session(
+                "draining",
+                "steam:1091500",
+                &generation,
+                "token",
+                &game,
+                &output,
+            )
             .unwrap();
         database.mark_session_mounted("draining").unwrap();
         database.request_launch("draining", "launch-token").unwrap();
@@ -3299,7 +5249,7 @@ mod tests {
             database.launch_record("draining").unwrap().unwrap().1,
             "ambiguous"
         );
-        assert!(database.active_session("1091500").unwrap().is_none());
+        assert!(database.active_session("steam:1091500").unwrap().is_none());
         assert!(directory.join("output.json").is_file());
     }
 
@@ -3322,7 +5272,7 @@ mod tests {
             "CET fixture",
             "bin/x64/plugins/cyber_engine_tweaks.asi",
         );
-        let prepared = prepare_inner(&paths, &database, "1091500").unwrap();
+        let prepared = prepare_inner(&paths, &database, "steam:1091500").unwrap();
         assert!(!prepared.baseline_created);
         let stored = database
             .generation(&prepared.generation_id)
@@ -3355,7 +5305,7 @@ mod tests {
         database
             .create_session(
                 "healthy",
-                "1091500",
+                "steam:1091500",
                 &prepared.generation_id,
                 "token",
                 &generation.base_root,
@@ -3367,14 +5317,14 @@ mod tests {
         drop(database);
         let database = Database::open(&paths.database).unwrap();
         assert_eq!(
-            settings_status_inner(&paths, &database, "1091500")
+            settings_status_inner(&paths, &database, "steam:1091500")
                 .unwrap()
                 .decisions[0]
                 .state,
             "compatible"
         );
         import(&database, "unrelated", "archive/pc/mod/unrelated.archive");
-        let changed = prepare_inner(&paths, &database, "1091500").unwrap();
+        let changed = prepare_inner(&paths, &database, "steam:1091500").unwrap();
         assert!(!changed.baseline_created);
         assert_ne!(changed.generation_id, prepared.generation_id);
         let stored = database
@@ -3389,7 +5339,7 @@ mod tests {
         let changed_policy =
             lgm_core::policy::WritePolicy::cp77(&changed_generation, Path::new(""));
         assert_eq!(
-            settings_status_inner(&paths, &database, "1091500")
+            settings_status_inner(&paths, &database, "steam:1091500")
                 .unwrap()
                 .decisions[0]
                 .state,
@@ -3412,18 +5362,18 @@ mod tests {
             b"[Window][CET]\nPos=123,456\n"
         );
         database.set_mod_enabled(&cet.id, false).unwrap();
-        prepare_inner(&paths, &database, "1091500").unwrap();
+        prepare_inner(&paths, &database, "steam:1091500").unwrap();
         assert_eq!(
-            settings_status_inner(&paths, &database, "1091500")
+            settings_status_inner(&paths, &database, "steam:1091500")
                 .unwrap()
                 .decisions[0]
                 .state,
             "disabled"
         );
         database.set_mod_enabled(&cet.id, true).unwrap();
-        prepare_inner(&paths, &database, "1091500").unwrap();
+        prepare_inner(&paths, &database, "steam:1091500").unwrap();
         assert_eq!(
-            settings_status_inner(&paths, &database, "1091500")
+            settings_status_inner(&paths, &database, "steam:1091500")
                 .unwrap()
                 .decisions[0]
                 .state,
@@ -3446,30 +5396,30 @@ mod tests {
                 &paths,
                 &database,
                 &changed.generation_id,
-                "1091500",
+                "steam:1091500",
                 &updated_game
             )
             .is_err()
         );
         database.store_discovery(Some(&updated_game)).unwrap();
         fs::write(game.join("original.bin"), b"updated game").unwrap();
-        let updated = prepare_inner(&paths, &database, "1091500").unwrap();
+        let updated = prepare_inner(&paths, &database, "steam:1091500").unwrap();
         assert!(updated.baseline_created);
         assert!(
-            !prepare_inner(&paths, &database, "1091500")
+            !prepare_inner(&paths, &database, "steam:1091500")
                 .unwrap()
                 .baseline_created
         );
         assert_eq!(
-            settings_status_inner(&paths, &database, "1091500")
+            settings_status_inner(&paths, &database, "steam:1091500")
                 .unwrap()
                 .decisions[0]
                 .state,
             "incompatible"
         );
-        database.reset_settings("1091500", &cet.id).unwrap();
+        database.reset_settings("steam:1091500", &cet.id).unwrap();
         assert!(
-            settings_status_inner(&paths, &database, "1091500")
+            settings_status_inner(&paths, &database, "steam:1091500")
                 .unwrap()
                 .decisions
                 .is_empty()
@@ -3559,7 +5509,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(imported.file_count, 1);
-        let stored = database.list_mods("1091500").unwrap();
+        let stored = database.list_mods("steam:1091500").unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].name, "Fixture Mod");
         let details = database.get_mod(&imported.id).unwrap().unwrap();
@@ -3568,6 +5518,45 @@ mod tests {
         assert_eq!(source.original_filename, "fixture.zip");
         assert_eq!(source.original_path, archive_path.to_string_lossy());
         assert_eq!(source.archive_size, archive_path.metadata().unwrap().len());
+        // Exact bytes are idempotent, independent of archive filename, display
+        // name, or enabled state. No extracted copy or settings reset is made.
+        let renamed_archive = temp.path().join("renamed-copy.zip");
+        fs::copy(&archive_path, &renamed_archive).unwrap();
+        database.rename_mod(&imported.id, "My custom name").unwrap();
+        database.set_mod_enabled(&imported.id, false).unwrap();
+        let duplicate = import_archive_inner(
+            &paths,
+            &database,
+            &renamed_archive,
+            &preview.sha256,
+            "Do not rename me",
+        )
+        .unwrap();
+        assert_eq!(duplicate.id, imported.id);
+        assert_eq!(duplicate.name, "My custom name");
+        assert!(!duplicate.enabled);
+        assert_eq!(database.list_mods("steam:1091500").unwrap().len(), 1);
+        assert_eq!(fs::read_dir(&paths.store_dir).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&paths.staging_dir).unwrap().count(), 0);
+        // A caller-provided hash alone cannot make changed input count as a duplicate.
+        OpenOptions::new()
+            .append(true)
+            .open(&renamed_archive)
+            .unwrap()
+            .write_all(b"changed")
+            .unwrap();
+        assert!(
+            import_archive_inner(
+                &paths,
+                &database,
+                &renamed_archive,
+                &preview.sha256,
+                "Changed"
+            )
+            .is_err()
+        );
+        database.rename_mod(&imported.id, "Fixture Mod").unwrap();
+        database.set_mod_enabled(&imported.id, true).unwrap();
         assert!(
             paths
                 .store_dir
@@ -3577,17 +5566,33 @@ mod tests {
                 .is_file()
         );
 
-        let prepared = prepare_inner(&paths, &database, "1091500").unwrap();
+        let prepared = prepare_inner(&paths, &database, "steam:1091500").unwrap();
         assert!(prepared.baseline_created);
         assert_eq!(prepared.baseline_file_count, 1);
         assert_eq!(prepared.entry_count, 1);
         assert!(Path::new(&prepared.manifest_path).is_file());
+        import_archive_inner(
+            &paths,
+            &database,
+            &archive_path,
+            &preview.sha256,
+            "Duplicate",
+        )
+        .unwrap();
+        assert_eq!(
+            database
+                .latest_preparation("steam:1091500")
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            prepared.generation_id
+        );
         let session_output = paths.outputs_dir.join("fixture-session");
         fs::create_dir(&session_output).unwrap();
         database
             .create_session(
                 "fixture-session",
-                "1091500",
+                "steam:1091500",
                 &prepared.generation_id,
                 "fixture-token",
                 &game_path,
@@ -3600,7 +5605,7 @@ mod tests {
         let mounted = database.mark_session_mounted("fixture-session").unwrap();
         assert_eq!(mounted.state, "mounted");
         assert_eq!(mounted.worker_pid, Some(1234));
-        assert!(prepare_inner(&paths, &database, "1091500").is_err());
+        assert!(prepare_inner(&paths, &database, "steam:1091500").is_err());
         database
             .request_launch("fixture-session", "launch-token")
             .unwrap();
@@ -3619,7 +5624,11 @@ mod tests {
             "claimed"
         );
         assert_eq!(
-            database.active_session("1091500").unwrap().unwrap().id,
+            database
+                .active_session("steam:1091500")
+                .unwrap()
+                .unwrap()
+                .id,
             "fixture-session"
         );
         database.mark_session_draining("fixture-session").unwrap();
@@ -3647,7 +5656,7 @@ mod tests {
             &paths,
             &database,
             &prepared.generation_id,
-            "1091500",
+            "steam:1091500",
             &fixture_discovery,
         )
         .unwrap();
@@ -3655,18 +5664,18 @@ mod tests {
         assert_eq!(checks.len(), 5);
 
         database.set_mod_enabled(&imported.id, false).unwrap();
-        let prepared_again = prepare_inner(&paths, &database, "1091500").unwrap();
+        let prepared_again = prepare_inner(&paths, &database, "steam:1091500").unwrap();
         assert!(!prepared_again.baseline_created);
         assert_eq!(prepared_again.baseline_id, prepared.baseline_id);
         assert_eq!(prepared_again.entry_count, 0);
-        let stored = database.latest_baseline("1091500").unwrap().unwrap();
+        let stored = database.latest_baseline("steam:1091500").unwrap().unwrap();
         let mut stale =
             lgm_core::baseline::ObservedBaseline::read(Path::new(&stored.manifest_path)).unwrap();
         stale.root_inode = stale.root_inode.wrapping_add(1);
         stale
             .write_atomic(Path::new(&stored.manifest_path))
             .unwrap();
-        let refreshed = prepare_inner(&paths, &database, "1091500").unwrap();
+        let refreshed = prepare_inner(&paths, &database, "steam:1091500").unwrap();
         assert!(refreshed.baseline_created);
         assert_ne!(refreshed.baseline_id, prepared.baseline_id);
         assert!(

@@ -1,8 +1,14 @@
 use std::{path::Path, process::Stdio, time::Duration};
 
 use lgm_core::{
+    game_id::GameId,
+    integration::{Capabilities, GameIntegration, Integration},
     paths::AppPaths,
     steam::{self, LibraryArt},
+};
+use lgm_proto::daemon::{
+    FindModMatchesRequest, MergeModsRequest, ModConfigurationRequest, ModVersionRequest,
+    SaveModConfigurationRequest, SetAllModsEnabledRequest,
 };
 use lgm_proto::{
     API_VERSION,
@@ -15,6 +21,111 @@ use lgm_proto::{
     },
 };
 use serde::Serialize;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigurationSummary {
+    id: String,
+    name: String,
+    created_at: u64,
+    mod_count: u32,
+    enabled_count: u32,
+}
+fn configuration_summary(value: lgm_proto::daemon::ModConfiguration) -> ConfigurationSummary {
+    ConfigurationSummary {
+        id: value.id,
+        name: value.name,
+        created_at: value.created_at,
+        mod_count: value.mod_count,
+        enabled_count: value.enabled_count,
+    }
+}
+
+#[tauri::command]
+async fn mod_configurations(game_id: GameId) -> Result<Vec<ConfigurationSummary>, String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let result = client
+        .list_mod_configurations(ListModsRequest {
+            game_app_id: game_id.to_string(),
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    Ok(result
+        .configurations
+        .into_iter()
+        .map(configuration_summary)
+        .collect())
+}
+
+#[tauri::command]
+async fn save_mod_configuration(
+    game_id: GameId,
+    name: String,
+) -> Result<ConfigurationSummary, String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let result = client
+        .save_mod_configuration(SaveModConfigurationRequest {
+            game_app_id: game_id.to_string(),
+            name,
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    Ok(configuration_summary(result))
+}
+
+#[tauri::command]
+async fn apply_mod_configuration(game_id: GameId, configuration_id: String) -> Result<(), String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    client
+        .apply_mod_configuration(ModConfigurationRequest {
+            game_app_id: game_id.to_string(),
+            configuration_id,
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn delete_mod_configuration(
+    game_id: GameId,
+    configuration_id: String,
+) -> Result<Vec<ConfigurationSummary>, String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let result = client
+        .delete_mod_configuration(ModConfigurationRequest {
+            game_app_id: game_id.to_string(),
+            configuration_id,
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    Ok(result
+        .configurations
+        .into_iter()
+        .map(configuration_summary)
+        .collect())
+}
+
+#[tauri::command]
+async fn set_all_mods_enabled(game_id: GameId, enabled: bool) -> Result<(), String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    client
+        .set_all_mods_enabled(SetAllModsEnabledRequest {
+            game_app_id: game_id.to_string(),
+            enabled,
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?;
+    Ok(())
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,7 +143,8 @@ struct DaemonStatus {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct GameSummary {
-    app_id: String,
+    game_id: GameId,
+    capabilities: Capabilities,
     name: String,
     platform: String,
     install_path: String,
@@ -46,13 +158,241 @@ struct GameSummary {
 struct LibrarySnapshot {
     daemon: DaemonStatus,
     /// The game whose mods, conflicts, plan and session this snapshot describes.
-    integration_app_id: String,
+    integration_game_id: GameId,
     games: Vec<GameSummary>,
     mods: Vec<ModSummary>,
     conflicts: Vec<ConflictSummary>,
     preparation: PreparationSummary,
     session: SessionSummary,
     settings: Vec<SettingsSummary>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MinecraftLibrary {
+    instances_directory: String,
+    instances: Vec<MinecraftInstance>,
+    issues: Vec<MinecraftDiscoveryIssue>,
+    external_installations: Vec<lgm_core::minecraft_discovery::ExternalInstallation>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MinecraftInstance {
+    game_id: String,
+    instance_id: String,
+    name: String,
+    instance_directory: String,
+    game_directory: String,
+    minecraft_version: String,
+    loader: String,
+    loader_version: String,
+    java_override: String,
+    warnings: Vec<String>,
+    can_import: bool,
+    can_launch: bool,
+    last_played: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MinecraftDiscoveryIssue {
+    instance_id: String,
+    detail: String,
+}
+
+#[tauri::command]
+async fn minecraft_library(
+    instances_directory: Option<String>,
+) -> Result<MinecraftLibrary, String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let ping = client
+        .ping(PingRequest {
+            client_api_version: API_VERSION,
+            client_name: "lgmod-desktop-minecraft".into(),
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    if !ping.compatible {
+        return Err(format!(
+            "Minecraft discovery needs lgmd API {API_VERSION}; the running service is API {}. Rebuild, then close any game and restart LGMod's service.",
+            ping.api_version
+        ));
+    }
+    let result = client
+        .list_prism_instances(lgm_proto::daemon::ListPrismInstancesRequest {
+            instances_directory: instances_directory.unwrap_or_default(),
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    let profile_root = std::path::PathBuf::from(&result.instances_directory);
+    let external_installations = tokio::task::spawn_blocking(move || {
+        lgm_core::minecraft_discovery::external_profiles(&profile_root)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    Ok(MinecraftLibrary {
+        instances_directory: result.instances_directory,
+        instances: result
+            .instances
+            .into_iter()
+            .map(|instance| MinecraftInstance {
+                game_id: instance.game_id,
+                instance_id: instance.instance_id,
+                name: instance.name,
+                instance_directory: instance.instance_directory,
+                game_directory: instance.game_directory,
+                minecraft_version: instance.minecraft_version,
+                loader: instance.loader,
+                loader_version: instance.loader_version,
+                java_override: instance.java_override,
+                warnings: instance.warnings,
+                can_import: instance.can_import,
+                can_launch: instance.can_launch,
+                last_played: instance.last_played,
+            })
+            .collect(),
+        issues: result
+            .issues
+            .into_iter()
+            .filter(|issue| {
+                !external_installations
+                    .iter()
+                    .any(|profile| profile.instance_id == issue.instance_id)
+            })
+            .map(|issue| MinecraftDiscoveryIssue {
+                instance_id: issue.instance_id,
+                detail: issue.detail,
+            })
+            .collect(),
+        external_installations,
+    })
+}
+
+#[tauri::command]
+async fn delete_minecraft_instance(
+    instances_directory: String,
+    instance_id: String,
+    instance_directory: String,
+) -> Result<(), String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let ping = client
+        .ping(PingRequest {
+            client_api_version: API_VERSION,
+            client_name: "lgmod-desktop-minecraft".into(),
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    if !ping.compatible {
+        return Err(format!(
+            "Instance deletion needs API {API_VERSION}; restart the updated idle service and app together."
+        ));
+    }
+    client
+        .delete_minecraft_instance(lgm_proto::daemon::DeleteMinecraftInstanceRequest {
+            instances_directory,
+            instance_id,
+            instance_directory,
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?;
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn minecraft_workspace(
+    game_id: GameId,
+    instances_directory: Option<String>,
+    action: String,
+    path: Option<String>,
+    mod_id: Option<String>,
+    enabled: Option<bool>,
+    name: Option<String>,
+    payload_kind: Option<String>,
+    override_warnings: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let ping = client
+        .ping(PingRequest {
+            client_api_version: API_VERSION,
+            client_name: "lgmod-desktop-minecraft".into(),
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    if !ping.compatible {
+        return Err(format!(
+            "Minecraft management needs API {API_VERSION}; restart the updated idle service and app together."
+        ));
+    }
+    let reply = client
+        .minecraft_workspace(lgm_proto::daemon::MinecraftWorkspaceRequest {
+            game_id: game_id.to_string(),
+            instances_directory: instances_directory.unwrap_or_default(),
+            action,
+            path: path.unwrap_or_default(),
+            mod_id: mod_id.unwrap_or_default(),
+            enabled: enabled.unwrap_or_default(),
+            name: name.unwrap_or_default(),
+            payload_kind: payload_kind.unwrap_or_default(),
+            override_warnings: override_warnings.unwrap_or_default(),
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    serde_json::from_str(&reply.workspace_json).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn open_minecraft_modrinth_page(
+    game_id: GameId,
+    instances_directory: Option<String>,
+    mod_id: String,
+    version: bool,
+) -> Result<(), String> {
+    let snapshot = minecraft_workspace(
+        game_id,
+        instances_directory,
+        "inspect".into(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    let matched = &snapshot["modrinthSources"][&mod_id]["version"];
+    let valid = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .filter(|id| {
+                !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+            .map(str::to_owned)
+    };
+    let project_id = valid(&matched["projectId"]).ok_or("Identify this mod's source first")?;
+    let mut url = format!("https://modrinth.com/project/{project_id}");
+    if version {
+        let version_id = valid(&matched["versionId"]).ok_or("No confirmed Modrinth version")?;
+        url.push_str(&format!("/version/{version_id}"));
+    }
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("Open Modrinth in browser: {error}"))?;
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -66,6 +406,7 @@ struct SettingsSummary {
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct SessionSummary {
+    game_id: String,
     id: String,
     generation_id: String,
     state: String,
@@ -80,6 +421,7 @@ struct SessionSummary {
     report_path: String,
     report_saved_at: u64,
     current_policy_version: u32,
+    startup_progress: Option<lgm_core::startup::Progress>,
 }
 
 #[derive(Serialize)]
@@ -95,6 +437,69 @@ struct ModSummary {
     source_version: String,
     nexus_mod_id: u64,
     archive_format: String,
+    nexus_category: String,
+    nexus_update: Option<NexusUpdateSummary>,
+    version_count: u32,
+    version_label: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModVersionSummary {
+    id: String,
+    archive_hash: String,
+    archive_format: String,
+    imported_at: u64,
+    file_count: u32,
+    original_filename: String,
+    archive_size: u64,
+    version: String,
+    version_from_filename: bool,
+    nexus_file_id: u64,
+    active: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModMatchSummary {
+    mod_id: String,
+    mod_name: String,
+    version: String,
+    confidence: String,
+    reasons: Vec<String>,
+    shared_files: u32,
+    added_files: u32,
+    removed_files: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DuplicateModSummary {
+    source_mod_id: String,
+    target: ModMatchSummary,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NexusUpdateSummary {
+    checked_at: u64,
+    nexus_mod_id: u64,
+    installed_file_id: u64,
+    installed_version: String,
+    state: String,
+    reason: String,
+    latest: Option<NexusUpdateFileSummary>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NexusUpdateFileSummary {
+    file_id: u64,
+    name: String,
+    version: String,
+    category: String,
+    uploaded_at: u64,
+    changelog: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -114,6 +519,7 @@ struct ModDetails {
     files: Vec<ModFileSummary>,
     source: Option<ImportSourceSummary>,
     nexus: Option<NexusSourceSummary>,
+    versions: Vec<ModVersionSummary>,
 }
 
 #[derive(Serialize)]
@@ -261,7 +667,7 @@ async fn library_snapshot() -> LibrarySnapshot {
                 database_path: String::new(),
                 error: Some(error),
             },
-            integration_app_id: steam::CYBERPUNK_APP_ID.into(),
+            integration_game_id: Integration::cyberpunk().game_id().clone(),
             games: Vec::new(),
             mods: Vec::new(),
             conflicts: Vec::new(),
@@ -283,6 +689,12 @@ async fn library_snapshot_inner() -> Result<LibrarySnapshot, String> {
         .await
         .map_err(|error| error.to_string())?
         .into_inner();
+    if !ping.compatible {
+        return Err(format!(
+            "lgmd API {} is incompatible with desktop API {API_VERSION}. Close the game and restart the service with the matching build.",
+            ping.api_version
+        ));
+    }
     let status = client
         .get_status(StatusRequest {})
         .await
@@ -295,22 +707,44 @@ async fn library_snapshot_inner() -> Result<LibrarySnapshot, String> {
         .into_inner()
         .games
         .into_iter()
-        .map(|game| GameSummary {
-            app_id: game.app_id,
-            name: game.name,
-            platform: game.platform,
-            install_path: game.install_path,
-            build_id: game.build_id,
-            runtime: game.runtime,
-            state: game.state,
+        .map(|game| -> Result<GameSummary, String> {
+            Ok(GameSummary {
+                game_id: game
+                    .app_id
+                    .parse::<GameId>()
+                    .map_err(|error| error.to_string())?,
+                capabilities: game
+                    .capabilities
+                    .map(|caps| Capabilities {
+                        import: caps.can_import,
+                        manage_mods: caps.can_manage_mods,
+                        prepare: caps.can_prepare,
+                        activate: caps.can_activate,
+                        launch: caps.can_launch,
+                        settings: caps.can_settings,
+                        conflicts: caps.can_conflicts,
+                        nexus: caps.can_nexus,
+                        load_order: caps.can_load_order,
+                    })
+                    .unwrap_or_default(),
+                name: game.name,
+                platform: game.platform,
+                install_path: game.install_path,
+                build_id: game.build_id,
+                runtime: game.runtime,
+                state: game.state,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     let registered = lgm_core::game_library::load(
         &lgm_core::game_library::config_path().map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
     for registration in registered {
-        if games.iter().any(|game| game.app_id == registration.app_id) {
+        if games
+            .iter()
+            .any(|game| game.game_id.as_str() == format!("steam:{}", registration.app_id))
+        {
             continue;
         }
         // Cyberpunk is supplied exclusively by the daemon's verified discovery.
@@ -318,12 +752,12 @@ async fn library_snapshot_inner() -> Result<LibrarySnapshot, String> {
             continue;
         }
         if let Ok(game) = lgm_core::game_library::installation(&registration) {
-            games.push(game_summary(game));
+            games.push(game_summary(game)?);
         }
     }
     let mods = client
         .list_mods(ListModsRequest {
-            game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+            game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
         })
         .await
         .map_err(|error| error.to_string())?
@@ -334,7 +768,7 @@ async fn library_snapshot_inner() -> Result<LibrarySnapshot, String> {
         .collect();
     let conflicts = client
         .list_conflicts(ListConflictsRequest {
-            game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+            game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
         })
         .await
         .map_err(|error| error.to_string())?
@@ -346,7 +780,7 @@ async fn library_snapshot_inner() -> Result<LibrarySnapshot, String> {
     let preparation = preparation_status_summary(
         client
             .get_preparation_status(PreparationStatusRequest {
-                game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
             })
             .await
             .map_err(|error| error.to_string())?
@@ -354,7 +788,7 @@ async fn library_snapshot_inner() -> Result<LibrarySnapshot, String> {
     );
     let session = match client
         .get_active_session(SessionRequest {
-            game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+            game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
         })
         .await
     {
@@ -371,7 +805,7 @@ async fn library_snapshot_inner() -> Result<LibrarySnapshot, String> {
     let settings = if ping.compatible {
         match client
             .get_settings_status(SessionRequest {
-                game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+                game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
             })
             .await
         {
@@ -407,7 +841,7 @@ async fn library_snapshot_inner() -> Result<LibrarySnapshot, String> {
             database_path: status.database_path,
             error: compatibility_error,
         },
-        integration_app_id: steam::CYBERPUNK_APP_ID.into(),
+        integration_game_id: Integration::cyberpunk().game_id().clone(),
         games,
         mods,
         conflicts,
@@ -419,11 +853,14 @@ async fn library_snapshot_inner() -> Result<LibrarySnapshot, String> {
 
 /// Returns Steam's cached library art (capsule, header, hero or logo) as raw image bytes.
 #[tauri::command]
-async fn game_art(app_id: String, kind: String) -> Result<tauri::ipc::Response, String> {
+async fn game_art(game_id: GameId, kind: String) -> Result<tauri::ipc::Response, String> {
+    if game_id.platform() != "steam" {
+        return Err("No Steam library art for this game identity".into());
+    }
     let art = LibraryArt::parse(&kind).ok_or_else(|| format!("unknown art kind {kind}"))?;
     tokio::task::spawn_blocking(move || {
-        let path = steam::library_art(&steam::steam_roots(), &app_id, art)
-            .ok_or_else(|| format!("Steam has no cached {kind} art for {app_id}"))?;
+        let path = steam::library_art(&steam::steam_roots(), game_id.local_id(), art)
+            .ok_or_else(|| format!("Steam has no cached {kind} art for {game_id}"))?;
         std::fs::read(&path)
             .map(tauri::ipc::Response::new)
             .map_err(|error| format!("read {}: {error}", path.display()))
@@ -457,16 +894,32 @@ struct DesktopPreferences {
     effective_backend: String,
 }
 
-fn game_summary(game: steam::GameInstallation) -> GameSummary {
-    GameSummary {
-        app_id: game.app_id,
+fn game_summary(game: steam::GameInstallation) -> Result<GameSummary, String> {
+    let game_id = GameId::from_legacy_steam(&game.app_id).map_err(|error| error.to_string())?;
+    let capabilities = Integration::for_id(game_id.clone()).capabilities();
+    Ok(GameSummary {
+        game_id,
+        capabilities,
         name: game.name,
         platform: game.platform,
         install_path: game.install_path.display().to_string(),
         build_id: game.build_id,
         runtime: game.runtime.unwrap_or_default(),
         state: game.state.as_str().into(),
-    }
+    })
+}
+
+#[tauri::command]
+async fn discover_games() -> Result<Vec<GameSummary>, String> {
+    tokio::task::spawn_blocking(|| {
+        lgm_core::game_library::discover(&steam::steam_roots())
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(game_summary)
+            .collect()
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -499,17 +952,17 @@ async fn add_game(path: String) -> Result<GameSummary, String> {
         .into_inner()
         .games
         .into_iter()
-        .find(|item| item.app_id == game.app_id)
+        .find(|item| item.app_id == format!("steam:{}", game.app_id))
     {
         if existing.install_path != game.install_path.display().to_string() {
             return Err("This game is already registered from a different installation. Add game does not replace an existing installation.".into());
         }
-        return Ok(game_summary(game));
+        return game_summary(game);
     }
     if game.app_id == steam::CYBERPUNK_APP_ID {
         let session = client
             .get_active_session(SessionRequest {
-                game_app_id: steam::CYBERPUNK_APP_ID.into(),
+                game_app_id: lgm_core::game_id::CYBERPUNK_GAME_ID.into(),
             })
             .await
             .map_err(|error| error.message().to_owned())?
@@ -531,7 +984,7 @@ async fn add_game(path: String) -> Result<GameSummary, String> {
     .await
     .map_err(|error| error.to_string())?
     .map_err(|error| error.to_string())?;
-    Ok(game_summary(game))
+    game_summary(game)
 }
 
 #[tauri::command]
@@ -563,10 +1016,13 @@ fn save_desktop_preferences(
 }
 
 #[tauri::command]
-async fn retained_outputs() -> Result<Vec<lgm_core::retained::RetainedSession>, String> {
-    tokio::task::spawn_blocking(|| {
+async fn retained_outputs(
+    game_id: GameId,
+) -> Result<Vec<lgm_core::retained::RetainedSession>, String> {
+    let ids = game_session_ids(&game_id).await?;
+    tokio::task::spawn_blocking(move || {
         let paths = AppPaths::discover()?;
-        lgm_core::retained::inventory(&paths)
+        lgm_core::retained::inventory_for_sessions(&paths, &ids)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -575,9 +1031,14 @@ async fn retained_outputs() -> Result<Vec<lgm_core::retained::RetainedSession>, 
 
 #[tauri::command]
 async fn preview_retained_file(
+    game_id: GameId,
     session_id: String,
     path: String,
 ) -> Result<lgm_core::retained::TextPreview, String> {
+    let ids = game_session_ids(&game_id).await?;
+    if !ids.contains(&session_id) {
+        return Err("This session belongs to another game or no longer exists".into());
+    }
     tokio::task::spawn_blocking(move || {
         let paths = AppPaths::discover()?;
         lgm_core::retained::preview(&paths, &session_id, &path)
@@ -585,6 +1046,19 @@ async fn preview_retained_file(
     .await
     .map_err(|error| error.to_string())?
     .map_err(|error| error.to_string())
+}
+
+async fn game_session_ids(game_id: &GameId) -> Result<Vec<String>, String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    Ok(client
+        .list_game_sessions(SessionRequest {
+            game_app_id: game_id.to_string(),
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner()
+        .session_ids)
 }
 
 #[tauri::command]
@@ -609,11 +1083,17 @@ fn open_managed_folder(kind: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn preview_archive(
+    game_id: GameId,
     path: String,
     mappings: Option<Vec<lgm_core::archive::ArchiveMapping>>,
 ) -> Result<ArchivePreview, String> {
+    let integration = Integration::for_id(game_id);
+    integration
+        .require(lgm_core::integration::Capability::Import)
+        .map_err(|error| error.to_string())?;
     let preview = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let mut preview = lgm_core::archive::preview_archive(Path::new(&path))
+        let mut preview = integration
+            .preview_archive(Path::new(&path))
             .map_err(|error| error.to_string())?;
         if let Some(mappings) = mappings {
             lgm_core::archive::apply_mappings(&mut preview, &mappings)
@@ -657,10 +1137,12 @@ async fn preview_archive(
 
 #[tauri::command]
 async fn import_archive(
+    game_id: GameId,
     path: String,
     expected_sha256: String,
     name: String,
     mappings: Option<Vec<lgm_core::archive::ArchiveMapping>>,
+    update_mod_id: Option<String>,
 ) -> Result<ModSummary, String> {
     let paths = AppPaths::discover().map_err(|error| error.to_string())?;
     let mut client = connect_or_start(&paths).await?;
@@ -670,7 +1152,8 @@ async fn import_archive(
             path,
             expected_sha256,
             name,
-            game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+            game_app_id: game_id.to_string(),
+            update_mod_id: update_mod_id.unwrap_or_default(),
         })
         .await
         .map_err(|error| error.message().to_owned())?
@@ -682,10 +1165,12 @@ async fn import_archive(
 
 #[tauri::command]
 async fn start_import(
+    game_id: GameId,
     path: String,
     expected_sha256: String,
     name: String,
     mappings: Option<Vec<lgm_core::archive::ArchiveMapping>>,
+    update_mod_id: Option<String>,
 ) -> Result<OperationSummary, String> {
     let paths = AppPaths::discover().map_err(|error| error.to_string())?;
     let mut client = connect_or_start(&paths).await?;
@@ -695,7 +1180,8 @@ async fn start_import(
             path,
             expected_sha256,
             name,
-            game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+            game_app_id: game_id.to_string(),
+            update_mod_id: update_mod_id.unwrap_or_default(),
         })
         .await
         .map_err(|error| error.message().to_owned())?
@@ -713,6 +1199,23 @@ async fn get_mod(mod_id: String) -> Result<ModDetails, String> {
         .map_err(|error| error.message().to_owned())?
         .into_inner();
     Ok(ModDetails {
+        versions: details
+            .versions
+            .into_iter()
+            .map(|version| ModVersionSummary {
+                id: version.id,
+                archive_hash: version.archive_hash,
+                archive_format: version.archive_format,
+                imported_at: version.imported_at,
+                file_count: version.file_count,
+                original_filename: version.original_filename,
+                archive_size: version.archive_size,
+                version: version.version,
+                version_from_filename: version.version_from_filename,
+                nexus_file_id: version.nexus_file_id,
+                active: version.active,
+            })
+            .collect(),
         nexus: details.nexus.map(nexus_summary),
         r#mod: mod_summary(
             details
@@ -756,18 +1259,66 @@ async fn identify_nexus_source(
 }
 
 #[tauri::command]
-async fn identify_nexus_sources(refresh: bool) -> Result<OperationSummary, String> {
+async fn identify_nexus_sources(
+    game_id: GameId,
+    refresh: bool,
+) -> Result<OperationSummary, String> {
     let paths = AppPaths::discover().map_err(|e| e.to_string())?;
     let mut client = connect_or_start(&paths).await?;
     let operation = client
         .start_identify_sources(lgm_proto::daemon::IdentifySourcesRequest {
-            game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+            game_app_id: game_id.to_string(),
             refresh,
         })
         .await
         .map_err(|e| e.message().to_owned())?
         .into_inner();
     Ok(operation_summary(operation))
+}
+
+#[tauri::command]
+async fn check_nexus_updates(game_id: GameId, refresh: bool) -> Result<OperationSummary, String> {
+    let paths = AppPaths::discover().map_err(|e| e.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let operation = client
+        .start_check_nexus_updates(lgm_proto::daemon::CheckNexusUpdatesRequest {
+            game_app_id: game_id.to_string(),
+            refresh,
+        })
+        .await
+        .map_err(|e| e.message().to_owned())?
+        .into_inner();
+    Ok(operation_summary(operation))
+}
+
+#[tauri::command]
+async fn open_nexus_update(mod_id: String) -> Result<(), String> {
+    let paths = AppPaths::discover().map_err(|e| e.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let update = client
+        .get_mod(GetModRequest { mod_id })
+        .await
+        .map_err(|e| e.message().to_owned())?
+        .into_inner()
+        .r#mod
+        .and_then(|m| m.nexus_update)
+        .filter(|u| u.state == "update_available" && u.nexus_mod_id > 0)
+        .ok_or("Check this mod for updates first")?;
+    let file = update
+        .latest
+        .filter(|f| f.file_id > 0)
+        .ok_or("No matching update download is available")?;
+    std::process::Command::new("xdg-open")
+        .arg(format!(
+            "https://www.nexusmods.com/cyberpunk2077/mods/{}?tab=files&file_id={}",
+            update.nexus_mod_id, file.file_id
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("open Nexus update: {e}"))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -878,7 +1429,106 @@ async fn set_mod_enabled(mod_id: String, enabled: bool) -> Result<ModSummary, St
 }
 
 #[tauri::command]
+async fn set_mod_version(mod_id: String, version_id: String) -> Result<ModSummary, String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let updated = client
+        .set_mod_version(ModVersionRequest { mod_id, version_id })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    Ok(mod_summary(updated))
+}
+
+#[tauri::command]
+async fn delete_mod_version(mod_id: String, version_id: String) -> Result<ModSummary, String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let updated = client
+        .delete_mod_version(ModVersionRequest { mod_id, version_id })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    Ok(mod_summary(updated))
+}
+
+#[tauri::command]
+async fn merge_mods(target_mod_id: String, source_mod_id: String) -> Result<ModSummary, String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let merged = client
+        .merge_mods(MergeModsRequest {
+            target_mod_id,
+            source_mod_id,
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    Ok(mod_summary(merged))
+}
+
+fn mod_match_summary(value: lgm_proto::daemon::ModMatch) -> ModMatchSummary {
+    ModMatchSummary {
+        mod_id: value.mod_id,
+        mod_name: value.mod_name,
+        version: value.version,
+        confidence: value.confidence,
+        reasons: value.reasons,
+        shared_files: value.shared_files,
+        added_files: value.added_files,
+        removed_files: value.removed_files,
+    }
+}
+
+/// Offline suggestions for which installed mod an archive (or mod) updates.
+#[tauri::command]
+async fn find_mod_matches(
+    game_id: GameId,
+    archive_name: Option<String>,
+    destinations: Option<Vec<String>>,
+    mod_id: Option<String>,
+) -> Result<Vec<ModMatchSummary>, String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let matches = client
+        .find_mod_matches(FindModMatchesRequest {
+            game_app_id: game_id.to_string(),
+            archive_name: archive_name.unwrap_or_default(),
+            destinations: destinations.unwrap_or_default(),
+            mod_id: mod_id.unwrap_or_default(),
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    Ok(matches.matches.into_iter().map(mod_match_summary).collect())
+}
+
+#[tauri::command]
+async fn find_duplicate_mods(game_id: GameId) -> Result<Vec<DuplicateModSummary>, String> {
+    let paths = AppPaths::discover().map_err(|error| error.to_string())?;
+    let mut client = connect_or_start(&paths).await?;
+    let pairs = client
+        .find_duplicate_mods(ListModsRequest {
+            game_app_id: game_id.to_string(),
+        })
+        .await
+        .map_err(|error| error.message().to_owned())?
+        .into_inner();
+    Ok(pairs
+        .pairs
+        .into_iter()
+        .filter_map(|pair| {
+            Some(DuplicateModSummary {
+                source_mod_id: pair.source_mod_id,
+                target: mod_match_summary(pair.target?),
+            })
+        })
+        .collect())
+}
+
+#[tauri::command]
 async fn set_conflict_winner(
+    game_id: GameId,
     destination: String,
     winner_mod_id: String,
 ) -> Result<ConflictSummary, String> {
@@ -886,7 +1536,7 @@ async fn set_conflict_winner(
     let mut client = connect_or_start(&paths).await?;
     let conflict = client
         .set_conflict_winner(SetConflictWinnerRequest {
-            game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+            game_app_id: game_id.to_string(),
             destination,
             winner_mod_id,
         })
@@ -899,12 +1549,12 @@ async fn set_conflict_winner(
 }
 
 #[tauri::command]
-async fn prepare_mods() -> Result<OperationSummary, String> {
+async fn prepare_mods(game_id: GameId) -> Result<OperationSummary, String> {
     let paths = AppPaths::discover().map_err(|error| error.to_string())?;
     let mut client = connect_or_start(&paths).await?;
     let operation = client
         .start_prepare(StartPrepareRequest {
-            game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+            game_app_id: game_id.to_string(),
             redmod_order: Vec::new(),
         })
         .await
@@ -938,12 +1588,15 @@ async fn cancel_operation(operation_id: String) -> Result<OperationSummary, Stri
 }
 
 #[tauri::command]
-async fn verify_generation(generation_id: String) -> Result<VerificationSummary, String> {
+async fn verify_generation(
+    game_id: GameId,
+    generation_id: String,
+) -> Result<VerificationSummary, String> {
     let paths = AppPaths::discover().map_err(|error| error.to_string())?;
     let mut client = connect_or_start(&paths).await?;
     let report = client
         .verify_generation(VerifyGenerationRequest {
-            game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+            game_app_id: game_id.to_string(),
             generation_id,
         })
         .await
@@ -959,13 +1612,13 @@ async fn verify_generation(generation_id: String) -> Result<VerificationSummary,
 }
 
 #[tauri::command]
-async fn activate_mods() -> Result<SessionSummary, String> {
+async fn activate_mods(game_id: GameId) -> Result<SessionSummary, String> {
     let paths = AppPaths::discover().map_err(|error| error.to_string())?;
     let mut client = connect_or_start(&paths).await?;
     let session = client
         .activate(ActivateRequest {
             deployment_only: false,
-            game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+            game_app_id: game_id.to_string(),
             diagnostic_logging: false,
         })
         .await
@@ -975,13 +1628,16 @@ async fn activate_mods() -> Result<SessionSummary, String> {
 }
 
 #[tauri::command]
-async fn launch_modded(diagnostic_logging: bool) -> Result<SessionSummary, String> {
+async fn launch_modded(
+    game_id: GameId,
+    diagnostic_logging: bool,
+) -> Result<SessionSummary, String> {
     let paths = AppPaths::discover().map_err(|error| error.to_string())?;
     let mut client = connect_or_start(&paths).await?;
     let session = client
         .launch(ActivateRequest {
             deployment_only: false,
-            game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+            game_app_id: game_id.to_string(),
             diagnostic_logging,
         })
         .await
@@ -991,12 +1647,12 @@ async fn launch_modded(diagnostic_logging: bool) -> Result<SessionSummary, Strin
 }
 
 #[tauri::command]
-async fn session_status() -> Result<SessionSummary, String> {
+async fn session_status(game_id: GameId) -> Result<SessionSummary, String> {
     let paths = AppPaths::discover().map_err(|error| error.to_string())?;
     let mut client = connect_or_start(&paths).await?;
     let session = client
         .get_active_session(SessionRequest {
-            game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+            game_app_id: game_id.to_string(),
         })
         .await
         .map_err(|error| error.message().to_owned())?
@@ -1005,12 +1661,12 @@ async fn session_status() -> Result<SessionSummary, String> {
 }
 
 #[tauri::command]
-async fn reset_owner_settings(owner: String) -> Result<(), String> {
+async fn reset_owner_settings(game_id: GameId, owner: String) -> Result<(), String> {
     let paths = AppPaths::discover().map_err(|error| error.to_string())?;
     let mut client = connect_or_start(&paths).await?;
     client
         .reset_settings(lgm_proto::daemon::ResetSettingsRequest {
-            game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+            game_app_id: game_id.to_string(),
             owner,
         })
         .await
@@ -1019,12 +1675,12 @@ async fn reset_owner_settings(owner: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn export_session_report(path: String) -> Result<(), String> {
+async fn export_session_report(game_id: GameId, path: String) -> Result<(), String> {
     let paths = AppPaths::discover().map_err(|error| error.to_string())?;
     let mut client = connect_or_start(&paths).await?;
     let session = client
         .get_active_session(SessionRequest {
-            game_app_id: lgm_core::steam::CYBERPUNK_APP_ID.into(),
+            game_app_id: game_id.to_string(),
         })
         .await
         .map_err(|error| error.message().to_owned())?
@@ -1062,6 +1718,25 @@ fn mod_summary(value: lgm_proto::daemon::Mod) -> ModSummary {
         source_version: value.source_version,
         nexus_mod_id: value.nexus_mod_id,
         archive_format: value.archive_format,
+        nexus_category: value.nexus_category,
+        version_count: value.version_count,
+        version_label: value.version_label,
+        nexus_update: value.nexus_update.map(|u| NexusUpdateSummary {
+            checked_at: u.checked_at,
+            nexus_mod_id: u.nexus_mod_id,
+            installed_file_id: u.installed_file_id,
+            installed_version: u.installed_version,
+            state: u.state,
+            reason: u.reason,
+            latest: u.latest.map(|f| NexusUpdateFileSummary {
+                file_id: f.file_id,
+                name: f.name,
+                version: f.version,
+                category: f.category,
+                uploaded_at: f.uploaded_at,
+                changelog: f.changelog,
+            }),
+        }),
     }
 }
 
@@ -1112,6 +1787,17 @@ fn operation_summary(value: lgm_proto::daemon::Operation) -> OperationSummary {
 }
 
 fn session_summary(value: lgm_proto::daemon::Session) -> SessionSummary {
+    let startup_progress = (value.present && value.state == "preparing")
+        .then(|| {
+            AppPaths::discover().ok().and_then(|paths| {
+                lgm_core::worker::progress(
+                    &paths.sessions_dir.join(&value.id),
+                    &value.id,
+                    value.worker_pid,
+                )
+            })
+        })
+        .flatten();
     let report_saved_at = std::fs::metadata(&value.report_path)
         .and_then(|metadata| metadata.modified())
         .ok()
@@ -1119,6 +1805,7 @@ fn session_summary(value: lgm_proto::daemon::Session) -> SessionSummary {
         .map(|duration| duration.as_secs())
         .unwrap_or_default();
     SessionSummary {
+        game_id: value.game_app_id,
         id: value.id,
         generation_id: value.generation_id,
         state: value.state,
@@ -1133,6 +1820,7 @@ fn session_summary(value: lgm_proto::daemon::Session) -> SessionSummary {
         report_path: value.report_path,
         report_saved_at,
         current_policy_version: lgm_core::policy::GAMEPLAY_POLICY_VERSION,
+        startup_progress,
     }
 }
 
@@ -1176,14 +1864,43 @@ fn spawn_daemon(socket: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Web pages never load inside the app window: any outside http(s) page goes
+/// to the system browser, and the app stays put.
+fn external_navigation_guard<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("external-navigation-guard")
+        .on_navigation(|_, url| {
+            let external = matches!(url.scheme(), "http" | "https")
+                && !matches!(
+                    url.host_str(),
+                    Some("localhost" | "tauri.localhost" | "127.0.0.1")
+                );
+            if external {
+                let _ = std::process::Command::new("xdg-open")
+                    .arg(url.as_str())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+            !external
+        })
+        .build()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(external_navigation_guard())
         .invoke_handler(tauri::generate_handler![
             library_snapshot,
+            minecraft_library,
+            delete_minecraft_instance,
+            minecraft_workspace,
+            open_minecraft_modrinth_page,
             game_art,
             add_game,
+            discover_games,
             desktop_preferences,
             save_desktop_preferences,
             open_managed_folder,
@@ -1195,12 +1912,24 @@ pub fn run() {
             get_mod,
             identify_nexus_source,
             identify_nexus_sources,
+            check_nexus_updates,
+            open_nexus_update,
             select_nexus_source,
             open_nexus_mod,
             open_mod_nexus_page,
             rename_mod,
             remove_mod,
             set_mod_enabled,
+            set_mod_version,
+            delete_mod_version,
+            merge_mods,
+            find_mod_matches,
+            find_duplicate_mods,
+            set_all_mods_enabled,
+            mod_configurations,
+            save_mod_configuration,
+            apply_mod_configuration,
+            delete_mod_configuration,
             set_conflict_winner,
             prepare_mods,
             operation_status,

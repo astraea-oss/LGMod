@@ -15,6 +15,10 @@ use lgmfs::{
 #[command(about = "LGMod supervised projection worker")]
 struct Arguments {
     #[arg(long)]
+    supervise: bool,
+    #[arg(long)]
+    worker_attempt_dir: Option<PathBuf>,
+    #[arg(long)]
     generation: PathBuf,
     #[arg(long)]
     generation_sha256: String,
@@ -40,10 +44,82 @@ struct Arguments {
     policy: Option<PathBuf>,
     #[arg(long)]
     diagnostics: Option<PathBuf>,
+    #[arg(long)]
+    startup_progress: Option<PathBuf>,
+    #[arg(long)]
+    source_verification_receipt: Option<PathBuf>,
+    #[arg(long)]
+    prepared_verification_receipt: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--minecraft-session")
+    {
+        let path = std::env::args_os()
+            .nth(2)
+            .context("Minecraft session plan is required")?;
+        let hash = std::env::args()
+            .nth(3)
+            .context("Minecraft session plan hash is required")?;
+        return lgmfs::minecraft::run(Path::new(&path), &hash);
+    }
     let arguments = Arguments::parse();
+    if arguments.supervise {
+        let directory = arguments
+            .worker_attempt_dir
+            .as_ref()
+            .context("supervisor requires an attempt directory")?;
+        let intent: lgm_core::worker::Intent =
+            lgm_core::worker::read_json(&directory.join("intent.json"))?;
+        let generation = ProjectionGeneration::read_verified(
+            &arguments.generation,
+            &arguments.generation_sha256,
+        )?;
+        let role = if arguments.redmod_build {
+            lgm_core::worker::Role::RedmodBuild
+        } else if arguments.gameplay {
+            lgm_core::worker::Role::Gameplay
+        } else {
+            lgm_core::worker::Role::Inspection
+        };
+        if intent.session_id != arguments.session_id
+            || intent.generation_id != generation.id
+            || intent.role != role
+        {
+            bail!("Supervisor arguments do not match the frozen worker intent");
+        }
+        // Also support direct supervisor invocations (e.g. crash-injection
+        // fixtures) without inheriting a launching shell's process session.
+        if unsafe { libc::getsid(0) } != std::process::id() as i32 && unsafe { libc::setsid() } < 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        let mut args = std::env::args_os().skip(1);
+        while let Some(arg) = args.next() {
+            if arg == "--supervise" {
+                continue;
+            }
+            if arg == "--worker-attempt-dir" {
+                args.next();
+                continue;
+            }
+            command.arg(arg);
+        }
+        return lgmfs::supervisor::run(
+            directory,
+            command,
+            &arguments.mountpoint,
+            &arguments.mount_token,
+        );
+    }
+    use lgm_core::startup::{Phase, Publisher};
+    let mut startup = Publisher::new(
+        arguments.startup_progress.clone(),
+        arguments.session_id.clone(),
+    )?;
     if arguments.retain_reservation && !arguments.redmod_build {
         bail!("reservation retention is only valid for the REDmod build phase");
     }
@@ -89,7 +165,23 @@ fn main() -> Result<()> {
             .context("mountpoint is outside game root")?
     };
     let store_root = arguments.store_root.canonicalize()?;
-    generation.verify_sources_beneath(&store_root)?;
+    let verified = lgm_core::source_verification::verify_for_launch(
+        &generation,
+        &store_root,
+        arguments.source_verification_receipt.as_ref().map(|path| {
+            lgm_core::source_verification::SessionReceipt {
+                path,
+                session_id: &arguments.session_id,
+                mount_token: &arguments.mount_token,
+            }
+        }),
+        arguments.prepared_verification_receipt.as_deref(),
+        |completed, total, path| startup.update(Phase::Verifying, completed, total, path),
+    )?;
+    eprintln!(
+        "Source verification: {} bytes hashed, {} unchanged files reused",
+        verified.hashed_bytes, verified.reused_files
+    );
     let policy = arguments
         .policy
         .as_ref()
@@ -188,7 +280,14 @@ fn main() -> Result<()> {
             &mountpoint
         }),
     )?;
-    let projection = match ProjectionFs::new(manifest) {
+    let projection = match (|| {
+        startup.update(Phase::Indexing, 0, 0, "")?;
+        let mut indexed = 0_u64;
+        ProjectionFs::new_with_progress(manifest, |path| {
+            indexed += 1;
+            startup.update(Phase::Indexing, indexed, 0, path)
+        })
+    })() {
         Ok(projection) => projection,
         Err(error) => {
             if !arguments.retain_reservation {
@@ -209,7 +308,9 @@ fn main() -> Result<()> {
     if !arguments.gameplay {
         options.push(MountOption::RO);
     }
-    let result = fuser::mount2(projection, &mountpoint, &options)
+    let result = startup
+        .update(Phase::Mounting, 0, 0, "")
+        .and_then(|()| fuser::mount2(projection, &mountpoint, &options).map_err(Into::into))
         .with_context(|| format!("serve projection at {}", mountpoint.display()));
     if identity_for(&mountpoint)?.is_none() && !arguments.retain_reservation {
         reservations.release(&arguments.session_id, &arguments.mount_token)?;

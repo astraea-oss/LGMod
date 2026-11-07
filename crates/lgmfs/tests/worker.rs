@@ -45,7 +45,9 @@ fn killed_production_worker_recovers_by_identity_without_changing_base() {
             "red4ext/plugins/ArchiveXL/ArchiveXL.dll",
             "red4ext/plugins/TweakXL/TweakXL.dll",
             "red4ext/plugins/mod_settings/mod_settings.dll",
+            "red4ext/plugins/input_loader/input_loader.dll",
             "bin/x64/plugins/cyber_engine_tweaks/mods/nativeSettings/init.lua",
+            "bin/x64/plugins/cyber_engine_tweaks/mods/NeureSpec/init.lua",
         ]
         .iter()
         .map(|destination| ModCandidate {
@@ -67,6 +69,8 @@ fn killed_production_worker_recovers_by_identity_without_changing_base() {
     lgm_core::session_report::write_atomic(&policy_path, &policy).unwrap();
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_lgmfs"))
+        .arg("--startup-progress")
+        .arg(temp.path().join("startup.json"))
         .arg("--generation")
         .arg(&manifest)
         .arg("--generation-sha256")
@@ -100,15 +104,46 @@ fn killed_production_worker_recovers_by_identity_without_changing_base() {
         assert!(child.try_wait().unwrap().is_none());
         thread::sleep(Duration::from_millis(25));
     }
+    let progress = lgm_core::startup::read(
+        &temp.path().join("startup.json"),
+        "worker-fixture",
+        child.id(),
+    )
+    .unwrap();
+    assert_eq!(progress.phase, lgm_core::startup::Phase::Mounting);
     fs::write(base.join("red4ext/config.ini"), b"captured settings").unwrap();
     let layout = "bin/x64/plugins/cyber_engine_tweaks/layout.ini";
     fs::write(base.join(layout), b"[Window][CET]\nPos=20,30\n").unwrap();
     assert!(base.join("r6/tweaks").is_dir());
+    assert!(base.join("r6/input").is_dir());
+    fs::remove_dir(base.join("r6/input")).unwrap();
+    fs::create_dir(base.join("r6/input")).unwrap();
+    fs::write(
+        base.join("red4ext/plugins/mod_settings/user.ini"),
+        b"[settings]\nvalue=42\n",
+    )
+    .unwrap();
+    fs::write(
+        base.join("red4ext/plugins/Codeware/custom.yaml.tmp"),
+        b"value: saved\n",
+    )
+    .unwrap();
+    fs::rename(
+        base.join("red4ext/plugins/Codeware/custom.yaml.tmp"),
+        base.join("red4ext/plugins/Codeware/custom.yaml"),
+    )
+    .unwrap();
+    let plugin_db =
+        rusqlite::Connection::open(base.join("red4ext/plugins/mod_settings/settings.db")).unwrap();
+    plugin_db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE settings (value TEXT); INSERT INTO settings VALUES ('retained');").unwrap();
+    plugin_db.close().unwrap();
     fs::remove_dir(base.join("r6/tweaks")).unwrap();
     fs::create_dir(base.join("r6/tweaks")).unwrap();
     assert!(fs::write(base.join("r6/tweaks/payload.yaml"), b"denied").is_err());
     assert!(fs::create_dir(base.join("r6/tweaks/sub")).is_err());
-    let db_relative = "bin/x64/plugins/cyber_engine_tweaks/mods/nativeSettings/db.sqlite3";
+    // A newly imported CET sandbox receives the SQLite contract by default,
+    // without hard-coding its folder name or adding a per-mod exception.
+    let db_relative = "bin/x64/plugins/cyber_engine_tweaks/mods/NeureSpec/db.sqlite3";
     let db_path = base.join(db_relative);
     rusqlite::Connection::open(&db_path)
         .unwrap()
@@ -134,6 +169,14 @@ fn killed_production_worker_recovers_by_identity_without_changing_base() {
         .unwrap();
     assert_eq!(value, "wal-saved");
     other.close().unwrap();
+    // Snapshot an idle but uncheckpointed family to exercise replay with real
+    // WAL contents, not just a checkpointed database or dummy sidecar bytes.
+    let wal_capture = temp.path().join("wal-capture");
+    fs::create_dir_all(wal_capture.join(db_relative).parent().unwrap()).unwrap();
+    for suffix in ["", "-wal", "-shm"] {
+        let path = format!("{db_relative}{suffix}");
+        fs::copy(output.join(&path), wal_capture.join(&path)).unwrap();
+    }
     db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
     db.close().unwrap();
     assert!(fs::write(base.join(format!("{db_relative}.bak")), b"denied").is_err());
@@ -199,7 +242,7 @@ fn killed_production_worker_recovers_by_identity_without_changing_base() {
         fs::write(&log, b"new log").unwrap();
         assert_eq!(fs::read(&log).unwrap(), b"new log");
         fs::remove_file(log.with_extension("1.log")).unwrap();
-        assert!(fs::write(folder.join("random.log"), b"denied").is_err());
+        fs::write(folder.join("random.log"), b"captured mod-local log").unwrap();
         assert!(fs::write(folder.join(format!("{plugin}.dll")), b"denied").is_err());
         assert!(fs::write(folder.join("script.reds"), b"denied").is_err());
     }
@@ -251,7 +294,7 @@ fn killed_production_worker_recovers_by_identity_without_changing_base() {
             .find(|file| file.path == std::path::Path::new(db_relative))
             .unwrap()
             .category,
-        "disposable"
+        "settings"
     );
     let replay = temp.path().join("replay");
     fs::create_dir(&replay).unwrap();
@@ -267,5 +310,63 @@ fn killed_production_worker_recovers_by_identity_without_changing_base() {
         fs::read(replay.join(layout)).unwrap(),
         b"[Window][CET]\nPos=20,30\n"
     );
-    assert!(!replay.join(db_relative).exists());
+    let restored = rusqlite::Connection::open(replay.join(db_relative)).unwrap();
+    assert_eq!(
+        fs::read(replay.join("red4ext/plugins/mod_settings/user.ini")).unwrap(),
+        b"[settings]\nvalue=42\n"
+    );
+    assert_eq!(
+        fs::read(replay.join("red4ext/plugins/Codeware/custom.yaml")).unwrap(),
+        b"value: saved\n"
+    );
+    let settings_db =
+        rusqlite::Connection::open(replay.join("red4ext/plugins/mod_settings/settings.db"))
+            .unwrap();
+    assert_eq!(
+        settings_db
+            .query_row("SELECT value FROM settings", [], |row| row
+                .get::<_, String>(0))
+            .unwrap(),
+        "retained"
+    );
+    settings_db.close().unwrap();
+    let value: String = restored
+        .query_row("SELECT value FROM fixture", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(value, "wal-saved");
+    restored
+        .execute_batch("UPDATE fixture SET value='next-session';")
+        .unwrap();
+    restored.close().unwrap();
+    let wal_snapshot = temp.path().join("wal-state.json");
+    lgm_core::state::seal(
+        &wal_capture,
+        &wal_snapshot,
+        &policy,
+        &std::collections::BTreeSet::from(["owner".into()]),
+        true,
+    )
+    .unwrap();
+    let wal_replay = temp.path().join("wal-replay");
+    assert_eq!(
+        lgm_core::state::replay(
+            &wal_capture,
+            &wal_snapshot,
+            &wal_replay,
+            &policy,
+            &mut Default::default()
+        )
+        .unwrap(),
+        3
+    );
+    let restored = rusqlite::Connection::open(wal_replay.join(db_relative)).unwrap();
+    let value: String = restored
+        .query_row("SELECT value FROM fixture", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(value, "wal-saved");
+    let integrity: String = restored
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    restored.close().unwrap();
 }

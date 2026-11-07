@@ -65,6 +65,35 @@ impl ProjectionGeneration {
         Ok(generation)
     }
 
+    /// Resolve and hash once, retaining evidence that launch can reuse.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_prepared(
+        id: String,
+        game_app_id: String,
+        game_build_id: String,
+        base_root: PathBuf,
+        baseline_id: String,
+        baseline_identity_sha256: String,
+        candidates: Vec<ModCandidate>,
+        choices: &HashMap<String, String>,
+        store_root: &Path,
+        receipt: &Path,
+    ) -> Result<Self> {
+        let generation = Self::resolve_inner(
+            id,
+            game_app_id,
+            game_build_id,
+            base_root,
+            baseline_id,
+            baseline_identity_sha256,
+            candidates,
+            choices,
+            false,
+        )?;
+        crate::source_verification::verify_prepared(&generation, store_root, receipt)?;
+        Ok(generation)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn resolve(
         id: String,
@@ -75,6 +104,31 @@ impl ProjectionGeneration {
         baseline_identity_sha256: String,
         candidates: Vec<ModCandidate>,
         choices: &HashMap<String, String>,
+    ) -> Result<Self> {
+        Self::resolve_inner(
+            id,
+            game_app_id,
+            game_build_id,
+            base_root,
+            baseline_id,
+            baseline_identity_sha256,
+            candidates,
+            choices,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_inner(
+        id: String,
+        game_app_id: String,
+        game_build_id: String,
+        base_root: PathBuf,
+        baseline_id: String,
+        baseline_identity_sha256: String,
+        candidates: Vec<ModCandidate>,
+        choices: &HashMap<String, String>,
+        hash_sources: bool,
     ) -> Result<Self> {
         let mut grouped: BTreeMap<String, Vec<ModCandidate>> = BTreeMap::new();
         for candidate in candidates {
@@ -100,7 +154,7 @@ impl ProjectionGeneration {
                     selected.source.display()
                 );
             }
-            if hash_file(&selected.source)? != selected.content_hash {
+            if hash_sources && hash_file(&selected.source)? != selected.content_hash {
                 bail!(
                     "stored mod file hash changed: {}",
                     selected.source.display()
@@ -183,39 +237,19 @@ impl ProjectionGeneration {
     }
 
     pub fn verify_sources_beneath(&self, store_root: &Path) -> Result<()> {
-        let store_root = store_root
-            .canonicalize()
-            .context("resolve immutable store root")?;
-        for entry in &self.entries {
-            let relative = entry.source.strip_prefix(&store_root).with_context(|| {
-                format!(
-                    "source is outside the immutable store: {}",
-                    entry.source.display()
-                )
-            })?;
-            let mut current = store_root.clone();
-            for component in relative.components() {
-                current.push(component);
-                if current.symlink_metadata()?.file_type().is_symlink() {
-                    bail!(
-                        "stored source traverses a symlink: {}",
-                        entry.source.display()
-                    );
-                }
-            }
-            let metadata = entry.source.metadata()?;
-            if !metadata.is_file() || metadata.len() != entry.size {
-                bail!("stored source metadata changed: {}", entry.source.display());
-            }
-            if hash_file(&entry.source)? != entry.content_sha256 {
-                bail!("stored source hash changed: {}", entry.source.display());
-            }
-        }
-        Ok(())
+        self.verify_sources_beneath_with_progress(store_root, |_, _, _| Ok(()))
+    }
+
+    pub fn verify_sources_beneath_with_progress(
+        &self,
+        store_root: &Path,
+        mut progress: impl FnMut(u64, u64, &str) -> Result<()>,
+    ) -> Result<()> {
+        crate::source_verification::verify(self, store_root, None, &mut progress).map(|_| ())
     }
 }
 
-fn validate_destination(value: &str) -> Result<()> {
+pub fn validate_destination(value: &str) -> Result<()> {
     let path = Path::new(value);
     if value.is_empty() || path.is_absolute() {
         bail!("invalid projection destination: {value}");
@@ -232,6 +266,65 @@ fn validate_destination(value: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn source_verification_reports_chunk_progress_and_still_rejects_tampering() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("mod.archive");
+        let bytes = vec![7_u8; 3 * 1024 * 1024];
+        fs::write(&source, &bytes).unwrap();
+        let generation = ProjectionGeneration {
+            version: VERSION,
+            id: "fixture".into(),
+            game_app_id: "1091500".into(),
+            game_build_id: "42".into(),
+            base_root: temp.path().into(),
+            baseline_id: "baseline".into(),
+            baseline_identity_sha256: "a".repeat(64),
+            redmod_order: vec![],
+            entries: vec![ProjectionGenerationEntry {
+                destination: "archive/pc/mod/mod.archive".into(),
+                source: source.clone(),
+                mod_id: "mod".into(),
+                mod_name: "Mod".into(),
+                content_sha256: format!("{:x}", Sha256::digest(&bytes)),
+                size: bytes.len() as u64,
+            }],
+        };
+        let mut samples = Vec::new();
+        generation
+            .verify_sources_beneath_with_progress(temp.path(), |completed, total, _| {
+                samples.push((completed, total));
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            samples
+                .iter()
+                .any(|(completed, total)| *completed > 0 && completed < total)
+        );
+        assert!(samples.windows(2).all(|p| p[0].0 <= p[1].0));
+        assert_eq!(
+            samples.last(),
+            Some(&(bytes.len() as u64, bytes.len() as u64))
+        );
+        assert!(
+            generation
+                .verify_sources_beneath_with_progress(temp.path(), |_, _, _| bail!(
+                    "cancel verification"
+                ))
+                .unwrap_err()
+                .to_string()
+                .contains("cancel")
+        );
+        fs::write(&source, vec![8_u8; bytes.len()]).unwrap();
+        assert!(
+            generation
+                .verify_sources_beneath(temp.path())
+                .unwrap_err()
+                .to_string()
+                .contains("hash changed")
+        );
+    }
     use tempfile::TempDir;
 
     #[test]

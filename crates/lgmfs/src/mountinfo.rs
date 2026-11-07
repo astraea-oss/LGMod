@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct MountIdentity {
+    pub mount_id: u64,
     pub mount_point: String,
     pub filesystem_type: String,
     pub source: String,
@@ -20,6 +21,7 @@ pub fn identity_for(path: &Path) -> Result<Option<MountIdentity>> {
         let after_fields: Vec<_> = after.split_ascii_whitespace().collect();
         if fields.len() >= 5 && after_fields.len() >= 2 && fields[4] == expected {
             return Ok(Some(MountIdentity {
+                mount_id: fields[0].parse().context("parse mount ID")?,
                 mount_point: unescape_mountinfo(fields[4])?,
                 filesystem_type: after_fields[0].to_owned(),
                 source: after_fields[1].to_owned(),

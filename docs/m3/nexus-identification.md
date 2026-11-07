@@ -1,5 +1,34 @@
 # M3 first slice: identify installed archives
 
+The follow-on [Nexus update checks](nexus-updates.md) use confirmed file identities
+to check for newer downloads in the same Nexus update group (API 18).
+
+## Selectable Nexus category column — 2026-10-16
+
+The anonymous v2 identification query also requests `Mod.category` (the category
+name, not a file's main/optional download classification). The live schema and a
+known TweakXL hash lookup confirmed this field without authentication. Category
+is retained per candidate in the existing supplemental `nexus_sources` JSON;
+legacy records without it still deserialize and become eligible for refresh on
+the next Identify Nexus sources operation rather than waiting for the ordinary
+24-hour cache expiry. New data must pass the same bounded-text validation.
+
+API 13 adds `Mod.nexus_category` (field 11). Desktop **Mods → Choose mod columns →
+Category** exposes it as an optional, resizable, persisted and sortable column;
+default columns are unchanged. Missing/unavailable or cross-mod-ambiguous sources
+show a dash. Confirmed source selection determines the category; unselected
+same-mod candidates may supply it only when their category values agree. There
+is no inference from names/extensions or mixing classifications across games.
+
+Changing column visibility/sort reads cached local metadata only. Identification
+refresh reads retained mod archives, never the game baseline. It preserves source
+selection, enabled state, installation dates, custom names and prepared loadouts.
+The category reflects Nexus metadata at lookup time, not a claim about the
+archive's historical classification. CLI, daemon and desktop must be rebuilt
+together. Tests cover parsing/legacy data, ambiguous categories, registry
+enrichment, visibility/persistence and ascending/descending sorting with unknowns
+last. See the [official Mod schema](https://graphql.nexusmods.com/#definition-Mod).
+
 Implemented: library-wide anonymous Nexus identification from the game's **… →
 Identify Nexus sources** action (also **Identify all mods** in mod details),
 and `lgm identify-all`. This is not browsing, update detection, downloading,
@@ -8,9 +37,26 @@ performance/recovery gates.
 
 ## Behaviour
 
-- Opening LGMod or mod details makes no Nexus requests. **Identify Nexus sources**
-  explicitly sends cached archive MD5s to the official v2 GraphQL endpoint.
-  No file contents, local paths or credentials are sent.
+- Opening LGMod, mod details, or an archive preview makes no Nexus requests.
+  Normal desktop/CLI imports automatically identify just the imported archive
+  after saving it, including when adding a version of an existing mod. The import
+  dialog explains that its archive hash is sent to Nexus. **Identify Nexus sources**
+  remains available for older imports and retries. Both paths use the same official
+  v2 GraphQL lookup and persisted per-archive results. No file contents, local paths
+  or credentials are sent.
+- The offline update suggestion compares download names and file destinations;
+  it does not verify a Nexus file identity. A new archive hash requires its own
+  lookup: the previous version's Nexus file ID is never copied across. A unique
+  hash match is selected automatically; multiple matches still need a source choice.
+  Existing matches (including pending or revoked selections) are reused without
+  hashing or requesting them again. Unmatched results are retried after a day.
+- Post-import identification is part of the durable import operation, with shared
+  request pacing and cancellable hashing/waiting/network access. The payload is
+  already saved at that point: offline errors or cancellation leave the import
+  successful, retain its result ID, and show a retry notice. Single and batch import
+  results preserve identification summaries and offer source review when needed.
+  The legacy synchronous `ImportArchive` RPC remains an offline import primitive;
+  desktop and CLI use `StartImport` for the full workflow.
 - The daemon reads only `archives/<registered SHA-256>.<format>`, not the game
   installation or the original Downloads path. The file must be regular,
   non-symlink and at most 8 GiB. SHA-256 must match the registry before lookup.
@@ -41,7 +87,8 @@ performance/recovery gates.
 - Identification uses the existing durable operation system: progress, cancel,
   GUI reconnection and daemon-restart interruption reporting. It processes all
   installed mods, including disabled ones, in groups of at most 50, deduplicates
-  identical archive hashes per request, and reuses results less than 24 hours old.
+  identical archive hashes per request, and reuses saved matches without expiry
+  unless refreshed; empty results are reused for 24 hours.
   Missing/invalid cached archives are counted as unavailable without preventing
   other files from being identified. The final saved summary reports recognised,
   ambiguous, unmatched and unavailable counts, with up to eight failure details.
@@ -71,6 +118,11 @@ table columns and direct mod-page links; it introduces no additional lookup.
 API 10 added `StartIdentifySources` to the API-9 individual lookup,
 selection and optional Nexus metadata on `GetMod`. CLI, daemon and desktop helpers must be updated together;
 never replace a daemon while it has a game session or operation in progress.
+
+Local tests also cover post-import identification of new version hashes, cached
+identities shared with library identification, revoked/ambiguous source selection,
+unmatched caching, and successful import completion after offline errors or
+cancellation (including while waiting for the shared lookup lock).
 
 Local tests cover SHA mismatch, links, invalid paths, empty/unique/ambiguous and
 cross-game results, duplicate identities, GraphQL/HTTP failures, redirects,

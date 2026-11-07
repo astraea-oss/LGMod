@@ -29,13 +29,16 @@ pub struct StateFile {
     pub size: u64,
 }
 
-/// Policy 5 adds disposable runtime outputs; it does not migrate settings.
-/// Only that reviewed forward transition may cross a policy-version boundary,
-/// and only with an identical owner settings contract in game-relative paths.
+/// Reviewed forward transitions preserve unchanged settings contracts. Policy 6
+/// additionally retains CET sandbox SQLite families; it never promotes earlier
+/// disposable/quarantined databases or migrates a changed owner's payload.
 pub fn settings_compatible(snapshot: &StateSnapshot, policy: &WritePolicy, owner: &str) -> bool {
     let previous = &snapshot.policy;
     if snapshot.version != 1
-        || !(previous.version == policy.version || (previous.version == 4 && policy.version == 5))
+        || !(previous.version == policy.version
+            || (previous.version == 4 && policy.version == 5)
+            || (matches!(previous.version, 4 | 5) && policy.version == 6)
+            || (matches!(previous.version, 4..=6) && policy.version == 7))
         || previous.game_build != policy.game_build
         || previous.baseline != policy.baseline
         || !snapshot.published_owners.contains(owner)
@@ -53,7 +56,7 @@ pub fn settings_compatible(snapshot: &StateSnapshot, policy: &WritePolicy, owner
         .filter(|rule| rule.category == "settings" && rule.owner == owner)
         .collect();
     !current.is_empty()
-        && old.len() == current.len()
+        && old.len() <= current.len()
         && current.iter().all(|rule| {
             old.iter().any(|prior| {
                 prior.id == rule.id
@@ -63,8 +66,31 @@ pub fn settings_compatible(snapshot: &StateSnapshot, policy: &WritePolicy, owner
                     && prior.subtree == rule.subtree
                     && prior.extensions == rule.extensions
                     && prior.operations == rule.operations
-            })
+            }) || (policy.version == 7
+                && matches!(previous.version, 4..=6)
+                && rule.id.starts_with("owned-settings-")
+                && previous.inputs.iter().any(|before| {
+                    before.owner == owner
+                        && !before.version.is_empty()
+                        && policy.inputs.iter().any(|after| {
+                            after.owner == owner
+                                && after.version == before.version
+                                && after.destinations == before.destinations
+                        })
+                }))
+                || (matches!(policy.version, 6 | 7)
+                    && matches!(previous.version, 4 | 5)
+                    && rule.id.starts_with("cet-mod-sqlite-")
+                    && old.iter().any(|prior| {
+                        prior.id.starts_with("cet-mod-")
+                            && prior.compatibility == rule.compatibility
+                            && Some(previous.mount_prefix.join(&prior.path).as_path())
+                                == policy.mount_prefix.join(&rule.path).parent()
+                    }))
         })
+        && old
+            .iter()
+            .all(|prior| current.iter().any(|rule| rule.id == prior.id))
 }
 
 pub fn seal(
@@ -152,7 +178,10 @@ pub fn replay(
         .filter(|owner| !selected.contains(*owner) && settings_compatible(&snapshot, policy, owner))
         .cloned()
         .collect::<BTreeSet<_>>();
-    let mut count = 0;
+    // Validate the entire selected revision before copying any file. In
+    // particular, a missing/changed WAL or journal must not leave a lone main
+    // database in the next session's capture. Replay errors abort activation.
+    let mut verified = Vec::new();
     for file in &snapshot.files {
         if file.category != "settings" || !owners.contains(&file.owner) {
             continue;
@@ -191,10 +220,14 @@ pub fn replay(
         {
             bail!("sealed state changed: {}", file.path.display());
         }
+        if file.deleted && fs::read_to_string(&backing)? != file.path.to_string_lossy() {
+            bail!("whiteout identity mismatch");
+        }
+        verified.push((file, relative.to_path_buf(), backing));
+    }
+    let mut count = 0;
+    for (file, relative, backing) in verified {
         if file.deleted {
-            if fs::read_to_string(&backing)? != file.path.to_string_lossy() {
-                bail!("whiteout identity mismatch");
-            }
             let directory = destination.join(".lgm-whiteouts");
             fs::create_dir_all(&directory)?;
             let hash = Sha256::digest(relative.as_os_str().as_encoded_bytes());
@@ -203,7 +236,7 @@ pub fn replay(
                 relative.as_os_str().as_encoded_bytes(),
             )?;
         } else {
-            let target = destination.join(relative);
+            let target = destination.join(&relative);
             fs::create_dir_all(target.parent().unwrap())?;
             fs::copy(backing, &target)?;
             fs::set_permissions(target, fs::Permissions::from_mode(0o600))?;
@@ -236,6 +269,254 @@ mod tests {
             }],
             inputs: vec![],
         }
+    }
+    #[test]
+    fn policy_seven_adds_folder_contracts_without_promoting_old_quarantine_or_changed_versions() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join("red4ext")).unwrap();
+        fs::write(source.join("red4ext/config.ini"), "saved").unwrap();
+        let mut old = policy();
+        old.version = 6;
+        old.inputs = vec![crate::policy::PolicyInput {
+            owner: "framework".into(),
+            name: "fixture".into(),
+            version: "frozen-v1".into(),
+            destinations: vec!["red4ext/plugin.dll".into()],
+        }];
+        let path = temp.path().join("state.json");
+        seal(
+            &source,
+            &path,
+            &old,
+            &BTreeSet::from(["framework".into()]),
+            true,
+        )
+        .unwrap();
+        let snapshot: StateSnapshot = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+        let mut current = old.clone();
+        current.version = 7;
+        let mut contract = current.rules[0].clone();
+        contract.id = "owned-settings-config-fixture".into();
+        contract.path = "red4ext/plugins/fixture".into();
+        contract.subtree = true;
+        contract.compatibility = "folder-payload".into();
+        current.rules.push(contract);
+        assert!(settings_compatible(&snapshot, &current, "framework"));
+        assert_eq!(
+            replay(
+                &source,
+                &path,
+                &temp.path().join("replay"),
+                &current,
+                &mut Default::default()
+            )
+            .unwrap(),
+            1
+        );
+        current.inputs[0].version = "changed".into();
+        assert!(!settings_compatible(&snapshot, &current, "framework"));
+        current.inputs[0].version = "frozen-v1".into();
+        seal(&source, &path, &old, &Default::default(), false).unwrap();
+        assert_eq!(
+            replay(
+                &source,
+                &path,
+                &temp.path().join("quarantine"),
+                &current,
+                &mut Default::default()
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn healthy_owner_settings_survive_an_unrelated_failed_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join("red4ext")).unwrap();
+        fs::write(source.join("red4ext/config.ini"), "healthy").unwrap();
+        fs::write(source.join("red4ext/failed.ini"), "failed-owner").unwrap();
+        let mut policy = policy();
+        let mut failed = policy.rules[0].clone();
+        failed.id = "failed".into();
+        failed.path = "red4ext/failed.ini".into();
+        failed.owner = "failed-owner".into();
+        policy.rules.push(failed);
+        let path = temp.path().join("state.json");
+        seal(
+            &source,
+            &path,
+            &policy,
+            &BTreeSet::from(["framework".into()]),
+            true,
+        )
+        .unwrap();
+        let snapshot: StateSnapshot = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+        assert_eq!(
+            snapshot
+                .files
+                .iter()
+                .find(|f| f.owner == "framework")
+                .unwrap()
+                .category,
+            "settings"
+        );
+        assert_eq!(
+            snapshot
+                .files
+                .iter()
+                .find(|f| f.owner == "failed-owner")
+                .unwrap()
+                .category,
+            "quarantined"
+        );
+        let destination = temp.path().join("replay");
+        assert_eq!(
+            replay(
+                &source,
+                &path,
+                &destination,
+                &policy,
+                &mut Default::default()
+            )
+            .unwrap(),
+            1
+        );
+        assert!(!destination.join("red4ext/failed.ini").exists());
+    }
+    #[test]
+    fn cet_database_family_is_retained_together_and_never_replayed_after_crash_or_payload_change() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let source = temp.path().join("capture");
+        let root = "bin/x64/plugins/cyber_engine_tweaks/mods/newSandbox";
+        fs::create_dir_all(source.join(root)).unwrap();
+        let mut current = policy();
+        current.version = 6;
+        let mut config = current.rules[0].clone();
+        config.id = "cet-mod-fixture".into();
+        config.path = root.into();
+        config.subtree = true;
+        config.extensions = vec!["json".into()];
+        current.rules = vec![config.clone()];
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let mut database = config.clone();
+            database.id = format!("cet-mod-sqlite-fixture{suffix}");
+            database.path = format!("{root}/db.sqlite3{suffix}").into();
+            database.subtree = false;
+            database.extensions.clear();
+            fs::write(
+                source.join(&database.path),
+                format!("family member {suffix}"),
+            )
+            .unwrap();
+            current.rules.push(database);
+        }
+        let report = temp.path().join("state.json");
+        let confirmed = BTreeSet::from(["framework".into()]);
+        seal(&source, &report, &current, &confirmed, true).unwrap();
+        let next = temp.path().join("next");
+        assert_eq!(
+            replay(&source, &report, &next, &current, &mut BTreeSet::new()).unwrap(),
+            4
+        );
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            assert_eq!(
+                fs::read(next.join(format!("{root}/db.sqlite3{suffix}"))).unwrap(),
+                format!("family member {suffix}").as_bytes()
+            );
+        }
+        let mut changed = current.clone();
+        for rule in &mut changed.rules {
+            rule.compatibility = "new-payload".into();
+        }
+        assert_eq!(
+            replay(
+                &source,
+                &report,
+                &temp.path().join("changed"),
+                &changed,
+                &mut BTreeSet::new()
+            )
+            .unwrap(),
+            0
+        );
+        fs::write(source.join(format!("{root}/db.sqlite3-wal")), b"tampered").unwrap();
+        let rejected = temp.path().join("tampered");
+        let mut selected = BTreeSet::new();
+        assert!(replay(&source, &report, &rejected, &current, &mut selected).is_err());
+        assert!(
+            !rejected.exists(),
+            "no partial database replay before checking sidecars"
+        );
+        assert!(selected.is_empty());
+        seal(&source, &report, &current, &confirmed, false).unwrap();
+        assert_eq!(
+            replay(
+                &source,
+                &report,
+                &temp.path().join("crashed"),
+                &current,
+                &mut BTreeSet::new()
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn policy_six_keeps_old_configs_but_does_not_promote_disposable_databases() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = "bin/x64/plugins/cyber_engine_tweaks/mods/nativeSettings";
+        let source = temp.path().join("capture");
+        fs::create_dir_all(source.join(root)).unwrap();
+        fs::write(source.join(format!("{root}/settings.json")), b"{}").unwrap();
+        fs::write(
+            source.join(format!("{root}/db.sqlite3")),
+            b"old disposable database",
+        )
+        .unwrap();
+        let mut previous = policy();
+        previous.version = 5;
+        let mut config = previous.rules[0].clone();
+        config.id = "cet-mod-fixture".into();
+        config.path = root.into();
+        config.subtree = true;
+        config.extensions = vec!["json".into()];
+        let mut database = config.clone();
+        database.id = "native-settings-sqlite".into();
+        database.path = format!("{root}/db.sqlite3").into();
+        database.subtree = false;
+        database.extensions.clear();
+        database.category = "disposable".into();
+        previous.rules = vec![config, database.clone()];
+        let report = temp.path().join("state.json");
+        seal(
+            &source,
+            &report,
+            &previous,
+            &BTreeSet::from(["framework".into()]),
+            true,
+        )
+        .unwrap();
+        let mut current = previous.clone();
+        current.version = 6;
+        database.id = "cet-mod-sqlite-fixture".into();
+        database.category = "settings".into();
+        current.rules[1] = database;
+        let snapshot: StateSnapshot =
+            serde_json::from_reader(File::open(&report).unwrap()).unwrap();
+        assert!(settings_compatible(&snapshot, &current, "framework"));
+        let next = temp.path().join("next");
+        assert_eq!(
+            replay(&source, &report, &next, &current, &mut BTreeSet::new()).unwrap(),
+            1
+        );
+        assert!(next.join(format!("{root}/settings.json")).exists());
+        assert!(!next.join(format!("{root}/db.sqlite3")).exists());
+        current.rules[1].compatibility = "different-mod-version".into();
+        assert!(!settings_compatible(&snapshot, &current, "framework"));
     }
     #[test]
     fn reviewed_disposable_policy_upgrade_preserves_only_identical_settings() {
@@ -284,7 +565,7 @@ mod tests {
                 4 => changed.rules[0].operations.push("rename".into()),
                 5 => changed.game_build = "changed".into(),
                 6 => changed.baseline = "changed".into(),
-                7 => changed.version = 6,
+                7 => changed.version = 8,
                 _ => {
                     changed.rules.remove(0);
                 }

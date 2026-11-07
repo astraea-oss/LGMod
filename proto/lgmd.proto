@@ -2,10 +2,22 @@ syntax = "proto3";
 
 package lgmod.daemon.v1;
 
+// API 20 adds validated Minecraft instance deletion to the system Trash.
+// API 19 adds mod versions: importing an archive as a newer version of an
+// installed mod, switching/deleting versions, merging separately imported
+// copies and offline update-target suggestions. API 18 added Nexus update checks.
+// All app_id/game_app_id/game_id ownership fields use canonical
+// steam:<appid> or prism:<instance-folder> values. Bare numeric Steam IDs are
+// not valid request identities. Historical field names retain their wire tags.
+
 service Lgmd {
   rpc Ping(PingRequest) returns (PingReply);
   rpc GetStatus(StatusRequest) returns (StatusReply);
   rpc ListGames(ListGamesRequest) returns (ListGamesReply);
+  rpc ListPrismInstances(ListPrismInstancesRequest) returns (ListPrismInstancesReply);
+  rpc DeleteMinecraftInstance(DeleteMinecraftInstanceRequest) returns (DeleteMinecraftInstanceReply);
+  rpc MinecraftWorkspace(MinecraftWorkspaceRequest) returns (MinecraftWorkspaceReply);
+  rpc ListGameSessions(SessionRequest) returns (GameSessionsReply);
   rpc PreviewArchive(PreviewArchiveRequest) returns (ArchivePreviewReply);
   rpc ImportArchive(ImportArchiveRequest) returns (ImportArchiveReply);
   rpc StartImport(ImportArchiveRequest) returns (Operation);
@@ -13,10 +25,16 @@ service Lgmd {
   rpc GetMod(GetModRequest) returns (GetModReply);
   rpc IdentifyModSource(IdentifyModSourceRequest) returns (NexusSource);
   rpc StartIdentifySources(IdentifySourcesRequest) returns (Operation);
+  rpc StartCheckNexusUpdates(CheckNexusUpdatesRequest) returns (Operation);
   rpc SelectModSource(SelectModSourceRequest) returns (NexusSource);
   rpc RenameMod(RenameModRequest) returns (Mod);
   rpc RemoveMod(RemoveModRequest) returns (Mod);
   rpc SetModEnabled(SetModEnabledRequest) returns (SetModEnabledReply);
+  rpc SetAllModsEnabled(SetAllModsEnabledRequest) returns (ListModsReply);
+  rpc ListModConfigurations(ListModsRequest) returns (ModConfigurations);
+  rpc SaveModConfiguration(SaveModConfigurationRequest) returns (ModConfiguration);
+  rpc ApplyModConfiguration(ModConfigurationRequest) returns (ListModsReply);
+  rpc DeleteModConfiguration(ModConfigurationRequest) returns (ModConfigurations);
   rpc ListConflicts(ListConflictsRequest) returns (ListConflictsReply);
   rpc SetConflictWinner(SetConflictWinnerRequest) returns (SetConflictWinnerReply);
   rpc Prepare(PrepareRequest) returns (PrepareReply);
@@ -34,8 +52,36 @@ service Lgmd {
   rpc CompleteRedmodBuild(CompleteRedmodBuildRequest) returns (LaunchTicket);
   rpc GetSettingsStatus(SessionRequest) returns (SettingsStatus);
   rpc ResetSettings(ResetSettingsRequest) returns (SettingsStatus);
+  rpc SetModVersion(ModVersionRequest) returns (Mod);
+  rpc DeleteModVersion(ModVersionRequest) returns (Mod);
+  rpc MergeMods(MergeModsRequest) returns (Mod);
+  rpc FindModMatches(FindModMatchesRequest) returns (ModMatches);
+  rpc FindDuplicateMods(ListModsRequest) returns (DuplicateMods);
 }
+
+// Instance-scoped actions: inspect, import, enable, remove, save_configuration,
+// apply_configuration, delete_configuration, refresh_versions, prepare, launch, recover,
+// identify_sources, refresh_sources (read-only Modrinth metadata; optional mod_id).
+// Response uses the versioned shared Minecraft DTO serialized as JSON; paths,
+// ownership and all mutations are validated exclusively by the daemon.
+message MinecraftWorkspaceRequest {
+  string game_id = 1;
+  string instances_directory = 2;
+  string action = 3;
+  string path = 4;
+  string mod_id = 5;
+  bool enabled = 6;
+  string name = 7;
+  string payload_kind = 8;
+  bool override_warnings = 9;
+}
+message MinecraftWorkspaceReply { string workspace_json = 1; }
 message ResetSettingsRequest { string game_app_id = 1; string owner = 2; }
+message SetAllModsEnabledRequest { string game_app_id = 1; bool enabled = 2; }
+message SaveModConfigurationRequest { string game_app_id = 1; string name = 2; }
+message ModConfigurationRequest { string game_app_id = 1; string configuration_id = 2; }
+message ModConfiguration { string id = 1; string name = 2; uint64 created_at = 3; uint32 mod_count = 4; uint32 enabled_count = 5; }
+message ModConfigurations { repeated ModConfiguration configurations = 1; }
 message SettingsStatus { repeated SettingsDecision decisions = 1; }
 message SettingsDecision { string owner = 1; string name = 2; string state = 3; string reason = 4; }
 
@@ -83,7 +129,41 @@ message ListGamesReply {
   repeated Game games = 1;
 }
 
+// Discovery-only records. Never reuse Steam app IDs or CP77 mutation requests.
+message ListPrismInstancesRequest { string instances_directory = 1; }
+// Moves one freshly discovered direct child to the system Trash. The exact
+// directory is echoed from discovery to reject a stale or mismatched selection.
+message DeleteMinecraftInstanceRequest {
+  string instances_directory = 1;
+  string instance_id = 2;
+  string instance_directory = 3;
+}
+message DeleteMinecraftInstanceReply {}
+message ListPrismInstancesReply {
+  string instances_directory = 1;
+  repeated PrismInstance instances = 2;
+  repeated PrismDiscoveryIssue issues = 3;
+}
+message PrismInstance {
+  string game_id = 1;
+  string instance_id = 2;
+  string name = 3;
+  string instance_directory = 4;
+  string game_directory = 5;
+  string minecraft_version = 6;
+  string loader = 7;
+  string loader_version = 8;
+  string java_override = 9;
+  repeated string warnings = 10;
+  bool can_import = 11;
+  bool can_launch = 12;
+  // Unix seconds from Prism's persisted Minecraft start time; zero is unknown.
+  uint64 last_played = 13;
+}
+message PrismDiscoveryIssue { string instance_id = 1; string detail = 2; }
+
 message Game {
+  // Canonical namespaced GameId. The historic field name is retained.
   string app_id = 1;
   string name = 2;
   string platform = 3;
@@ -91,10 +171,26 @@ message Game {
   string build_id = 5;
   string runtime = 6;
   string state = 7;
+  GameCapabilities capabilities = 8;
+}
+
+message GameCapabilities {
+  string family = 1;
+  string launch_mode = 2;
+  bool can_import = 3;
+  bool can_manage_mods = 4;
+  bool can_prepare = 5;
+  bool can_activate = 6;
+  bool can_launch = 7;
+  bool can_settings = 8;
+  bool can_conflicts = 9;
+  bool can_nexus = 10;
+  bool can_load_order = 11;
 }
 
 message PreviewArchiveRequest {
   string path = 1;
+  string game_id = 2;
 }
 
 message ArchivePreviewReply {
@@ -125,6 +221,8 @@ message ImportArchiveRequest {
   string name = 3;
   string game_app_id = 4;
   repeated ArchiveMapping mappings = 5;
+  // Import as the new active version of this installed mod instead of a new mod.
+  string update_mod_id = 6;
 }
 
 message ArchiveMapping {
@@ -161,10 +259,29 @@ message GetModReply {
   repeated ModFile files = 2;
   ImportSource source = 3;
   NexusSource nexus = 4;
+  repeated ModVersion versions = 5;
 }
 
 message IdentifyModSourceRequest { string mod_id = 1; bool refresh = 2; }
 message IdentifySourcesRequest { string game_app_id = 1; bool refresh = 2; }
+message CheckNexusUpdatesRequest { string game_app_id = 1; bool refresh = 2; }
+message NexusUpdate {
+  uint64 checked_at = 1;
+  uint64 nexus_mod_id = 2;
+  uint64 installed_file_id = 3;
+  string installed_version = 4;
+  string state = 5;
+  string reason = 6;
+  NexusUpdateFile latest = 7;
+}
+message NexusUpdateFile {
+  uint64 file_id = 1;
+  string name = 2;
+  string version = 3;
+  string category = 4;
+  uint64 uploaded_at = 5;
+  repeated string changelog = 6;
+}
 message SelectModSourceRequest { string mod_id = 1; uint64 file_id = 2; }
 message NexusSource {
   string md5 = 1;
@@ -192,6 +309,7 @@ message ImportSource {
 message SessionRequest {
   string game_app_id = 1;
 }
+message GameSessionsReply { repeated string session_ids = 1; }
 
 message ActivateRequest {
   string game_app_id = 1;
@@ -239,6 +357,11 @@ message Mod {
   string source_version = 8;
   uint64 nexus_mod_id = 9;
   string archive_format = 10;
+  string nexus_category = 11;
+  NexusUpdate nexus_update = 12;
+  uint32 version_count = 13;
+  // Confirmed Nexus version, else a display-only label from the download name.
+  string version_label = 14;
 }
 
 message SetModEnabledRequest {
@@ -348,3 +471,41 @@ message Operation {
   string result_id = 8;
   bool cancel_requested = 9;
 }
+
+message ModVersion {
+  string id = 1;
+  string archive_hash = 2;
+  string archive_format = 3;
+  uint64 imported_at = 4;
+  uint32 file_count = 5;
+  string original_filename = 6;
+  uint64 archive_size = 7;
+  string version = 8;
+  bool version_from_filename = 9;
+  uint64 nexus_file_id = 10;
+  bool active = 11;
+}
+message ModVersionRequest { string mod_id = 1; string version_id = 2; }
+message MergeModsRequest { string target_mod_id = 1; string source_mod_id = 2; }
+// Matches an archive about to be imported (archive_name and destinations), or
+// an installed mod (mod_id), against the game's installed mods. Offline only.
+message FindModMatchesRequest {
+  string game_app_id = 1;
+  string archive_name = 2;
+  repeated string destinations = 3;
+  string mod_id = 4;
+}
+message ModMatch {
+  string mod_id = 1;
+  string mod_name = 2;
+  string version = 3;
+  // certain, likely or possible.
+  string confidence = 4;
+  repeated string reasons = 5;
+  uint32 shared_files = 6;
+  uint32 added_files = 7;
+  uint32 removed_files = 8;
+}
+message ModMatches { repeated ModMatch matches = 1; }
+message DuplicateMod { string source_mod_id = 1; ModMatch target = 2; }
+message DuplicateMods { repeated DuplicateMod pairs = 1; }

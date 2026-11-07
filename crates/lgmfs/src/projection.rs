@@ -60,6 +60,13 @@ pub struct ProjectionFs {
 
 impl ProjectionFs {
     pub fn new(manifest: ProjectionManifest) -> Result<Self> {
+        Self::new_with_progress(manifest, |_| Ok(()))
+    }
+
+    pub fn new_with_progress(
+        manifest: ProjectionManifest,
+        mut progress: impl FnMut(&str) -> Result<()>,
+    ) -> Result<Self> {
         manifest.validate()?;
         let base_descriptor = File::open(&manifest.base_root).context("pre-open base root")?;
         let mod_descriptor = File::open(&manifest.mod_root).context("pre-open mod root")?;
@@ -75,11 +82,11 @@ impl ProjectionFs {
             next_handle: 1,
         };
         fs.insert_root()?;
-        fs.scan_layer(Layer::Base)?;
+        fs.scan_layer(Layer::Base, &mut progress)?;
         fs.apply_manifest()?;
         fs.synthesize_writable_roots()?;
         fs.apply_whiteouts()?;
-        fs.scan_layer(Layer::Output)?;
+        fs.scan_layer(Layer::Output, &mut progress)?;
         Ok(fs)
     }
 
@@ -114,7 +121,11 @@ impl ProjectionFs {
         Ok(())
     }
 
-    fn scan_layer(&mut self, layer: Layer) -> Result<()> {
+    fn scan_layer(
+        &mut self,
+        layer: Layer,
+        progress: &mut impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
         let root = match layer {
             Layer::Base => descriptor_path(&self.base_descriptor),
             Layer::Output => self.manifest.output_root.clone(),
@@ -123,6 +134,7 @@ impl ProjectionFs {
         for item in WalkDir::new(&root).follow_links(false).min_depth(1) {
             let item = item.context("walk projection layer")?;
             let relative = item.path().strip_prefix(&root)?.to_path_buf();
+            progress(&relative.to_string_lossy())?;
             if layer == Layer::Output && relative.starts_with(WHITEOUT_DIR) {
                 continue;
             }

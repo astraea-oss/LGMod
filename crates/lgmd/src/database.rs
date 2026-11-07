@@ -12,6 +12,16 @@ use lgm_core::{archive::ExtractedArchive, steam::GameInstallation};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+#[path = "configurations.rs"]
+mod configurations;
+#[cfg(test)]
+#[path = "identity_tests.rs"]
+mod identity_tests;
+#[path = "versions.rs"]
+mod versions;
+pub use configurations::StoredConfiguration;
+pub use versions::StoredVersion;
+
 const MIGRATIONS: &[(i64, &str)] = &[
     (2, include_str!("../migrations/0002_games.sql")),
     (3, include_str!("../migrations/0003_mod_registry.sql")),
@@ -32,6 +42,17 @@ const MIGRATIONS: &[(i64, &str)] = &[
         14,
         include_str!("../migrations/0014_legacy_archive_display_names.sql"),
     ),
+    (
+        15,
+        include_str!("../migrations/0015_mod_configurations.sql"),
+    ),
+    (16, include_str!("../migrations/0016_game_identities.sql")),
+    (
+        17,
+        include_str!("../migrations/0017_minecraft_workspaces.sql"),
+    ),
+    (18, include_str!("../migrations/0018_nexus_updates.sql")),
+    (19, include_str!("../migrations/0019_mod_versions.sql")),
 ];
 
 #[derive(Clone, Debug)]
@@ -62,6 +83,11 @@ pub struct ModMetadata {
     pub source_version: String,
     pub nexus_mod_id: u64,
     pub archive_format: String,
+    pub nexus_category: String,
+    pub nexus_update: Option<crate::nexus_updates::Update>,
+    /// Confirmed Nexus version, else a display-only label from the download name.
+    pub version_label: String,
+    pub version_count: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -176,11 +202,66 @@ pub struct Database {
 }
 
 impl Database {
+    pub fn minecraft_workspace(&self, game_id: &str) -> Result<Option<(String, String)>> {
+        Ok(self
+            .lock()?
+            .query_row(
+                "SELECT instance_directory, document FROM minecraft_workspaces WHERE game_id=?1",
+                [game_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+    pub fn save_minecraft_workspace(
+        &self,
+        game_id: &str,
+        directory: &str,
+        document: &str,
+    ) -> Result<()> {
+        self.lock()?.execute("INSERT INTO minecraft_workspaces(game_id,instance_directory,document) VALUES(?1,?2,?3) ON CONFLICT(game_id) DO UPDATE SET document=excluded.document WHERE instance_directory=excluded.instance_directory",params![game_id,directory,document])?;
+        Ok(())
+    }
+    pub fn mod_game_id(&self, mod_id: &str) -> Result<lgm_core::game_id::GameId> {
+        let value: String = self
+            .lock()?
+            .query_row(
+                "SELECT game_app_id FROM mods WHERE id=?1 AND deleted_at IS NULL",
+                [mod_id],
+                |row| row.get(0),
+            )
+            .context("mod does not exist")?;
+        value.parse()
+    }
+
+    pub fn operation_game_id(&self, operation_id: &str) -> Result<lgm_core::game_id::GameId> {
+        let value: String = self
+            .lock()?
+            .query_row(
+                "SELECT game_app_id FROM operations WHERE id=?1",
+                [operation_id],
+                |row| row.get(0),
+            )
+            .context("operation does not exist")?;
+        value.parse()
+    }
+
+    pub fn session_ids_for_game(&self, game_id: &str) -> Result<Vec<String>> {
+        let _: lgm_core::game_id::GameId = game_id.parse()?;
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare("SELECT id FROM sessions WHERE game_app_id=?1 ORDER BY rowid DESC")?;
+        Ok(statement
+            .query_map([game_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let mut connection =
             Connection::open(path).with_context(|| format!("open database {}", path.display()))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
+        crate::identity::register_validator(&connection)?;
+        crate::identity::backup_before_migration(&connection, path)?;
         apply_migrations(&mut connection)?;
         repair_legacy_generation_hashes(&mut connection)?;
         connection.execute(
@@ -203,6 +284,10 @@ impl Database {
     }
 
     pub fn store_discovery(&self, game: Option<&GameInstallation>) -> Result<()> {
+        let game_id = match game {
+            Some(game) => lgm_core::game_id::GameId::from_legacy_steam(&game.app_id)?,
+            None => lgm_core::game_id::GameId::steam(1091500)?,
+        };
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
         let now = unix_seconds()?;
@@ -221,7 +306,7 @@ impl Database {
                     state = excluded.state,
                     updated_at = excluded.updated_at",
                 params![
-                    game.app_id,
+                    lgm_core::game_id::GameId::from_legacy_steam(&game.app_id)?.to_string(),
                     game.name,
                     game.platform,
                     game.install_path.to_string_lossy(),
@@ -233,10 +318,24 @@ impl Database {
             )?;
         } else {
             transaction.execute(
-                "UPDATE games SET state = 'missing', updated_at = ?1 WHERE app_id = '1091500'",
+                "UPDATE games SET state = 'missing', updated_at = ?1 WHERE app_id = 'steam:1091500'",
                 [now],
             )?;
         }
+        // Discovery can refresh a game whose build/path already changed in an
+        // older daemon. Compare against each frozen baseline, not just the prior
+        // games row. Live generations remain pinned until normal cleanup.
+        transaction.execute(
+            "UPDATE projection_generations SET state = 'retired'
+             WHERE game_app_id = ?1 AND state = 'prepared' AND EXISTS (
+                 SELECT 1 FROM observed_baselines b
+                 JOIN games current ON current.app_id = b.game_app_id
+                 WHERE b.id = projection_generations.baseline_id
+                   AND b.game_app_id = projection_generations.game_app_id
+                   AND (b.build_id <> current.build_id OR b.install_path <> current.install_path)
+             )",
+            [game_id.as_str()],
+        )?;
         transaction.commit()?;
         Ok(())
     }
@@ -265,23 +364,52 @@ impl Database {
         Ok(games)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    /// Registers an imported archive as a new mod or, with `new_version`, as the
+    /// active version of an existing mod. A new version keeps the mod's name,
+    /// enabled state, creation order and conflict choices.
+    #[allow(clippy::too_many_arguments)]
     pub fn register_import(
         &self,
+        game_id: &lgm_core::game_id::GameId,
         mod_id: &str,
         version_id: &str,
         name: &str,
         store_path: &Path,
         source: ManualImportSource<'_>,
         extracted: &ExtractedArchive,
+        new_version: bool,
     ) -> Result<()> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
         let now = unix_seconds()?;
-        transaction.execute(
-            "INSERT INTO mods(id, game_app_id, name, enabled, created_at, updated_at, display_name_override)
-             VALUES (?1, '1091500', ?2, 1, ?3, ?3, ?4)",
-            params![mod_id, name, now, (source.path.file_stem().and_then(|s| s.to_str()) != Some(name)).then_some(name)],
+        // Serialize duplicate detection with publication, including concurrent clients.
+        let duplicate: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mods m JOIN mod_versions v ON v.mod_id = m.id
+             WHERE m.game_app_id = ?2 AND m.deleted_at IS NULL AND v.archive_hash = ?1)",
+            params![extracted.sha256, game_id.as_str()],
+            |row| row.get(0),
         )?;
+        if duplicate {
+            bail!("This exact archive is already installed; refresh the mod list");
+        }
+        if new_version {
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM mods WHERE id = ?1 AND game_app_id = ?2
+                 AND deleted_at IS NULL)",
+                params![mod_id, game_id.as_str()],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                bail!("The mod to update was removed; import the archive as a separate mod");
+            }
+        } else {
+            transaction.execute(
+                "INSERT INTO mods(id, game_app_id, name, enabled, created_at, updated_at, display_name_override)
+                 VALUES (?1, ?5, ?2, 1, ?3, ?3, ?4)",
+                params![mod_id, name, now, (source.path.file_stem().and_then(|s| s.to_str()) != Some(name)).then_some(name),game_id.as_str()],
+            )?;
+        }
         transaction.execute(
             "INSERT INTO mod_versions(
                 id, mod_id, content_hash, archive_hash, archive_format, store_path, imported_at
@@ -327,13 +455,40 @@ impl Database {
             ])?;
         }
         drop(insert);
+        if new_version {
+            transaction.execute(
+                "UPDATE mods SET active_version_id = ?2, updated_at = ?3 WHERE id = ?1",
+                params![mod_id, version_id, now],
+            )?;
+        }
         transaction.execute(
             "UPDATE projection_generations SET state = 'retired'
-             WHERE game_app_id = '1091500' AND state = 'prepared'",
-            [],
+             WHERE game_app_id = ?1 AND state = 'prepared'",
+            [game_id.as_str()],
         )?;
         transaction.commit()?;
         Ok(())
+    }
+
+    pub fn imported_archive(
+        &self,
+        game_id: &lgm_core::game_id::GameId,
+        sha256: &str,
+    ) -> Result<Option<StoredMod>> {
+        let id: Option<String> = self
+            .lock()?
+            .query_row(
+                "SELECT m.id FROM mods m JOIN mod_versions v ON v.mod_id = m.id
+             WHERE m.game_app_id = ?2 AND m.deleted_at IS NULL AND v.archive_hash = ?1
+             ORDER BY m.created_at, m.rowid LIMIT 1",
+                params![sha256, game_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match id {
+            Some(id) => self.get_mod(&id)?.map(|details| details.r#mod),
+            None => None,
+        })
     }
 
     pub fn list_mods(&self, app_id: &str) -> Result<Vec<StoredMod>> {
@@ -341,7 +496,7 @@ impl Database {
         let mut statement = connection.prepare(
             "SELECT m.id, m.name, m.enabled, v.id, v.archive_hash, COUNT(f.destination_path)
              FROM mods m
-             JOIN mod_versions v ON v.mod_id = m.id
+             JOIN mod_versions v ON v.id = m.active_version_id
              LEFT JOIN files f ON f.version_id = v.id
              WHERE m.game_app_id = ?1 AND m.deleted_at IS NULL
              GROUP BY m.id, v.id
@@ -373,7 +528,7 @@ impl Database {
                 "SELECT m.id, m.name, m.enabled, v.id, v.archive_hash,
                         COUNT(f.destination_path)
                  FROM mods m
-                 JOIN mod_versions v ON v.mod_id = m.id
+                 JOIN mod_versions v ON v.id = m.active_version_id
                  LEFT JOIN files f ON f.version_id = v.id
                  WHERE m.id = ?1 AND m.deleted_at IS NULL GROUP BY m.id, v.id",
                 [mod_id],
@@ -440,13 +595,17 @@ impl Database {
         }))
     }
 
-    pub fn archive_identity(&self, mod_id: &str) -> Result<(String, String, String)> {
+    pub fn archive_identity(
+        &self,
+        game_id: &lgm_core::game_id::GameId,
+        mod_id: &str,
+    ) -> Result<(String, String, String)> {
         self.lock()?
             .query_row(
                 "SELECT v.id, v.archive_hash, v.archive_format FROM mod_versions v
-             JOIN mods m ON v.mod_id = m.id WHERE m.id = ?1 AND m.deleted_at IS NULL
-             AND m.game_app_id = '1091500'",
-                [mod_id],
+             JOIN mods m ON v.id = m.active_version_id WHERE m.id = ?1 AND m.deleted_at IS NULL
+             AND m.game_app_id = ?2",
+                params![mod_id, game_id.as_str()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .context("supported mod does not exist")
@@ -480,7 +639,7 @@ impl Database {
             .query_row(
                 "SELECT n.version_id, n.source_json FROM nexus_sources n
              JOIN mod_versions v ON n.version_id = v.id AND n.archive_sha256 = v.archive_hash
-             JOIN mods m ON v.mod_id = m.id WHERE m.id = ?1 AND m.deleted_at IS NULL",
+             JOIN mods m ON v.id = m.active_version_id WHERE m.id = ?1 AND m.deleted_at IS NULL",
                 [mod_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -491,11 +650,60 @@ impl Database {
         }
         source.selected_file_id = file_id;
         transaction.execute(
+            "DELETE FROM nexus_updates WHERE version_id = ?1",
+            [&version_id],
+        )?;
+        transaction.execute(
             "UPDATE nexus_sources SET source_json = ?2 WHERE version_id = ?1",
             params![version_id, serde_json::to_string(&source)?],
         )?;
         transaction.commit()?;
         Ok(source)
+    }
+
+    pub fn save_nexus_update(
+        &self,
+        mod_id: &str,
+        version_id: &str,
+        sha256: &str,
+        update: &crate::nexus_updates::Update,
+    ) -> Result<()> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let json: String = transaction
+            .query_row(
+                "SELECT n.source_json FROM nexus_sources n
+             JOIN mod_versions v ON v.id = n.version_id AND v.archive_hash = n.archive_sha256
+             JOIN mods m ON m.id = v.mod_id
+             WHERE m.id = ?1 AND v.id = ?2 AND v.archive_hash = ?3 AND m.deleted_at IS NULL",
+                params![mod_id, version_id, sha256],
+                |row| row.get(0),
+            )
+            .context("mod changed during update check")?;
+        let source: crate::nexus::Source = serde_json::from_str(&json)?;
+        if !source.candidates.iter().any(|c| {
+            c.file_id == source.selected_file_id
+                && c.file_id == update.installed_file_id
+                && c.mod_id == update.nexus_mod_id
+                && c.version == update.installed_version
+                && c.game_domain == "cyberpunk2077"
+        }) {
+            bail!("source changed during update check; check again");
+        }
+        transaction.execute(
+            "INSERT INTO nexus_updates(version_id, archive_sha256, source_file_id, update_json)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(version_id) DO UPDATE SET
+             archive_sha256=excluded.archive_sha256, source_file_id=excluded.source_file_id,
+             update_json=excluded.update_json",
+            params![
+                version_id,
+                sha256,
+                update.installed_file_id,
+                serde_json::to_string(update)?
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn rename_mod(&self, mod_id: &str, name: &str) -> Result<StoredMod> {
@@ -563,7 +771,7 @@ impl Database {
                 "SELECT m.id, m.name, m.enabled, v.id, v.archive_hash,
                         COUNT(f.destination_path)
                  FROM mods m
-                 JOIN mod_versions v ON v.mod_id = m.id
+                 JOIN mod_versions v ON v.id = m.active_version_id
                  LEFT JOIN files f ON f.version_id = v.id
                  WHERE m.id = ?1
                  GROUP BY m.id, v.id",
@@ -659,7 +867,7 @@ impl Database {
             "SELECT f.destination_path, v.store_path, m.id, m.name,
                     f.content_hash, f.size
              FROM mods m
-             JOIN mod_versions v ON v.mod_id = m.id
+             JOIN mod_versions v ON v.id = m.active_version_id
              JOIN files f ON f.version_id = v.id
              WHERE m.game_app_id = ?1 AND m.enabled = 1 AND m.deleted_at IS NULL
              ORDER BY m.created_at ASC, m.rowid ASC, lower(f.destination_path)",
@@ -744,12 +952,36 @@ impl Database {
         manifest_hash: &str,
         manifest_path: &Path,
     ) -> Result<()> {
+        let game_id = lgm_core::game_id::GameId::from_frozen_manifest(&generation.game_app_id)?;
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
+        let baseline_owned: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM observed_baselines WHERE id=?1 AND game_app_id=?2)",
+            params![generation.baseline_id, game_id.as_str()],
+            |row| row.get(0),
+        )?;
+        if !baseline_owned {
+            bail!("generation baseline belongs to another game or is missing");
+        }
+        for mod_id in generation
+            .entries
+            .iter()
+            .map(|entry| entry.mod_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let owned: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM mods WHERE id=?1 AND game_app_id=?2)",
+                params![mod_id, game_id.as_str()],
+                |row| row.get(0),
+            )?;
+            if !owned {
+                bail!("generation mod belongs to another game or is missing");
+            }
+        }
         transaction.execute(
             "UPDATE projection_generations SET state = 'retired'
              WHERE game_app_id = ?1 AND state = 'prepared'",
-            [&generation.game_app_id],
+            [game_id.as_str()],
         )?;
         transaction.execute(
             "INSERT INTO projection_generations(
@@ -758,7 +990,7 @@ impl Database {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'prepared', ?7)",
             params![
                 generation.id,
-                generation.game_app_id,
+                game_id.as_str(),
                 generation.baseline_id,
                 manifest_hash,
                 manifest_path.to_string_lossy(),
@@ -791,9 +1023,13 @@ impl Database {
         connection
             .query_row(
                 "SELECT g.id, b.id, b.identity_hash, b.build_id, b.file_count,
-                        b.total_size, g.entry_count, g.state
+                        b.total_size, g.entry_count,
+                        CASE WHEN b.build_id <> current.build_id THEN 'build_changed'
+                             WHEN b.install_path <> current.install_path THEN 'installation_changed'
+                             ELSE g.state END
                  FROM projection_generations g
                  JOIN observed_baselines b ON b.id = g.baseline_id
+                 JOIN games current ON current.app_id = g.game_app_id
                  WHERE g.game_app_id = ?1
                  ORDER BY g.created_at DESC, g.rowid DESC LIMIT 1",
                 [app_id],
@@ -913,6 +1149,21 @@ impl Database {
         Ok(())
     }
 
+    /// Import has committed before its optional Nexus stage. Cancellation of
+    /// that stage still reports the saved import and its result ID correctly.
+    pub fn finish_import_operation(&self, id: &str, mod_id: &str, message: &str) -> Result<()> {
+        let changed = self.lock()?.execute(
+            "UPDATE operations SET state = 'succeeded', completed_units = total_units,
+                message = ?3, result_id = ?2, updated_at = ?4 WHERE id = ?1
+                AND kind = 'import' AND state IN ('queued', 'running')",
+            params![id, mod_id, message, unix_seconds()?],
+        )?;
+        if changed != 1 {
+            bail!("import operation is no longer active");
+        }
+        Ok(())
+    }
+
     pub fn fail_operation(&self, id: &str, error: &str, cancelled: bool) -> Result<()> {
         self.lock()?.execute(
             "UPDATE operations SET state = ?2, message = ?3, error = ?3, updated_at = ?4
@@ -973,11 +1224,12 @@ impl Database {
         output_root: &Path,
     ) -> Result<StoredSession> {
         let now = unix_seconds()?;
-        self.lock()?.execute(
+        let changed = self.lock()?.execute(
             "INSERT INTO sessions(
                 id, game_app_id, generation_id, state, mount_token, mount_root,
                 output_root, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, 'preparing', ?4, ?5, ?6, ?7, ?7)",
+             ) SELECT ?1, ?2, ?3, 'preparing', ?4, ?5, ?6, ?7, ?7
+             WHERE EXISTS(SELECT 1 FROM projection_generations WHERE id=?3 AND game_app_id=?2)",
             params![
                 id,
                 game_app_id,
@@ -988,6 +1240,9 @@ impl Database {
                 now,
             ],
         )?;
+        if changed != 1 {
+            bail!("session generation belongs to another game or is missing");
+        }
         self.session(id)?.context("created session is missing")
     }
 
@@ -1077,7 +1332,12 @@ impl Database {
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
         transaction.execute(
-            "UPDATE projection_generations SET state = 'prepared'
+            "UPDATE projection_generations SET state = CASE WHEN EXISTS (
+                 SELECT 1 FROM observed_baselines b
+                 JOIN games current ON current.app_id = b.game_app_id
+                 WHERE b.id = projection_generations.baseline_id
+                   AND b.build_id = current.build_id AND b.install_path = current.install_path
+             ) THEN 'prepared' ELSE 'retired' END
              WHERE id = (SELECT generation_id FROM sessions WHERE id = ?1)
                AND state = 'active'",
             [id],
@@ -1295,7 +1555,7 @@ fn list_conflicts_with_connection(
         "SELECT MIN(f.destination_path), lower(f.destination_path)
          FROM files f
          JOIN mod_versions v ON v.id = f.version_id
-         JOIN mods m ON m.id = v.mod_id
+         JOIN mods m ON m.active_version_id = v.id
          WHERE m.game_app_id = ?1 AND m.enabled = 1 AND m.deleted_at IS NULL
          GROUP BY lower(f.destination_path)
          HAVING COUNT(DISTINCT m.id) > 1
@@ -1313,7 +1573,7 @@ fn list_conflicts_with_connection(
             "SELECT DISTINCT m.id, m.name, m.created_at, m.rowid
              FROM files f
              JOIN mod_versions v ON v.id = f.version_id
-             JOIN mods m ON m.id = v.mod_id
+             JOIN mods m ON m.active_version_id = v.id
              WHERE m.game_app_id = ?1 AND m.enabled = 1 AND m.deleted_at IS NULL
                AND lower(f.destination_path) = ?2
              ORDER BY m.created_at ASC, m.rowid ASC",
@@ -1351,7 +1611,7 @@ fn enrich_mod(connection: &Connection, item: &mut StoredMod) -> Result<()> {
     item.name = mod_display_name(connection, item)?;
     let (installed_at, archive_format, source): (u64, String, Option<String>) = connection
         .query_row(
-            "SELECT m.created_at, v.archive_format, n.source_json FROM mods m
+            "SELECT v.imported_at, v.archive_format, n.source_json FROM mods m
          JOIN mod_versions v ON v.mod_id=m.id AND v.id=?2
          LEFT JOIN nexus_sources n ON n.version_id=v.id AND n.archive_sha256=v.archive_hash
          WHERE m.id=?1",
@@ -1373,16 +1633,55 @@ fn enrich_mod(connection: &Connection, item: &mut StoredMod) -> Result<()> {
             None
         }
     });
+    let (version_count, original_filename): (u32, Option<String>) = connection.query_row(
+        "SELECT (SELECT COUNT(*) FROM mod_versions WHERE mod_id = ?1),
+                (SELECT original_filename FROM import_sources WHERE version_id = ?2)",
+        params![item.id, item.version_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let nexus_mod_id = candidate.map_or(0, |c| c.mod_id);
+    let source_version = source
+        .as_ref()
+        .filter(|s| s.selected_file_id != 0)
+        .and(candidate)
+        .map_or_else(String::new, |c| c.version.clone());
+    let version_label = if source_version.is_empty() {
+        original_filename
+            .map(|name| crate::mod_matching::filename_version(&name, nexus_mod_id))
+            .unwrap_or_default()
+    } else {
+        source_version.clone()
+    };
     item.metadata = ModMetadata {
+        version_label,
+        version_count,
         installed_at,
         archive_format,
-        nexus_mod_id: candidate.map_or(0, |c| c.mod_id),
+        nexus_mod_id,
+        nexus_category: source
+            .as_ref()
+            .and_then(|source| source.category())
+            .unwrap_or_default()
+            .to_owned(),
         // A shared mod identity does not prove a particular file version.
-        source_version: source
+        source_version,
+        nexus_update: if let Some(selected) = source
             .as_ref()
             .filter(|s| s.selected_file_id != 0)
             .and(candidate)
-            .map_or_else(String::new, |c| c.version.clone()),
+        {
+            let json: Option<String> = connection.query_row(
+                "SELECT update_json FROM nexus_updates WHERE version_id=?1 AND archive_sha256=?2 AND source_file_id=?3",
+                params![item.version_id, item.archive_hash, selected.file_id], |row| row.get(0),
+            ).optional()?;
+            json.map(|json| serde_json::from_str::<crate::nexus_updates::Update>(&json))
+                .transpose()?
+                .filter(|u| {
+                    u.nexus_mod_id == selected.mod_id && u.installed_version == selected.version
+                })
+        } else {
+            None
+        },
     };
     Ok(())
 }
@@ -1445,6 +1744,9 @@ fn apply_migrations(connection: &mut Connection) -> Result<()> {
             continue;
         }
         let transaction = connection.transaction()?;
+        if *version == 16 {
+            crate::identity::migrate(&transaction)?;
+        }
         transaction.execute_batch(sql)?;
         transaction.execute(
             "INSERT INTO schema_migrations(version) VALUES (?1)",
@@ -1492,6 +1794,7 @@ mod tests {
                 mod_name: "Codeware".into(),
                 file_name: "Codeware-123-1-2.zip".into(),
                 version: "1.2".into(),
+                category: Some("Modders Resources".into()),
             }],
         };
         for (id, name) in [
@@ -1500,7 +1803,9 @@ mod tests {
             ("legacy", "Codeware-123-1-2"),
             ("late", "Codeware-123-1-2"),
         ] {
+            let archive_hash = format!("{:x}", Sha256::digest(id.as_bytes()));
             db.register_import(
+                &lgm_core::game_id::GameId::steam(1091500).unwrap(),
                 id,
                 &format!("v-{id}"),
                 name,
@@ -1510,23 +1815,24 @@ mod tests {
                     archive_size: 10,
                 },
                 &ExtractedArchive {
-                    sha256: "a".repeat(64),
+                    sha256: archive_hash.clone(),
                     format: "zip".into(),
                     files: vec![],
                 },
+                false,
             )
             .unwrap();
             if id != "late" {
-                db.save_nexus_source(id, &format!("v-{id}"), &"a".repeat(64), &source)
+                db.save_nexus_source(id, &format!("v-{id}"), &archive_hash, &source)
                     .unwrap();
             }
         }
         // Existing version-12 installations have no explicit override column.
-        db.lock().unwrap().execute_batch("DELETE FROM import_sources WHERE version_id IN ('v-legacy','v-late'); ALTER TABLE mods DROP COLUMN display_name_override; DELETE FROM schema_migrations WHERE version>=13;").unwrap();
+        db.lock().unwrap().execute_batch("DELETE FROM import_sources WHERE version_id IN ('v-legacy','v-late'); DROP TRIGGER mod_versions_first_active; DROP INDEX mod_versions_mod_idx; ALTER TABLE mods DROP COLUMN active_version_id; ALTER TABLE mods DROP COLUMN display_name_override; DROP TABLE mod_configurations; DROP TABLE minecraft_workspaces; DROP TABLE nexus_updates; DELETE FROM schema_migrations WHERE version>=13;").unwrap();
         drop(db);
         let db = Database::open(&path).unwrap();
         let names: Vec<_> = db
-            .list_mods("1091500")
+            .list_mods("steam:1091500")
             .unwrap()
             .into_iter()
             .map(|m| m.name)
@@ -1540,8 +1846,13 @@ mod tests {
                 "Codeware-123-1-2"
             ]
         );
-        db.save_nexus_source("late", "v-late", &"a".repeat(64), &source)
-            .unwrap();
+        db.save_nexus_source(
+            "late",
+            "v-late",
+            &format!("{:x}", Sha256::digest(b"late")),
+            &source,
+        )
+        .unwrap();
         assert_eq!(db.get_mod("late").unwrap().unwrap().r#mod.name, "Codeware");
         let details = db.get_mod("default").unwrap().unwrap();
         assert_eq!(details.r#mod.name, "Codeware");
@@ -1549,6 +1860,7 @@ mod tests {
         assert_eq!(details.r#mod.metadata.archive_format, "zip");
         assert_eq!(details.r#mod.metadata.source_version, "1.2");
         assert_eq!(details.r#mod.metadata.nexus_mod_id, 7780);
+        assert_eq!(details.r#mod.metadata.nexus_category, "Modders Resources");
         assert_eq!(
             details.source.unwrap().original_filename,
             "Codeware-123-1-2.zip"
@@ -1613,6 +1925,7 @@ mod tests {
         let sha256 = "a".repeat(64);
         database
             .register_import(
+                &lgm_core::game_id::GameId::steam(1091500).unwrap(),
                 "mod",
                 "version",
                 "My custom name",
@@ -1626,6 +1939,7 @@ mod tests {
                     format: "zip".into(),
                     files: Vec::new(),
                 },
+                false,
             )
             .unwrap();
         assert!(database.get_mod("mod").unwrap().unwrap().nexus.is_none());
@@ -1657,6 +1971,7 @@ mod tests {
                 mod_name: "Codeware".into(),
                 file_name: "Codeware.zip".into(),
                 version: "1.2".into(),
+                category: Some("Modders Resources".into()),
             })
             .collect();
         database
@@ -1715,6 +2030,184 @@ mod tests {
         assert_eq!(database.list_games().unwrap()[0].state, "missing");
     }
 
+    fn frozen_discovery_fixture(database: &Database, root: &Path) -> GameInstallation {
+        let game = GameInstallation {
+            app_id: "1091500".into(),
+            name: "Cyberpunk fixture".into(),
+            platform: "steam".into(),
+            install_path: root.join("game"),
+            build_id: "42".into(),
+            runtime: None,
+            state: GameState::Found,
+        };
+        fs::create_dir(&game.install_path).unwrap();
+        fs::write(game.install_path.join("original.bin"), b"original").unwrap();
+        database.store_discovery(Some(&game)).unwrap();
+        let baseline = lgm_core::baseline::ObservedBaseline::capture(&game.install_path).unwrap();
+        let baseline_path = root.join("baseline.json");
+        baseline.write_atomic(&baseline_path).unwrap();
+        database
+            .register_baseline(
+                "steam:1091500",
+                &StoredBaseline {
+                    id: "baseline".into(),
+                    build_id: game.build_id.clone(),
+                    install_path: game.install_path.display().to_string(),
+                    identity_hash: baseline.identity_sha256.clone(),
+                    manifest_path: baseline_path.display().to_string(),
+                    file_count: baseline.file_count() as u64,
+                    total_size: baseline.total_size(),
+                },
+            )
+            .unwrap();
+        let generation = ProjectionGeneration::resolve(
+            "frozen-plan".into(),
+            "steam:1091500".into(),
+            game.build_id.clone(),
+            game.install_path.clone(),
+            "baseline".into(),
+            baseline.identity_sha256,
+            vec![],
+            &HashMap::new(),
+        )
+        .unwrap();
+        let path = root.join("generation.json");
+        let hash = generation.write_atomic(&path).unwrap();
+        database
+            .register_generation(&generation, &hash, &path)
+            .unwrap();
+        game
+    }
+
+    #[test]
+    fn steam_build_and_path_changes_invalidate_plans_without_rewriting_frozen_content() {
+        for change in ["build", "path"] {
+            let temp = TempDir::new().unwrap();
+            let path = temp.path().join("lgmd.db");
+            let db = Database::open(&path).unwrap();
+            let game = frozen_discovery_fixture(&db, temp.path());
+            let manifests = [
+                temp.path().join("baseline.json"),
+                temp.path().join("generation.json"),
+            ]
+            .map(|p| fs::read(p).unwrap());
+            let mut current = game.clone();
+            current.runtime = Some("New Proton".into());
+            db.store_discovery(Some(&current)).unwrap();
+            assert_eq!(
+                db.latest_preparation("steam:1091500")
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "prepared"
+            );
+            let expected = if change == "build" {
+                current.build_id = "43".into();
+                // Older daemons may already have refreshed games without
+                // retiring the frozen generation. Status must still be stale.
+                db.lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE games SET build_id='43' WHERE app_id='steam:1091500'",
+                        [],
+                    )
+                    .unwrap();
+                "build_changed"
+            } else {
+                current.install_path = temp.path().join("moved-game");
+                db.lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE games SET install_path=?1 WHERE app_id='steam:1091500'",
+                        [current.install_path.to_str().unwrap()],
+                    )
+                    .unwrap();
+                "installation_changed"
+            };
+            assert_eq!(
+                db.latest_preparation("steam:1091500")
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                expected
+            );
+            assert_eq!(
+                db.generation("frozen-plan").unwrap().unwrap().state,
+                "prepared"
+            );
+            db.store_discovery(Some(&current)).unwrap();
+            assert_eq!(
+                db.generation("frozen-plan").unwrap().unwrap().state,
+                "retired"
+            );
+            drop(db);
+            let db = Database::open(&path).unwrap();
+            let status = db.latest_preparation("steam:1091500").unwrap().unwrap();
+            assert_eq!(status.state, expected);
+            assert_eq!(status.game_build_id, "42");
+            assert_eq!(status.generation_id, "frozen-plan");
+            for (file, before) in ["baseline.json", "generation.json"]
+                .into_iter()
+                .zip(&manifests)
+            {
+                assert_eq!(&fs::read(temp.path().join(file)).unwrap(), before);
+            }
+            assert_eq!(
+                fs::read(game.install_path.join("original.bin")).unwrap(),
+                b"original"
+            );
+            // Switching Steam back must not silently resurrect a retired plan.
+            db.store_discovery(Some(&game)).unwrap();
+            assert_eq!(
+                db.latest_preparation("steam:1091500")
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "retired"
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_keeps_live_sessions_pinned_and_only_retires_changed_plans_after_cleanup() {
+        for changed in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let db = Database::open(&temp.path().join("lgmd.db")).unwrap();
+            let mut game = frozen_discovery_fixture(&db, temp.path());
+            db.create_session(
+                "session",
+                "steam:1091500",
+                "frozen-plan",
+                "token",
+                &game.install_path,
+                &temp.path().join("output"),
+            )
+            .unwrap();
+            db.mark_session_mounted("session").unwrap();
+            if changed {
+                game.build_id = "43".into();
+            }
+            db.store_discovery(Some(&game)).unwrap();
+            assert_eq!(
+                db.generation("frozen-plan").unwrap().unwrap().state,
+                "active"
+            );
+            assert_eq!(db.session("session").unwrap().unwrap().state, "mounted");
+            assert_eq!(
+                db.latest_preparation("steam:1091500")
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                if changed { "build_changed" } else { "active" }
+            );
+            db.mark_session_unmounted("session").unwrap();
+            assert_eq!(
+                db.generation("frozen-plan").unwrap().unwrap().state,
+                if changed { "retired" } else { "prepared" }
+            );
+        }
+    }
+
     #[test]
     fn mods_remain_in_stable_installation_order() {
         let temp = TempDir::new().unwrap();
@@ -1729,13 +2222,14 @@ mod tests {
             state: GameState::Found,
         };
         database.store_discovery(Some(&game)).unwrap();
-        let extracted = ExtractedArchive {
+        let mut extracted = ExtractedArchive {
             sha256: "a".repeat(64),
             format: "zip".into(),
             files: Vec::new(),
         };
         database
             .register_import(
+                &lgm_core::game_id::GameId::steam(1091500).unwrap(),
                 "first",
                 "first-version",
                 "First",
@@ -1745,10 +2239,30 @@ mod tests {
                     archive_size: 10,
                 },
                 &extracted,
+                false,
             )
             .unwrap();
+        assert!(
+            database
+                .register_import(
+                    &lgm_core::game_id::GameId::steam(1091500).unwrap(),
+                    "duplicate",
+                    "duplicate-version",
+                    "Duplicate",
+                    Path::new("/store/duplicate"),
+                    ManualImportSource {
+                        path: Path::new("/downloads/copy.zip"),
+                        archive_size: 10
+                    },
+                    &extracted,
+                    false,
+                )
+                .is_err()
+        );
+        assert_eq!(database.list_mods("steam:1091500").unwrap().len(), 1);
         database
             .register_import(
+                &lgm_core::game_id::GameId::steam(1091500).unwrap(),
                 "second",
                 "second-version",
                 "Second",
@@ -1757,11 +2271,15 @@ mod tests {
                     path: Path::new("/downloads/second.zip"),
                     archive_size: 20,
                 },
-                &extracted,
+                {
+                    extracted.sha256 = "b".repeat(64);
+                    &extracted
+                },
+                false,
             )
             .unwrap();
 
-        let mods = database.list_mods("1091500").unwrap();
+        let mods = database.list_mods("steam:1091500").unwrap();
         assert_eq!(
             mods.iter()
                 .map(|item| item.name.as_str())
@@ -1773,10 +2291,26 @@ mod tests {
             "Renamed"
         );
         database.remove_mod("second").unwrap();
-        let remaining = database.list_mods("1091500").unwrap();
+        let remaining = database.list_mods("steam:1091500").unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].name, "Renamed");
         assert!(database.get_mod("second").unwrap().is_none());
+        // Removing a registry entry makes its archive eligible for a fresh import.
+        database
+            .register_import(
+                &lgm_core::game_id::GameId::steam(1091500).unwrap(),
+                "reinstalled",
+                "reinstalled-version",
+                "Reinstalled",
+                Path::new("/store/reinstalled"),
+                ManualImportSource {
+                    path: Path::new("/downloads/second.zip"),
+                    archive_size: 20,
+                },
+                &extracted,
+                false,
+            )
+            .unwrap();
     }
 
     #[test]
@@ -1807,6 +2341,7 @@ mod tests {
             };
             database
                 .register_import(
+                    &lgm_core::game_id::GameId::steam(1091500).unwrap(),
                     id,
                     &format!("{id}-version"),
                     name,
@@ -1816,22 +2351,23 @@ mod tests {
                         archive_size: 10,
                     },
                     &extracted,
+                    false,
                 )
                 .unwrap();
         }
 
-        let conflict = database.list_conflicts("1091500").unwrap().remove(0);
+        let conflict = database.list_conflicts("steam:1091500").unwrap().remove(0);
         assert_eq!(conflict.winner_mod_id, "second");
         assert_eq!(conflict.providers.len(), 2);
         database
-            .set_conflict_winner("1091500", "ARCHIVE/PC/MOD/SHARED.ARCHIVE", "first")
+            .set_conflict_winner("steam:1091500", "ARCHIVE/PC/MOD/SHARED.ARCHIVE", "first")
             .unwrap();
         assert_eq!(
-            database.list_conflicts("1091500").unwrap()[0].winner_mod_id,
+            database.list_conflicts("steam:1091500").unwrap()[0].winner_mod_id,
             "first"
         );
         database.set_mod_enabled("second", false).unwrap();
-        assert!(database.list_conflicts("1091500").unwrap().is_empty());
+        assert!(database.list_conflicts("steam:1091500").unwrap().is_empty());
     }
 
     #[test]
@@ -1852,10 +2388,15 @@ mod tests {
                 state: GameState::Found,
             }))
             .unwrap();
-        database.reset_settings("1091500", "cet-owner").unwrap();
+        database
+            .reset_settings("steam:1091500", "cet-owner")
+            .unwrap();
         drop(database);
         let reopened = Database::open(&path).unwrap();
-        assert_eq!(reopened.settings_resets("1091500").unwrap()["cet-owner"], 0);
+        assert_eq!(
+            reopened.settings_resets("steam:1091500").unwrap()["cet-owner"],
+            0
+        );
         assert!(reopened.settings_resets("another-game").unwrap().is_empty());
         assert_eq!(std::fs::read(retained).unwrap(), b"retained settings");
     }
@@ -1876,11 +2417,11 @@ mod tests {
         };
         database.store_discovery(Some(&game)).unwrap();
         database
-            .create_operation("operation", "prepare", "1091500")
+            .create_operation("operation", "prepare", "steam:1091500")
             .unwrap();
         assert!(
             database
-                .create_operation("other", "prepare", "1091500")
+                .create_operation("other", "prepare", "steam:1091500")
                 .is_err()
         );
         database
@@ -1901,7 +2442,7 @@ mod tests {
         assert_eq!(recovered.state, "failed");
         assert!(recovered.error.unwrap().contains("Daemon stopped"));
         reopened
-            .create_operation("replacement", "prepare", "1091500")
+            .create_operation("replacement", "prepare", "steam:1091500")
             .unwrap();
         assert!(
             reopened

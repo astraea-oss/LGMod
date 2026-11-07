@@ -6,7 +6,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub const GAMEPLAY_POLICY_VERSION: u32 = 5;
+pub const GAMEPLAY_POLICY_VERSION: u32 = 7;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +37,98 @@ pub struct WriteRule {
     pub compatibility: String,
     pub operations: Vec<String>,
 }
+
+fn sqlite_name(name: &str) -> bool {
+    let base = ["-journal", "-wal", "-shm"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .unwrap_or(name);
+    [".db", ".sqlite", ".sqlite3"]
+        .iter()
+        .any(|suffix| base.ends_with(suffix))
+}
+
+fn owned_settings_rules(generation: &ProjectionGeneration) -> Vec<WriteRule> {
+    let mut roots: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    for entry in &generation.entries {
+        for prefix in [
+            "red4ext/plugins/",
+            "bin/x64/plugins/cyber_engine_tweaks/mods/",
+            "r6/scripts/",
+        ] {
+            if prefix.starts_with("bin/")
+                && !generation
+                    .entries
+                    .iter()
+                    .any(|entry| entry.destination == "bin/x64/plugins/cyber_engine_tweaks.asi")
+            {
+                continue;
+            }
+            if prefix == "r6/scripts/"
+                && !generation
+                    .entries
+                    .iter()
+                    .any(|entry| entry.destination == "engine/tools/scc.exe")
+            {
+                continue;
+            }
+            if let Some(rest) = entry.destination.strip_prefix(prefix)
+                && let Some((folder, _)) = rest.split_once('/')
+            {
+                roots
+                    .entry(format!("{prefix}{folder}"))
+                    .or_default()
+                    .entry(entry.mod_id.clone())
+                    .or_default()
+                    .push(format!("{}:{}", entry.destination, entry.content_sha256));
+            }
+        }
+    }
+    let mut rules = Vec::new();
+    for (root, owners) in roots {
+        if owners.len() != 1 {
+            continue;
+        }
+        let (owner, mut hashes) = owners.into_iter().next().unwrap();
+        hashes.sort();
+        let compatibility = hashes.join(":");
+        for (kind, extensions, category) in [
+            (
+                "config",
+                vec!["json", "ini", "toml", "yaml", "yml", "xml", "cfg", "conf"],
+                "settings",
+            ),
+            ("db", vec![], "settings"),
+            (
+                "temporary",
+                vec![
+                    "json.tmp", "json.bak", "ini.tmp", "ini.bak", "toml.tmp", "toml.bak",
+                    "yaml.tmp", "yaml.bak", "yml.tmp", "yml.bak", "xml.tmp", "xml.bak", "cfg.tmp",
+                    "cfg.bak", "conf.tmp", "conf.bak",
+                ],
+                "disposable",
+            ),
+            ("logs", vec!["log", "log.1", "log.2", "log.3"], "disposable"),
+        ] {
+            rules.push(WriteRule {
+                id: format!("owned-settings-{kind}-{owner}-{root}"),
+                path: root.clone().into(),
+                subtree: true,
+                extensions: extensions.into_iter().map(String::from).collect(),
+                category: category.into(),
+                owner: owner.clone(),
+                compatibility: compatibility.clone(),
+                operations: [
+                    "write", "create", "setattr", "rename", "unlink", "mkdir", "rmdir", "access",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            });
+        }
+    }
+    rules
+}
 impl WritePolicy {
     /// Build-only outputs. Gameplay never receives this policy.
     pub fn redmod_build(generation: &ProjectionGeneration) -> Self {
@@ -50,6 +142,8 @@ impl WritePolicy {
                 ("redmod-cache", "r6/cache/modded", true),
                 ("redmod-metadata", "mods/mods.json", false),
                 ("redmod-log", "REDmodLog.txt", false),
+                // redscript's compiler log; the only record of why scripts failed.
+                ("redmod-script-logs", "r6/logs", true),
             ]
             .into_iter()
             .map(|(id, path, subtree)| WriteRule {
@@ -185,22 +279,20 @@ impl WritePolicy {
             for (path, owners) in directories {
                 if owners.len() == 1 {
                     let (owner, compatibility) = &owners[0];
-                    // CET opens this database when constructing the sandbox.
-                    // Native Settings UI 1.96 does not use it for settings.
-                    // Keep the exact database family disposable: do not replay
-                    // a lone SQLite file without reviewing journal consistency.
-                    if path == format!("{root}/mods/nativeSettings") {
-                        for suffix in ["", "-journal", "-wal", "-shm"] {
-                            add(
-                                &format!("native-settings-sqlite{suffix}"),
-                                &format!("{path}/db.sqlite3{suffix}"),
-                                false,
-                                &[],
-                                "disposable",
-                                owner,
-                                compatibility,
-                            );
-                        }
+                    // CET opens a SQLite database for every mod sandbox. Capture
+                    // the complete, exact family under its unique frozen owner.
+                    // Clean-session sealing retains sidecars together with the
+                    // database; abnormal output is never automatically replayed.
+                    for suffix in ["", "-journal", "-wal", "-shm"] {
+                        add(
+                            &format!("cet-mod-sqlite-{owner}-{path}{suffix}"),
+                            &format!("{path}/db.sqlite3{suffix}"),
+                            false,
+                            &[],
+                            "settings",
+                            owner,
+                            compatibility,
+                        );
                     }
                     add(
                         &format!("cet-mod-{owner}-{path}"),
@@ -227,6 +319,17 @@ impl WritePolicy {
             add(
                 "tweakxl-directory",
                 "r6/tweaks",
+                true,
+                &[],
+                "disposable",
+                &entry.mod_id,
+                &entry.content_sha256,
+            );
+        }
+        if let Some(entry) = framework("red4ext/plugins/input_loader/input_loader.dll") {
+            add(
+                "input-loader-directory",
+                "r6/input",
                 true,
                 &[],
                 "disposable",
@@ -320,6 +423,9 @@ impl WritePolicy {
                 "1",
             );
         }
+        // Folder contracts are derived from frozen ownership, not plugin names
+        // or individual settings filenames. Shared folders receive no grant.
+        rules.extend(owned_settings_rules(generation));
         let mut inputs = BTreeMap::new();
         for entry in &generation.entries {
             let components = entry
@@ -360,6 +466,18 @@ impl WritePolicy {
             return None;
         }
         let path = self.mount_prefix.join(relative);
+        let parts = path.components().collect::<Vec<_>>();
+        if parts.iter().enumerate().any(|(index, part)| {
+            let name = part.as_os_str().to_string_lossy();
+            sqlite_name(&name)
+                && (index + 1 != parts.len() || matches!(operation, "mkdir" | "rmdir"))
+                || name
+                    .strip_suffix(".tmp")
+                    .or_else(|| name.strip_suffix(".bak"))
+                    .is_some_and(sqlite_name)
+        }) {
+            return None;
+        }
         // Executable/script/asset replacement is never ordinary captured state.
         let extension = path
             .extension()
@@ -380,13 +498,39 @@ impl WritePolicy {
                     .to_str()
                     .is_some_and(|name| name.starts_with("db.sqlite3"))
             }) && !r.id.starts_with("native-settings-sqlite")
+                && !r.id.starts_with("cet-mod-sqlite-")
+                && !r.id.starts_with("owned-settings-db-")
             {
                 return false;
             }
-            if r.id == "tweakxl-directory" {
+            if (r.id.starts_with("cet-mod-sqlite-") || r.id.starts_with("native-settings-sqlite"))
+                && matches!(operation, "mkdir" | "rmdir")
+            {
+                return false;
+            }
+            if r.id == "tweakxl-directory" || r.id == "input-loader-directory" {
                 return path == r.path
                     && r.operations.iter().any(|op| op == operation)
                     && matches!(operation, "mkdir" | "rmdir" | "access" | "setattr");
+            }
+            if r.id.starts_with("owned-settings-db-") {
+                if matches!(operation, "mkdir" | "rmdir") || path.parent().is_none() {
+                    return false;
+                }
+                // SQLite's journal/WAL/SHM travel with the database; they are
+                // never interchangeable with arbitrary temporary files.
+                if path.strip_prefix(&r.path).ok().is_none_or(|relative| {
+                    let parts = relative.components().collect::<Vec<_>>();
+                    parts.is_empty()
+                        || parts[..parts.len() - 1]
+                            .iter()
+                            .any(|part| sqlite_name(&part.as_os_str().to_string_lossy()))
+                        || !parts
+                            .last()
+                            .is_some_and(|part| sqlite_name(&part.as_os_str().to_string_lossy()))
+                }) {
+                    return false;
+                }
             }
             if let Some(plugin) = r.id.strip_prefix("red4ext-plugin-logs-") {
                 if path == r.path {
@@ -531,7 +675,13 @@ mod tests {
                 "bin/x64/plugins/cyber_engine_tweaks.asi",
                 "red4ext/plugins/Codeware/Codeware.dll",
                 "red4ext/plugins/TweakXL/TweakXL.dll",
+                "red4ext/plugins/mod_settings/mod_settings.dll",
+                "red4ext/plugins/input_loader/input_loader.dll",
                 "bin/x64/plugins/cyber_engine_tweaks/mods/nativeSettings/init.lua",
+                "bin/x64/plugins/cyber_engine_tweaks/mods/NeureSpec/init.lua",
+                "bin/x64/plugins/cyber_engine_tweaks/mods/SilentSilencersAndKnives/init.lua",
+                "bin/x64/plugins/cyber_engine_tweaks/mods/SimpleXPMultiplier/init.lua",
+                "bin/x64/plugins/cyber_engine_tweaks/mods/SmoothMovement/init.lua",
             ]
             .iter()
             .map(|path| crate::projection::ProjectionGenerationEntry {
@@ -545,8 +695,60 @@ mod tests {
             .collect(),
         };
         let policy = WritePolicy::cp77(&generation, Path::new("bin/x64"));
-        assert_eq!(policy.version, 5);
+        assert_eq!(policy.version, GAMEPLAY_POLICY_VERSION);
         let root_policy = WritePolicy::cp77(&generation, Path::new(""));
+        for path in [
+            "red4ext/plugins/mod_settings/user.ini",
+            "red4ext/plugins/Codeware/custom/named-settings.yaml",
+            "red4ext/plugins/Codeware/custom/data.db-wal",
+            "bin/x64/plugins/cyber_engine_tweaks/mods/NeureSpec/arbitrary-name.cfg",
+        ] {
+            assert_eq!(
+                root_policy
+                    .rule(Path::new(path), "create")
+                    .unwrap()
+                    .category,
+                "settings",
+                "{path}"
+            );
+        }
+        for path in [
+            "red4ext/plugins/unknown/user.ini",
+            "red4ext/plugins/Codeware/malware.dll",
+            "red4ext/plugins/Codeware/data.db/child.ini",
+            "red4ext/plugins/Codeware/data.db-wal.tmp",
+        ] {
+            assert!(
+                root_policy.rule(Path::new(path), "create").is_none(),
+                "{path}"
+            );
+        }
+        assert!(
+            root_policy
+                .directories()
+                .contains(&PathBuf::from("r6/input"))
+        );
+        assert!(root_policy.rule(Path::new("r6/input"), "mkdir").is_some());
+        assert!(
+            root_policy
+                .rule(Path::new("r6/input/override.xml"), "create")
+                .is_none()
+        );
+        let mut ambiguous = generation.clone();
+        let mut foreign = ambiguous
+            .entries
+            .iter()
+            .find(|entry| entry.destination == "red4ext/plugins/Codeware/Codeware.dll")
+            .unwrap()
+            .clone();
+        foreign.mod_id = "another-owner".into();
+        foreign.destination = "red4ext/plugins/Codeware/other.dll".into();
+        ambiguous.entries.push(foreign);
+        assert!(
+            WritePolicy::cp77(&ambiguous, Path::new(""))
+                .rule(Path::new("red4ext/plugins/Codeware/new.ini"), "create")
+                .is_none()
+        );
         for path in [
             "vkd3d-proton.cache.write",
             "vkd3d-proton.cache",
@@ -574,6 +776,11 @@ mod tests {
         );
         assert!(build.rule(Path::new("mods/mods.json"), "create").is_some());
         assert!(build.rule(Path::new("REDmodLog.txt"), "create").is_some());
+        assert!(
+            build
+                .rule(Path::new("r6/logs/redscript_rCURRENT.log"), "create")
+                .is_some()
+        );
         assert!(policy.rule(Path::new("REDmodLog.txt"), "create").is_none());
         for denied in [
             "original.bin",
@@ -584,6 +791,7 @@ mod tests {
             "mods/mods.json/child",
             "bin/x64/plugins/cyber_engine_tweaks/config.json",
             "r6/cache/modded/payload.dll",
+            "r6/logs/payload.reds",
             "../outside",
         ] {
             assert!(
@@ -623,13 +831,46 @@ mod tests {
         let layout = Path::new("bin/x64/plugins/cyber_engine_tweaks/layout.ini");
         assert_eq!(policy.rule(layout, "write").unwrap().category, "settings");
         let db = "bin/x64/plugins/cyber_engine_tweaks/mods/nativeSettings/db.sqlite3";
+        for name in [
+            "nativeSettings",
+            "NeureSpec",
+            "SilentSilencersAndKnives",
+            "SimpleXPMultiplier",
+            "SmoothMovement",
+        ] {
+            let database = db.replace("nativeSettings", name);
+            for suffix in ["", "-journal", "-wal", "-shm"] {
+                let path = format!("{database}{suffix}");
+                for operation in ["create", "write", "setattr", "rename", "unlink", "access"] {
+                    let rule = policy.rule(Path::new(&path), operation).unwrap();
+                    assert_eq!(rule.owner, "owner");
+                    assert_eq!(rule.category, "settings");
+                    assert!(!rule.subtree);
+                }
+                assert!(policy.rule(Path::new(&path), "mkdir").is_none());
+                assert!(policy.rule(Path::new(&path), "rmdir").is_none());
+            }
+            for suffix in [
+                ".bak",
+                ".tmp",
+                "-wal.tmp",
+                "/settings.json",
+                "-shm/child.log",
+            ] {
+                assert!(
+                    policy
+                        .rule(Path::new(&format!("{database}{suffix}")), "create")
+                        .is_none()
+                );
+            }
+        }
         for suffix in ["", "-journal", "-wal", "-shm"] {
             assert_eq!(
                 policy
                     .rule(Path::new(&format!("{db}{suffix}")), "create")
                     .unwrap()
                     .category,
-                "disposable"
+                "settings"
             );
         }
         for denied in [
@@ -664,11 +905,25 @@ mod tests {
         );
         // Ambiguous ownership must not authorize another mod's database.
         let mut collision = generation.clone();
-        let mut entry = collision.entries.last().unwrap().clone();
+        let mut entry = collision
+            .entries
+            .iter()
+            .find(|entry| entry.destination.ends_with("nativeSettings/init.lua"))
+            .unwrap()
+            .clone();
         entry.mod_id = "other-owner".into();
         collision.entries.push(entry);
         let ambiguous = WritePolicy::cp77(&collision, Path::new(""));
         assert!(ambiguous.rule(Path::new(db), "create").is_none());
+        let mut no_cet = generation.clone();
+        no_cet
+            .entries
+            .retain(|entry| !entry.destination.ends_with("cyber_engine_tweaks.asi"));
+        assert!(
+            WritePolicy::cp77(&no_cet, Path::new(""))
+                .rule(Path::new(db), "create")
+                .is_none()
+        );
         assert!(
             policy
                 .rule(

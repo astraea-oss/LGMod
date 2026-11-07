@@ -1,6 +1,47 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {modColumns, normaliseModColumns, columnWidth, nextModSort, sortMods} from "../src/mod-columns.mjs";
+import {modColumns, normaliseModColumns, reorderModColumns, columnWidth, nextModSort, sortMods} from "../src/mod-columns.mjs";
+
+test("column order survives normalisation, hiding, adding and restart", () => {
+  const prefs = normaliseModColumns({visible: ["category", "name", "installed", "category", "bogus"], widths: {category: 230}, sort: {column: "installed", direction: "desc"}});
+  assert.deepEqual(prefs.visible, ["category", "name", "installed"]);
+  assert.deepEqual(normaliseModColumns(JSON.parse(JSON.stringify(prefs))), prefs);
+  assert.deepEqual(normaliseModColumns({...prefs, visible: ["category", "installed"]}).visible, ["name", "category", "installed"]);
+  assert.deepEqual(normaliseModColumns({...prefs, visible: [...prefs.visible, "files"]}).visible, ["category", "name", "installed", "files"]);
+});
+
+test("moving headers changes only visible order, including Name", () => {
+  const prefs = normaliseModColumns({visible: ["name", "installed", "files", "category"], widths: {files: 85}, sort: {column: "installed", direction: "desc"}});
+  const before = reorderModColumns(prefs, "category", "installed");
+  assert.deepEqual(before.visible, ["name", "category", "installed", "files"]);
+  const after = reorderModColumns(before, "name", "files", true);
+  assert.deepEqual(after.visible, ["category", "installed", "files", "name"]);
+  assert.deepEqual(after.widths, prefs.widths); assert.deepEqual(after.sort, prefs.sort);
+  assert.deepEqual(reorderModColumns(prefs, "files", "files"), prefs);
+  assert.deepEqual(reorderModColumns(prefs, "version", "name"), prefs);
+  assert.deepEqual(prefs.visible, ["name", "installed", "files", "category"]);
+});
+
+test("Nexus category is optional, persists/resizes, and sorts with unknowns last", () => {
+  assert(!normaliseModColumns().visible.includes("category"));
+  const prefs = normaliseModColumns({visible: ["category"], widths: {category: 230}, sort: {column: "category", direction: "asc"}});
+  assert.deepEqual(normaliseModColumns(JSON.parse(JSON.stringify(prefs))), prefs);
+  assert.equal(prefs.widths.category, 230);
+  assert.deepEqual(nextModSort(null, "category"), {column: "category", direction: "asc"});
+  const items = [{id: "a", nexusCategory: "Utilities"}, {id: "b", nexusCategory: "Armour and Clothing"}, {id: "c", nexusCategory: ""}];
+  assert.deepEqual(sortMods(items, prefs.sort).map(item => item.id), ["b", "a", "c"]);
+  assert.deepEqual(sortMods(items, {column: "category", direction: "desc"}).map(item => item.id), ["a", "b", "c"]);
+});
+
+test("update status is optional and sorts actionable results first, with unchecked last", () => {
+  assert(!normaliseModColumns().visible.includes("updates"));
+  const prefs = normaliseModColumns({visible: ["name", "updates"], widths: {updates: 190}, sort: {column: "updates", direction: "asc"}});
+  assert.deepEqual(normaliseModColumns(JSON.parse(JSON.stringify(prefs))), prefs);
+  const items = [{id: "unchecked"}, {id: "current", nexusUpdate: {state: "current"}},
+    {id: "review", nexusUpdate: {state: "needs_review"}}, {id: "available", nexusUpdate: {state: "update_available"}}];
+  assert.deepEqual(sortMods(items, prefs.sort).map(item => item.id), ["available", "review", "current", "unchecked"]);
+  assert.deepEqual(sortMods(items, {...prefs.sort, direction: "desc"}).map(item => item.id), ["current", "review", "available", "unchecked"]);
+});
 
 test("default columns prefer installed date to redundant state", () => {
   assert.deepEqual(normaliseModColumns().visible, ["name", "installed", "files"]);
@@ -51,4 +92,9 @@ test("sort preference persists, rejects invalid values and clears when its colum
   assert.deepEqual(normaliseModColumns(JSON.parse(JSON.stringify(prefs))).sort, prefs.sort);
   assert.equal(normaliseModColumns({sort:{column:"invalid", direction:"desc"}}).sort, null);
   assert.equal(normaliseModColumns({...prefs, visible:["name"]}).sort, null);
+});
+
+test("version sort falls back to download-name labels before unknown versions", () => {
+  const rows = [{id: "a", sourceVersion: "", versionLabel: ""}, {id: "b", sourceVersion: "", versionLabel: "2.0"}, {id: "c", sourceVersion: "1.5", versionLabel: "1.5"}];
+  assert.deepEqual(sortMods(rows, {column: "version", direction: "asc"}).map(row => row.id), ["c", "b", "a"]);
 });
