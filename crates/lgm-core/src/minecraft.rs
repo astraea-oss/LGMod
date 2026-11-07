@@ -1441,7 +1441,10 @@ mod soft_range_tests {
         instance.minecraft_version = "1.21.1".into();
         for loader in [Loader::NeoForge, Loader::Forge] {
             let issues = check_dependencies(&instance, &[jar(loader, "1.21")]);
-            assert!(!issues.iter().any(|i| i.dependency == "minecraft"), "{issues:?}");
+            assert!(
+                !issues.iter().any(|i| i.dependency == "minecraft"),
+                "{issues:?}"
+            );
             let issues = check_dependencies(&instance, &[jar(loader, "[1.21,1.21.1)")]);
             assert!(issues.iter().any(|i| i.dependency == "minecraft"));
         }
