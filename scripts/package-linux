@@ -16,6 +16,8 @@ cd apps/desktop
 npx --no-install tauri build --ci --config src-tauri/tauri.bundle.conf.json --bundles deb -- --locked
 cd "$repo_root"
 package_name="LGMod-$package_version-$build_target"
+# Keep only the newest staging tree; older ones accumulated without bound.
+rm -rf "$repo_root"/target/lgmod-package-*
 package_stage="$(mktemp -d "$repo_root/target/lgmod-package-XXXXXX")"
 mkdir -p "$package_stage/$package_name/bin" "$package_stage/$package_name/share"
 for binary in lgmod-desktop lgmd lgm lgmfs; do

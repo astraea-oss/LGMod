@@ -25,3 +25,11 @@ serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1.53.3", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tonic = "0.12"
 tower = { version = "0.5", features = ["util"] }
+
+# Full debug info made target/debug grow to tens of GB. Line tables keep
+# file:line backtraces for our crates; dependencies need no debug info.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
