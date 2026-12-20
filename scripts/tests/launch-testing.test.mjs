@@ -8,12 +8,12 @@ import {spawnSync} from "node:child_process";
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "lgmod-launch-"));
   for (const directory of ["scripts", "target/debug", "commands", "state", "apps/desktop/node_modules"]) mkdirSync(join(root, directory), {recursive:true});
-  for (const script of ["launch-testing", "rebuild-testing"]) cpSync(new URL(`../${script}`, import.meta.url), join(root, "scripts", script));
+  for (const script of ["launch-testing", "rebuild-testing", "package-linux"]) cpSync(new URL(`../${script}`, import.meta.url), join(root, "scripts", script));
   const executable = (path, source) => writeFileSync(path, `#!/bin/sh\n${source}\n`, {mode:0o755});
   for (const binary of ["lgmod-desktop", "lgmd", "lgm", "lgmfs"]) executable(join(root,"target/debug",binary), 'if [ -e /proc/self/fd/9 ]; then exit 98; fi; printf "%s\\n" "$*" > "$LGM_TEST_APP_STARTED"');
   for (const command of ["npm", "cargo", "node", "npx"]) executable(join(root,"commands",command), 'echo forbidden > "$LGM_TEST_TOOL_CALLED"; exit 97');
   for (const command of ["notify-send", "hyprctl"]) executable(join(root,"commands",command), "exit 0");
-  const env = {...process.env, PATH: `${join(root,"commands")}:${process.env.PATH}`, XDG_STATE_HOME:join(root,"state"), LGM_TEST_APP_STARTED:join(root,"app-started"), LGM_TEST_TOOL_CALLED:join(root,"tool-called"), LGM_TEST_BUILD_LOG:join(root,"build.log")};
+  const env = {...process.env, PATH: `${join(root,"commands")}:${process.env.PATH}`, XDG_STATE_HOME:join(root,"state"), LGM_TEST_ROOT:root, LGM_TEST_APP_STARTED:join(root,"app-started"), LGM_TEST_TOOL_CALLED:join(root,"tool-called"), LGM_TEST_BUILD_LOG:join(root,"build.log")};
   return {root, env, executable, run:(script, args=[])=>spawnSync("bash",[join(root,"scripts",script),...args],{env,encoding:"utf8",timeout:10000}), cleanup:()=>rmSync(root,{recursive:true,force:true})};
 }
 
@@ -57,6 +57,46 @@ test("explicit rebuild builds frontend and all helpers with embedded assets, wit
     assert.match(log,/cargo build --locked.*-p lgmod-desktop -p lgmd -p lgm -p lgmfs.*--features lgmod-desktop\/custom-protocol/);
     assert.equal(existsSync(f.env.LGM_TEST_APP_STARTED),false);
     assert.match(result.stdout,/No app, daemon or game was restarted/);
+  } finally {f.cleanup();}
+});
+
+test("a failed pruned rebuild restores previous binaries and cleans the explicit target", () => {
+  const f=fixture(); try {
+    f.env.LGMOD_TARGET_MAX_GB="1";
+    f.executable(join(f.root,"commands","du"), 'printf "1048576\\n"');
+    f.executable(join(f.root,"commands","npm"), 'printf "npm %s\\n" "$*" >> "$LGM_TEST_BUILD_LOG"');
+    f.executable(join(f.root,"commands","cargo"), `printf 'cargo %s\\n' "$*" >> "$LGM_TEST_BUILD_LOG"
+if [ "$1" = clean ]; then rm -rf "$LGM_TEST_ROOT/target/debug"; fi
+if [ "$1" = build ]; then exit 42; fi`);
+    const binaries=["lgmod-desktop","lgmd","lgm","lgmfs"];
+    const before=binaries.map(binary=>readFileSync(join(f.root,"target/debug",binary),"utf8"));
+    const result=f.run("rebuild-testing");
+    assert.equal(result.status,42,result.stderr);
+    const log=readFileSync(f.env.LGM_TEST_BUILD_LOG,"utf8");
+    assert.ok(log.includes(`cargo clean --profile dev --target-dir ${f.root}/target`));
+    binaries.forEach((binary,index)=>assert.equal(readFileSync(join(f.root,"target/debug",binary),"utf8"),before[index]));
+    assert.match(result.stderr,/restored the previous testing binaries/);
+  } finally {f.cleanup();}
+});
+
+test("package staging cleanup and package builds share a lock", () => {
+  const f=fixture(); try {
+    f.env.LGMOD_TARGET_MAX_GB="1";
+    f.executable(join(f.root,"commands","du"), 'printf "1048576\\n"');
+    for(const command of ["npm","cargo"]) f.executable(join(f.root,"commands",command),`printf '${command} %s\\n' "$*" >> "$LGM_TEST_BUILD_LOG"`);
+    mkdirSync(join(f.root,"target/lgmod-package-active"));
+    const marker=join(f.root,"target/lgmod-package-active/marker");
+    writeFileSync(marker,"active");
+    const lock=join(f.root,"target/lgmod-package.lock");
+    const rebuilt=spawnSync("flock",["-x",lock,"bash",join(f.root,"scripts/rebuild-testing")],{env:f.env,encoding:"utf8",timeout:10000});
+    assert.equal(rebuilt.status,0,rebuilt.stderr);
+    assert.match(rebuilt.stderr,/Packaging is in progress/);
+    assert.equal(readFileSync(marker,"utf8"),"active");
+    const packaged=spawnSync("flock",["-x",lock,"bash",join(f.root,"scripts/package-linux")],{env:f.env,encoding:"utf8",timeout:10000});
+    assert.equal(packaged.status,1);
+    assert.match(packaged.stderr,/Another LGMod package or staging cleanup/);
+    assert.equal(readFileSync(marker,"utf8"),"active");
+    assert.equal(existsSync(f.env.LGM_TEST_TOOL_CALLED),false);
   } finally {f.cleanup();}
 });
 

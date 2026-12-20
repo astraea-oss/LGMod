@@ -3,6 +3,9 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 if [[ "$(uname -s)" != Linux ]]; then echo "LGMod packages currently support Linux only." >&2; exit 1; fi
+mkdir -p "$repo_root/target"
+exec 8>"$repo_root/target/lgmod-package.lock"
+if ! flock -n 8; then echo "Another LGMod package or staging cleanup is already running." >&2; exit 1; fi
 build_target="$(rustc -vV | sed -n 's/^host: //p')"
 package_version="$(node -p 'JSON.parse(require("fs").readFileSync("apps/desktop/package.json", "utf8")).version')"
 cargo build --locked --release -p lgmd -p lgm -p lgmfs

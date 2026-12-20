@@ -42,7 +42,6 @@ fn actual_registry_copy_changes_only_owner_columns() {
             .unwrap();
         let names = statement
             .column_names()
-            .into_iter()
             .map(str::to_owned)
             .collect::<Vec<_>>();
         statement

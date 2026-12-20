@@ -364,7 +364,6 @@ impl Database {
         Ok(games)
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// Registers an imported archive as a new mod or, with `new_version`, as the
     /// active version of an existing mod. A new version keeps the mod's name,
     /// enabled state, creation order and conflict choices.

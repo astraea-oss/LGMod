@@ -14,11 +14,34 @@ mkdir -p "$repo_root/target"
 exec 9>"$repo_root/target/testing-rebuild.lock"
 if ! flock -n 9; then echo "Another LGMod rebuild is already running." >&2; exit 1; fi
 
+testing_backup=""
+finish_rebuild() {
+  local status=$?
+  trap - EXIT
+  if [[ -n "$testing_backup" && -d "$testing_backup" ]]; then
+    if (( status != 0 )); then
+      mkdir -p "$repo_root/target/debug"
+      for binary in lgmod-desktop lgmd lgm lgmfs; do
+        if [[ -f "$testing_backup/$binary" ]]; then
+          cp -p "$testing_backup/$binary" "$repo_root/target/debug/$binary"
+        else
+          rm -f "$repo_root/target/debug/$binary"
+        fi
+      done
+      echo "Rebuild failed; restored the previous testing binaries." >&2
+    fi
+    rm -rf "$testing_backup"
+  fi
+  exit "$status"
+}
+trap finish_rebuild EXIT
+
 # Cargo never removes stale artifacts, so target/debug grows without bound.
 # Above the cap, drop the dev cache here, under the rebuild lock and right
-# before the build below restores every testing binary (the Steam hook runs
-# target/debug/lgm). Only build output is removed; mod data lives in the XDG
-# data directory. Skipped while anything still runs from target/debug.
+# before the build below replaces every testing binary (the Steam hook runs
+# target/debug/lgm). Keep a backup so a failed rebuild restores the previous
+# binaries. Only build output is removed; mod data lives in the XDG data
+# directory. Skipped while anything still runs from target/debug.
 max_gb="${LGMOD_TARGET_MAX_GB:-40}"
 if [[ "$max_gb" =~ ^[0-9]+$ && "$max_gb" -gt 0 && -d "$repo_root/target/debug" ]]; then
   used_gb="$(( $(du -sk "$repo_root/target" | cut -f 1) / 1024 / 1024 ))"
@@ -32,8 +55,21 @@ if [[ "$max_gb" =~ ^[0-9]+$ && "$max_gb" -gt 0 && -d "$repo_root/target/debug" ]
       echo "target/ is ${used_gb} GB (cap ${max_gb} GB), but $in_use is running; not pruning." >&2
     else
       echo "target/ is ${used_gb} GB (cap ${max_gb} GB); clearing the dev build cache before rebuilding."
-      (cd "$repo_root" && cargo clean --profile dev)
-      rm -rf "$repo_root"/target/lgmod-package-*
+      testing_backup="$(mktemp -d "$repo_root/target/testing-rebuild-backup.XXXXXX")"
+      for binary in lgmod-desktop lgmd lgm lgmfs; do
+        if [[ -x "$repo_root/target/debug/$binary" ]]; then
+          cp -p "$repo_root/target/debug/$binary" "$testing_backup/$binary"
+        fi
+      done
+      (cd "$repo_root" && cargo clean --profile dev --target-dir "$repo_root/target")
+      exec 8>"$repo_root/target/lgmod-package.lock"
+      if flock -n 8; then
+        rm -rf "$repo_root"/target/lgmod-package-*
+        flock -u 8
+      else
+        echo "Packaging is in progress; retaining package staging directories." >&2
+      fi
+      exec 8>&-
     fi
   fi
 fi

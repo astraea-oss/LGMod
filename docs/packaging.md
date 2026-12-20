@@ -44,7 +44,7 @@ never delete `~/.local/share/lgmod` without an explicit separate decision.
 
 ## Building and verifying
 
-Use Rust 1.88 or newer, Node 22 or newer, `protoc`, `pkg-config`, a C/C++ compiler,
+Use Rust 1.89 or newer, Node 22 or newer, `protoc`, `pkg-config`, a C/C++ compiler,
 GTK3/WebKitGTK 4.1 and libarchive development headers. Debian/Ubuntu build packages:
 `libwebkit2gtk-4.1-dev libgtk-3-dev libarchive-dev libayatana-appindicator3-dev
 librsvg2-dev patchelf build-essential pkg-config protobuf-compiler fuse3`.

@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Default desktop capability",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:allow-open", "dialog:allow-confirm"]
+  "permissions": ["core:default", "dialog:allow-open", "dialog:allow-save", "dialog:allow-confirm"]
 }
