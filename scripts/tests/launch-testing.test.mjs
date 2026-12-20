@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {mkdtempSync, mkdirSync, cpSync, writeFileSync, readFileSync, existsSync, rmSync} from "node:fs";
+import {mkdtempSync, mkdirSync, cpSync, writeFileSync, readFileSync, readdirSync, statSync, existsSync, rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {spawnSync} from "node:child_process";
@@ -67,7 +67,12 @@ test("a failed pruned rebuild restores previous binaries and cleans the explicit
     f.executable(join(f.root,"commands","npm"), 'printf "npm %s\\n" "$*" >> "$LGM_TEST_BUILD_LOG"');
     f.executable(join(f.root,"commands","cargo"), `printf 'cargo %s\\n' "$*" >> "$LGM_TEST_BUILD_LOG"
 if [ "$1" = clean ]; then rm -rf "$LGM_TEST_ROOT/target/debug"; fi
-if [ "$1" = build ]; then exit 42; fi`);
+if [ "$1" = build ]; then
+  mkdir -p "$LGM_TEST_ROOT/target/debug/deps"
+  printf 'new helper\\n' > "$LGM_TEST_ROOT/target/debug/deps/lgm-hash"
+  ln "$LGM_TEST_ROOT/target/debug/deps/lgm-hash" "$LGM_TEST_ROOT/target/debug/lgm"
+  exit 42
+fi`);
     const binaries=["lgmod-desktop","lgmd","lgm","lgmfs"];
     const before=binaries.map(binary=>readFileSync(join(f.root,"target/debug",binary),"utf8"));
     const result=f.run("rebuild-testing");
@@ -75,6 +80,45 @@ if [ "$1" = build ]; then exit 42; fi`);
     const log=readFileSync(f.env.LGM_TEST_BUILD_LOG,"utf8");
     assert.ok(log.includes(`cargo clean --profile dev --target-dir ${f.root}/target`));
     binaries.forEach((binary,index)=>assert.equal(readFileSync(join(f.root,"target/debug",binary),"utf8"),before[index]));
+    const cached=join(f.root,"target/debug/deps/lgm-hash");
+    assert.equal(readFileSync(cached,"utf8"),"new helper\n");
+    assert.notEqual(statSync(join(f.root,"target/debug/lgm")).ino,statSync(cached).ino);
+    assert.match(result.stderr,/restored the previous testing binaries/);
+  } finally {f.cleanup();}
+});
+
+test("an incomplete backup never activates rollback or starts the build", () => {
+  const f=fixture(); try {
+    f.executable(join(f.root,"commands","cp"), `case "$2" in
+  */lgmd) printf 'partial\\n' > "$3"; exit 1 ;;
+esac
+exec /bin/cp "$@"`);
+    const binaries=["lgmod-desktop","lgmd","lgm","lgmfs"];
+    const before=binaries.map(binary=>readFileSync(join(f.root,"target/debug",binary),"utf8"));
+    const result=f.run("rebuild-testing");
+    assert.equal(result.status,1);
+    binaries.forEach((binary,index)=>assert.equal(readFileSync(join(f.root,"target/debug",binary),"utf8"),before[index]));
+    assert.equal(existsSync(f.env.LGM_TEST_BUILD_LOG),false);
+    assert.doesNotMatch(result.stderr,/restored the previous testing binaries/);
+    assert.deepEqual(readdirSync(join(f.root,"target")).filter(name=>name.startsWith("testing-rebuild-backup.")),[]);
+  } finally {f.cleanup();}
+});
+
+test("a failed rebuild with pruning disabled restores every previous binary", () => {
+  const f=fixture(); try {
+    f.env.LGMOD_TARGET_MAX_GB="0";
+    f.executable(join(f.root,"commands","npm"), 'printf "npm %s\\n" "$*" >> "$LGM_TEST_BUILD_LOG"');
+    f.executable(join(f.root,"commands","cargo"), `printf 'cargo %s\\n' "$*" >> "$LGM_TEST_BUILD_LOG"
+if [ "$1" = build ]; then
+  printf 'replacement\\n' > "$LGM_TEST_ROOT/target/debug/lgm"
+  exit 42
+fi`);
+    const binaries=["lgmod-desktop","lgmd","lgm","lgmfs"];
+    const before=binaries.map(binary=>readFileSync(join(f.root,"target/debug",binary),"utf8"));
+    const result=f.run("rebuild-testing");
+    assert.equal(result.status,42,result.stderr);
+    binaries.forEach((binary,index)=>assert.equal(readFileSync(join(f.root,"target/debug",binary),"utf8"),before[index]));
+    assert.doesNotMatch(readFileSync(f.env.LGM_TEST_BUILD_LOG,"utf8"),/cargo clean/);
     assert.match(result.stderr,/restored the previous testing binaries/);
   } finally {f.cleanup();}
 });

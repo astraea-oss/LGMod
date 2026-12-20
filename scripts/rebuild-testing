@@ -4,7 +4,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Toolchains installed through rustup may be absent from a GUI shell's PATH.
 if ! command -v cargo >/dev/null 2>&1 && [[ -n "${HOME:-}" && -d "$HOME/.cargo/bin" ]]; then export PATH="$HOME/.cargo/bin:$PATH"; fi
-for tool in npm cargo flock; do
+for tool in npm cargo flock cmp; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Rebuilding LGMod requires $tool." >&2
     exit 1
@@ -14,16 +14,18 @@ mkdir -p "$repo_root/target"
 exec 9>"$repo_root/target/testing-rebuild.lock"
 if ! flock -n 9; then echo "Another LGMod rebuild is already running." >&2; exit 1; fi
 
+testing_binaries=(lgmod-desktop lgmd lgm lgmfs)
 testing_backup=""
+testing_restore_ready=0
 finish_rebuild() {
   local status=$?
   trap - EXIT
   if [[ -n "$testing_backup" && -d "$testing_backup" ]]; then
-    if (( status != 0 )); then
+    if (( status != 0 && testing_restore_ready == 1 )); then
       mkdir -p "$repo_root/target/debug"
-      for binary in lgmod-desktop lgmd lgm lgmfs; do
+      for binary in "${testing_binaries[@]}"; do
         if [[ -f "$testing_backup/$binary" ]]; then
-          cp -p "$testing_backup/$binary" "$repo_root/target/debug/$binary"
+          mv -f "$testing_backup/$binary" "$repo_root/target/debug/$binary"
         else
           rm -f "$repo_root/target/debug/$binary"
         fi
@@ -42,6 +44,7 @@ trap finish_rebuild EXIT
 # target/debug/lgm). Keep a backup so a failed rebuild restores the previous
 # binaries. Only build output is removed; mod data lives in the XDG data
 # directory. Skipped while anything still runs from target/debug.
+prune=0
 max_gb="${LGMOD_TARGET_MAX_GB:-40}"
 if [[ "$max_gb" =~ ^[0-9]+$ && "$max_gb" -gt 0 && -d "$repo_root/target/debug" ]]; then
   used_gb="$(( $(du -sk "$repo_root/target" | cut -f 1) / 1024 / 1024 ))"
@@ -54,24 +57,36 @@ if [[ "$max_gb" =~ ^[0-9]+$ && "$max_gb" -gt 0 && -d "$repo_root/target/debug" ]
     if [[ -n "$in_use" ]]; then
       echo "target/ is ${used_gb} GB (cap ${max_gb} GB), but $in_use is running; not pruning." >&2
     else
-      echo "target/ is ${used_gb} GB (cap ${max_gb} GB); clearing the dev build cache before rebuilding."
-      testing_backup="$(mktemp -d "$repo_root/target/testing-rebuild-backup.XXXXXX")"
-      for binary in lgmod-desktop lgmd lgm lgmfs; do
-        if [[ -x "$repo_root/target/debug/$binary" ]]; then
-          cp -p "$repo_root/target/debug/$binary" "$testing_backup/$binary"
-        fi
-      done
-      (cd "$repo_root" && cargo clean --profile dev --target-dir "$repo_root/target")
-      exec 8>"$repo_root/target/lgmod-package.lock"
-      if flock -n 8; then
-        rm -rf "$repo_root"/target/lgmod-package-*
-        flock -u 8
-      else
-        echo "Packaging is in progress; retaining package staging directories." >&2
-      fi
-      exec 8>&-
+      prune=1
     fi
   fi
+fi
+
+# Every multi-package build can replace some helpers before another fails.
+# Keep complete, byte-verified backups on the same filesystem before any build
+# or cleanup. Restoration stays disarmed until every copy is ready, and uses
+# rename rather than overwriting Cargo's hard-linked executable inodes.
+testing_backup="$(mktemp -d "$repo_root/target/testing-rebuild-backup.XXXXXX")"
+for binary in "${testing_binaries[@]}"; do
+  if [[ -x "$repo_root/target/debug/$binary" ]]; then
+    cp -p "$repo_root/target/debug/$binary" "$testing_backup/.$binary.incomplete"
+    mv -f "$testing_backup/.$binary.incomplete" "$testing_backup/$binary"
+    cmp -s "$repo_root/target/debug/$binary" "$testing_backup/$binary"
+  fi
+done
+testing_restore_ready=1
+
+if (( prune )); then
+  echo "target/ is ${used_gb} GB (cap ${max_gb} GB); clearing the dev build cache before rebuilding."
+  (cd "$repo_root" && cargo clean --profile dev --target-dir "$repo_root/target")
+  exec 8>"$repo_root/target/lgmod-package.lock"
+  if flock -n 8; then
+    rm -rf "$repo_root"/target/lgmod-package-*
+    flock -u 8
+  else
+    echo "Packaging is in progress; retaining package staging directories." >&2
+  fi
+  exec 8>&-
 fi
 
 if [[ ! -d "$repo_root/apps/desktop/node_modules" ]]; then
@@ -83,7 +98,7 @@ cd "$repo_root"
 cargo build --locked --target-dir "$repo_root/target" \
   -p lgmod-desktop -p lgmd -p lgm -p lgmfs \
   --features lgmod-desktop/custom-protocol
-for binary in lgmod-desktop lgmd lgm lgmfs; do
+for binary in "${testing_binaries[@]}"; do
   if [[ ! -x "$repo_root/target/debug/$binary" ]]; then echo "Build did not produce $binary." >&2; exit 1; fi
 done
 echo "Testing build ready. Reopen LGMod from your launcher, or run ./scripts/launch-testing."
