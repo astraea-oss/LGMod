@@ -1676,12 +1676,20 @@ fn wait_for_worker_exit(directory: &Path, session_id: &str) {
 }
 
 fn worker_executable_from(executable: &Path) -> PathBuf {
-    if cfg!(test)
-        && let Some(debug_dir) = executable
-            .ancestors()
-            .find(|path| path.file_name().is_some_and(|name| name == "debug"))
-    {
-        return debug_dir.join("lgmfs");
+    if cfg!(test) {
+        if executable
+            .parent()
+            .and_then(|path| path.file_name())
+            .is_some_and(|name| name == "deps")
+        {
+            return executable.parent().unwrap().parent().unwrap().join("lgmfs");
+        }
+        if let Some(profile_dir) = executable.ancestors().find(|path| {
+            path.file_name()
+                .is_some_and(|name| name == "debug" || name == "release")
+        }) {
+            return profile_dir.join("lgmfs");
+        }
     }
     executable.with_file_name("lgmfs")
 }
@@ -3495,13 +3503,32 @@ mod tests {
 
     #[test]
     fn testing_worker_is_found_from_cargo_test_layouts() {
-        for executable in [
-            "/workspace/target/debug/deps/lgmd-test",
-            "/workspace/target/debug/build/lgmd/hash/out/lgmd-test",
-            "/workspace/target/x86_64-unknown-linux-gnu/debug/build/lgmd/hash/out/lgmd-test",
+        for (executable, profile) in [
+            ("/workspace/target/debug/deps/lgmd-test", "debug"),
+            (
+                "/workspace/target/debug/build/lgmd/hash/out/lgmd-test",
+                "debug",
+            ),
+            (
+                "/workspace/target/x86_64-unknown-linux-gnu/debug/build/lgmd/hash/out/lgmd-test",
+                "debug",
+            ),
+            ("/workspace/target/release/deps/lgmd-test", "release"),
+            (
+                "/workspace/target/release/build/lgmd/hash/out/lgmd-test",
+                "release",
+            ),
+            (
+                "/workspace/target/x86_64-unknown-linux-gnu/release/build/lgmd/hash/out/lgmd-test",
+                "release",
+            ),
         ] {
             let worker = worker_executable_from(Path::new(executable));
-            assert!(worker.ends_with("debug/lgmfs"), "{}", worker.display());
+            assert!(
+                worker.ends_with(format!("{profile}/lgmfs")),
+                "{}",
+                worker.display()
+            );
         }
     }
 

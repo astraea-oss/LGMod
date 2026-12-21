@@ -63,7 +63,7 @@ if [[ "$max_gb" =~ ^[0-9]+$ && "$max_gb" -gt 0 && -d "$repo_root/target/debug" ]
     in_use=""
     for exe in /proc/[0-9]*/exe; do
       target_exe="$(readlink "$exe" 2>/dev/null || true)"
-      if [[ "$target_exe" == "$repo_root/target/debug/"* ]]; then in_use="$target_exe"; break; fi
+      if [[ "$target_exe" == "$repo_root/target/debug/"* || "$target_exe" == "$repo_root/target/$build_target/debug/"* ]]; then in_use="$target_exe"; break; fi
     done
     if [[ -n "$in_use" ]]; then
       echo "target/ is ${used_gb} GB (cap ${max_gb} GB), but $in_use is running; not pruning." >&2
@@ -90,6 +90,8 @@ testing_restore_ready=1
 if (( prune )); then
   echo "target/ is ${used_gb} GB (cap ${max_gb} GB); clearing the dev build cache before rebuilding."
   (cd "$repo_root" && cargo clean --profile dev --target-dir "$repo_root/target")
+  # Cargo cleans only the unqualified debug directory here, even with --target.
+  rm -rf "$repo_root/target/$build_target/debug"
   rm -rf "$repo_root"/target/lgmod-package-*
 fi
 

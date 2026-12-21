@@ -234,6 +234,7 @@ where
                 result = lookup(hashes) => result?,
                 result = wait_for_cancel(&database, id) => { result?; unreachable!() },
             };
+            let checked_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             for (item, version, sha, md5, previous) in pending {
                 check_cancel(&database, id)?;
                 // Duplicate archives share one response but each installed version
@@ -245,7 +246,7 @@ where
                 let selected_file_id = nexus::selected_match(previous.as_ref(), &candidates);
                 let source = Source {
                     md5,
-                    checked_at: now,
+                    checked_at,
                     selected_file_id,
                     candidates,
                 };
@@ -774,6 +775,46 @@ mod tests {
             reopened.get_operation("bulk").unwrap().unwrap().message,
             operation.message
         );
+    }
+
+    #[tokio::test]
+    async fn lookup_completion_time_is_saved_as_checked_at() {
+        let (_temp, paths, db) = fixture();
+        add(&paths, &db, "one", b"one");
+        db.create_operation("timestamp", "identify_sources", "steam:1091500")
+            .unwrap();
+        let started = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        run_with_lookup(
+            paths,
+            db.clone(),
+            "timestamp",
+            false,
+            |hashes: Vec<String>| async move {
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+                Ok(hashes.into_iter().map(|hash| (hash, vec![])).collect())
+            },
+        )
+        .await
+        .unwrap();
+        let checked_at = db
+            .get_mod("one")
+            .unwrap()
+            .unwrap()
+            .nexus
+            .unwrap()
+            .checked_at;
+        let finished = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            checked_at > started,
+            "saved timestamp {checked_at} predates lookup completion (started {started}, finished {finished})"
+        );
+        assert!(checked_at <= finished);
     }
 
     #[tokio::test]
