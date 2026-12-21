@@ -4,12 +4,13 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Toolchains installed through rustup may be absent from a GUI shell's PATH.
 if ! command -v cargo >/dev/null 2>&1 && [[ -n "${HOME:-}" && -d "$HOME/.cargo/bin" ]]; then export PATH="$HOME/.cargo/bin:$PATH"; fi
-for tool in npm cargo flock cmp; do
+for tool in npm cargo rustc flock cmp; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Rebuilding LGMod requires $tool." >&2
     exit 1
   fi
 done
+build_target="$(rustc -vV | sed -n 's/^host: //p')"
 mkdir -p "$repo_root/target"
 exec 9>"$repo_root/target/testing-rebuild.lock"
 if ! flock -n 9; then echo "Another LGMod rebuild is already running." >&2; exit 1; fi
@@ -17,11 +18,12 @@ if ! flock -n 9; then echo "Another LGMod rebuild is already running." >&2; exit
 testing_binaries=(lgmod-desktop lgmd lgm lgmfs)
 testing_backup=""
 testing_restore_ready=0
+testing_build_succeeded=0
 finish_rebuild() {
   local status=$?
-  trap - EXIT
+  trap - EXIT HUP INT TERM
   if [[ -n "$testing_backup" && -d "$testing_backup" ]]; then
-    if (( status != 0 && testing_restore_ready == 1 )); then
+    if (( testing_build_succeeded == 0 && testing_restore_ready == 1 )); then
       mkdir -p "$repo_root/target/debug"
       for binary in "${testing_binaries[@]}"; do
         if [[ -f "$testing_backup/$binary" ]]; then
@@ -37,6 +39,15 @@ finish_rebuild() {
   exit "$status"
 }
 trap finish_rebuild EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Package builds run the same frontend build before embedding. Hold this lock
+# through cleanup, frontend generation and Cargo embedding so neither process
+# can clear the other's assets or staging directories.
+exec 8>"$repo_root/target/lgmod-package.lock"
+if ! flock -n 8; then echo "Another LGMod package or testing rebuild holds the package lock." >&2; exit 1; fi
 
 # Cargo never removes stale artifacts, so target/debug grows without bound.
 # Above the cap, drop the dev cache here, under the rebuild lock and right
@@ -79,14 +90,7 @@ testing_restore_ready=1
 if (( prune )); then
   echo "target/ is ${used_gb} GB (cap ${max_gb} GB); clearing the dev build cache before rebuilding."
   (cd "$repo_root" && cargo clean --profile dev --target-dir "$repo_root/target")
-  exec 8>"$repo_root/target/lgmod-package.lock"
-  if flock -n 8; then
-    rm -rf "$repo_root"/target/lgmod-package-*
-    flock -u 8
-  else
-    echo "Packaging is in progress; retaining package staging directories." >&2
-  fi
-  exec 8>&-
+  rm -rf "$repo_root"/target/lgmod-package-*
 fi
 
 if [[ ! -d "$repo_root/apps/desktop/node_modules" ]]; then
@@ -95,11 +99,22 @@ fi
 npm run build --prefix "$repo_root/apps/desktop"
 cd "$repo_root"
 # Embed the frontend; this binary must work without the Vite development server.
-cargo build --locked --target-dir "$repo_root/target" \
+# An explicit host target overrides CARGO_BUILD_TARGET and build.target config,
+# so the actual Cargo outputs cannot be mistaken for stale target/debug files.
+cargo build --locked --target-dir "$repo_root/target" --target "$build_target" \
   -p lgmod-desktop -p lgmd -p lgm -p lgmfs \
   --features lgmod-desktop/custom-protocol
+built_debug="$repo_root/target/$build_target/debug"
 for binary in "${testing_binaries[@]}"; do
-  if [[ ! -x "$repo_root/target/debug/$binary" ]]; then echo "Build did not produce $binary." >&2; exit 1; fi
+  if [[ ! -x "$built_debug/$binary" ]]; then echo "Build did not produce $built_debug/$binary." >&2; exit 1; fi
 done
+mkdir -p "$repo_root/target/debug"
+for binary in "${testing_binaries[@]}"; do
+  mv -f "$built_debug/$binary" "$repo_root/target/debug/$binary"
+done
+for binary in "${testing_binaries[@]}"; do
+  if [[ ! -x "$repo_root/target/debug/$binary" ]]; then echo "Build did not install $binary." >&2; exit 1; fi
+done
+testing_build_succeeded=1
 echo "Testing build ready. Reopen LGMod from your launcher, or run ./scripts/launch-testing."
 echo "No app, daemon or game was restarted."

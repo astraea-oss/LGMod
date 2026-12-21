@@ -7,6 +7,6 @@
     "longDescription": "Manage Cyberpunk 2077 mods through private storage and guarded FUSE projections. Requires native Steam and an accessible /dev/fuse.",
     "externalBin": ["binaries/lgmd", "binaries/lgm", "binaries/lgmfs"],
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.png"],
-    "linux": { "deb": { "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libarchive13", "fuse3"] } }
+    "linux": { "deb": { "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libarchive13", "fuse3", "zenity"] } }
   }
 }

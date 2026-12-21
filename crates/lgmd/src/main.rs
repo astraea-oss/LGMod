@@ -1675,17 +1675,19 @@ fn wait_for_worker_exit(directory: &Path, session_id: &str) {
     }
 }
 
-fn worker_executable() -> Result<PathBuf> {
-    let executable = std::env::current_exe()?;
+fn worker_executable_from(executable: &Path) -> PathBuf {
     if cfg!(test)
-        && executable
-            .parent()
-            .and_then(|path| path.file_name())
-            .is_some_and(|name| name == "deps")
+        && let Some(debug_dir) = executable
+            .ancestors()
+            .find(|path| path.file_name().is_some_and(|name| name == "debug"))
     {
-        return Ok(executable.parent().unwrap().parent().unwrap().join("lgmfs"));
+        return debug_dir.join("lgmfs");
     }
-    Ok(executable.with_file_name("lgmfs"))
+    executable.with_file_name("lgmfs")
+}
+
+fn worker_executable() -> Result<PathBuf> {
+    Ok(worker_executable_from(&std::env::current_exe()?))
 }
 
 fn read_redmod_build(path: &Path) -> Result<Option<lgm_core::redmod::BuildSession>> {
@@ -3490,6 +3492,18 @@ mod tests {
     use lgm_proto::daemon::IdentifySourcesRequest;
     use tempfile::TempDir;
     use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn testing_worker_is_found_from_cargo_test_layouts() {
+        for executable in [
+            "/workspace/target/debug/deps/lgmd-test",
+            "/workspace/target/debug/build/lgmd/hash/out/lgmd-test",
+            "/workspace/target/x86_64-unknown-linux-gnu/debug/build/lgmd/hash/out/lgmd-test",
+        ] {
+            let worker = worker_executable_from(Path::new(executable));
+            assert!(worker.ends_with("debug/lgmfs"), "{}", worker.display());
+        }
+    }
 
     #[tokio::test]
     async fn prism_discovery_rpc_does_not_register_or_activate_a_steam_game() {

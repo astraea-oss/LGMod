@@ -5,16 +5,31 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {spawnSync} from "node:child_process";
 
+const testingBinaries=["lgmod-desktop","lgmd","lgm","lgmfs"];
+const binarySnapshot=root=>Object.fromEntries(testingBinaries.map(binary=>[binary,readFileSync(join(root,"target/debug",binary),"utf8")]));
+function assertBinarySnapshot(root,snapshot) {
+  for(const binary of testingBinaries) assert.equal(readFileSync(join(root,"target/debug",binary),"utf8"),snapshot[binary],binary);
+}
+
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "lgmod-launch-"));
+  const buildTarget=spawnSync("rustc",["-vV"],{encoding:"utf8"}).stdout.match(/^host: (.+)$/m)[1];
   for (const directory of ["scripts", "target/debug", "commands", "state", "apps/desktop/node_modules"]) mkdirSync(join(root, directory), {recursive:true});
   for (const script of ["launch-testing", "rebuild-testing", "package-linux"]) cpSync(new URL(`../${script}`, import.meta.url), join(root, "scripts", script));
   const executable = (path, source) => writeFileSync(path, `#!/bin/sh\n${source}\n`, {mode:0o755});
-  for (const binary of ["lgmod-desktop", "lgmd", "lgm", "lgmfs"]) executable(join(root,"target/debug",binary), 'if [ -e /proc/self/fd/9 ]; then exit 98; fi; printf "%s\\n" "$*" > "$LGM_TEST_APP_STARTED"');
+  for (const binary of testingBinaries) executable(join(root,"target/debug",binary), 'if [ -e /proc/self/fd/9 ]; then exit 98; fi; printf "%s\\n" "$*" > "$LGM_TEST_APP_STARTED"');
   for (const command of ["npm", "cargo", "node", "npx"]) executable(join(root,"commands",command), 'echo forbidden > "$LGM_TEST_TOOL_CALLED"; exit 97');
   for (const command of ["notify-send", "hyprctl"]) executable(join(root,"commands",command), "exit 0");
-  const env = {...process.env, PATH: `${join(root,"commands")}:${process.env.PATH}`, XDG_STATE_HOME:join(root,"state"), LGM_TEST_ROOT:root, LGM_TEST_APP_STARTED:join(root,"app-started"), LGM_TEST_TOOL_CALLED:join(root,"tool-called"), LGM_TEST_BUILD_LOG:join(root,"build.log")};
-  return {root, env, executable, run:(script, args=[])=>spawnSync("bash",[join(root,"scripts",script),...args],{env,encoding:"utf8",timeout:10000}), cleanup:()=>rmSync(root,{recursive:true,force:true})};
+  const env = {...process.env, PATH: `${join(root,"commands")}:${process.env.PATH}`, XDG_STATE_HOME:join(root,"state"), LGM_TEST_ROOT:root, LGM_TEST_BUILD_TARGET:buildTarget, LGM_TEST_APP_STARTED:join(root,"app-started"), LGM_TEST_TOOL_CALLED:join(root,"tool-called"), LGM_TEST_BUILD_LOG:join(root,"build.log")};
+  const fakeBuild=()=>executable(join(root,"commands","cargo"), `printf 'cargo %s\\n' "$*" >> "$LGM_TEST_BUILD_LOG"
+if [ "$1" = build ]; then
+  mkdir -p "$LGM_TEST_ROOT/target/$LGM_TEST_BUILD_TARGET/debug"
+  for binary in ${testingBinaries.join(" ")}; do
+    printf 'new %s\\n' "$binary" > "$LGM_TEST_ROOT/target/$LGM_TEST_BUILD_TARGET/debug/$binary"
+    chmod +x "$LGM_TEST_ROOT/target/$LGM_TEST_BUILD_TARGET/debug/$binary"
+  done
+fi`);
+  return {root, env, buildTarget, executable, fakeBuild, run:(script, args=[])=>spawnSync("bash",[join(root,"scripts",script),...args],{env,encoding:"utf8",timeout:10000}), cleanup:()=>rmSync(root,{recursive:true,force:true})};
 }
 
 test("normal launch runs the existing binary, passes arguments and invokes no build tools", () => {
@@ -49,7 +64,8 @@ test("a rebuild in progress blocks a fresh launch without starting or compiling"
 
 test("explicit rebuild builds frontend and all helpers with embedded assets, without launching", () => {
   const f=fixture(); try {
-    for(const command of ["npm","cargo"]) f.executable(join(f.root,"commands",command),`printf '${command} %s\\n' "$*" >> "$LGM_TEST_BUILD_LOG"`);
+    f.executable(join(f.root,"commands","npm"), 'printf "npm %s\\n" "$*" >> "$LGM_TEST_BUILD_LOG"');
+    f.fakeBuild();
     const result=f.run("rebuild-testing");
     assert.equal(result.status,0,result.stderr);
     const log=readFileSync(f.env.LGM_TEST_BUILD_LOG,"utf8");
@@ -66,21 +82,20 @@ test("a failed pruned rebuild restores previous binaries and cleans the explicit
     f.executable(join(f.root,"commands","du"), 'printf "1048576\\n"');
     f.executable(join(f.root,"commands","npm"), 'printf "npm %s\\n" "$*" >> "$LGM_TEST_BUILD_LOG"');
     f.executable(join(f.root,"commands","cargo"), `printf 'cargo %s\\n' "$*" >> "$LGM_TEST_BUILD_LOG"
-if [ "$1" = clean ]; then rm -rf "$LGM_TEST_ROOT/target/debug"; fi
+if [ "$1" = clean ]; then rm -rf "$LGM_TEST_ROOT/target/debug" "$LGM_TEST_ROOT/target/$LGM_TEST_BUILD_TARGET/debug"; fi
 if [ "$1" = build ]; then
-  mkdir -p "$LGM_TEST_ROOT/target/debug/deps"
-  printf 'new helper\\n' > "$LGM_TEST_ROOT/target/debug/deps/lgm-hash"
-  ln "$LGM_TEST_ROOT/target/debug/deps/lgm-hash" "$LGM_TEST_ROOT/target/debug/lgm"
+  mkdir -p "$LGM_TEST_ROOT/target/$LGM_TEST_BUILD_TARGET/debug/deps"
+  printf 'new helper\\n' > "$LGM_TEST_ROOT/target/$LGM_TEST_BUILD_TARGET/debug/deps/lgm-hash"
+  ln "$LGM_TEST_ROOT/target/$LGM_TEST_BUILD_TARGET/debug/deps/lgm-hash" "$LGM_TEST_ROOT/target/$LGM_TEST_BUILD_TARGET/debug/lgm"
   exit 42
 fi`);
-    const binaries=["lgmod-desktop","lgmd","lgm","lgmfs"];
-    const before=binaries.map(binary=>readFileSync(join(f.root,"target/debug",binary),"utf8"));
+    const before=binarySnapshot(f.root);
     const result=f.run("rebuild-testing");
     assert.equal(result.status,42,result.stderr);
     const log=readFileSync(f.env.LGM_TEST_BUILD_LOG,"utf8");
     assert.ok(log.includes(`cargo clean --profile dev --target-dir ${f.root}/target`));
-    binaries.forEach((binary,index)=>assert.equal(readFileSync(join(f.root,"target/debug",binary),"utf8"),before[index]));
-    const cached=join(f.root,"target/debug/deps/lgm-hash");
+    assertBinarySnapshot(f.root,before);
+    const cached=join(f.root,"target",f.buildTarget,"debug/deps/lgm-hash");
     assert.equal(readFileSync(cached,"utf8"),"new helper\n");
     assert.notEqual(statSync(join(f.root,"target/debug/lgm")).ino,statSync(cached).ino);
     assert.match(result.stderr,/restored the previous testing binaries/);
@@ -93,11 +108,10 @@ test("an incomplete backup never activates rollback or starts the build", () => 
   */lgmd) printf 'partial\\n' > "$3"; exit 1 ;;
 esac
 exec /bin/cp "$@"`);
-    const binaries=["lgmod-desktop","lgmd","lgm","lgmfs"];
-    const before=binaries.map(binary=>readFileSync(join(f.root,"target/debug",binary),"utf8"));
+    const before=binarySnapshot(f.root);
     const result=f.run("rebuild-testing");
     assert.equal(result.status,1);
-    binaries.forEach((binary,index)=>assert.equal(readFileSync(join(f.root,"target/debug",binary),"utf8"),before[index]));
+    assertBinarySnapshot(f.root,before);
     assert.equal(existsSync(f.env.LGM_TEST_BUILD_LOG),false);
     assert.doesNotMatch(result.stderr,/restored the previous testing binaries/);
     assert.deepEqual(readdirSync(join(f.root,"target")).filter(name=>name.startsWith("testing-rebuild-backup.")),[]);
@@ -110,32 +124,60 @@ test("a failed rebuild with pruning disabled restores every previous binary", ()
     f.executable(join(f.root,"commands","npm"), 'printf "npm %s\\n" "$*" >> "$LGM_TEST_BUILD_LOG"');
     f.executable(join(f.root,"commands","cargo"), `printf 'cargo %s\\n' "$*" >> "$LGM_TEST_BUILD_LOG"
 if [ "$1" = build ]; then
-  printf 'replacement\\n' > "$LGM_TEST_ROOT/target/debug/lgm"
+  printf 'replacement\\n' > "$LGM_TEST_ROOT/target/$LGM_TEST_BUILD_TARGET/debug/lgm"
   exit 42
 fi`);
-    const binaries=["lgmod-desktop","lgmd","lgm","lgmfs"];
-    const before=binaries.map(binary=>readFileSync(join(f.root,"target/debug",binary),"utf8"));
+    const before=binarySnapshot(f.root);
     const result=f.run("rebuild-testing");
     assert.equal(result.status,42,result.stderr);
-    binaries.forEach((binary,index)=>assert.equal(readFileSync(join(f.root,"target/debug",binary),"utf8"),before[index]));
+    assertBinarySnapshot(f.root,before);
     assert.doesNotMatch(readFileSync(f.env.LGM_TEST_BUILD_LOG,"utf8"),/cargo clean/);
     assert.match(result.stderr,/restored the previous testing binaries/);
+  } finally {f.cleanup();}
+});
+
+test("an explicit host target overrides incompatible Cargo target configuration", () => {
+  const f=fixture(); try {
+    f.env.CARGO_BUILD_TARGET="not-the-host-target";
+    f.executable(join(f.root,"commands","npm"), 'printf "npm %s\\n" "$*" >> "$LGM_TEST_BUILD_LOG"');
+    f.fakeBuild();
+    const result=f.run("rebuild-testing");
+    assert.equal(result.status,0,result.stderr);
+    const log=readFileSync(f.env.LGM_TEST_BUILD_LOG,"utf8");
+    assert.ok(log.includes(`--target ${f.buildTarget}`),log);
+    for(const binary of testingBinaries) assert.equal(readFileSync(join(f.root,"target/debug",binary),"utf8"),`new ${binary}\n`);
+  } finally {f.cleanup();}
+});
+
+test("SIGTERM after cleanup restores every previous binary", () => {
+  const f=fixture(); try {
+    f.env.LGMOD_TARGET_MAX_GB="1";
+    f.executable(join(f.root,"commands","du"), 'printf "1048576\\n"');
+    f.executable(join(f.root,"commands","npm"), 'printf "npm %s\\n" "$*" >> "$LGM_TEST_BUILD_LOG"');
+    f.executable(join(f.root,"commands","cargo"), `printf 'cargo %s\\n' "$*" >> "$LGM_TEST_BUILD_LOG"
+if [ "$1" = clean ]; then rm -rf "$LGM_TEST_ROOT/target/debug" "$LGM_TEST_ROOT/target/$LGM_TEST_BUILD_TARGET/debug"; fi
+if [ "$1" = build ]; then kill -TERM "$PPID"; exit 0; fi`);
+    const before=binarySnapshot(f.root);
+    const result=f.run("rebuild-testing");
+    assert.equal(result.status,143,result.stderr);
+    assertBinarySnapshot(f.root,before);
+    assert.match(result.stderr,/restored the previous testing binaries/);
+    assert.deepEqual(readdirSync(join(f.root,"target")).filter(name=>name.startsWith("testing-rebuild-backup.")),[]);
   } finally {f.cleanup();}
 });
 
 test("package staging cleanup and package builds share a lock", () => {
   const f=fixture(); try {
     f.env.LGMOD_TARGET_MAX_GB="1";
-    f.executable(join(f.root,"commands","du"), 'printf "1048576\\n"');
-    for(const command of ["npm","cargo"]) f.executable(join(f.root,"commands",command),`printf '${command} %s\\n' "$*" >> "$LGM_TEST_BUILD_LOG"`);
     mkdirSync(join(f.root,"target/lgmod-package-active"));
     const marker=join(f.root,"target/lgmod-package-active/marker");
     writeFileSync(marker,"active");
     const lock=join(f.root,"target/lgmod-package.lock");
     const rebuilt=spawnSync("flock",["-x",lock,"bash",join(f.root,"scripts/rebuild-testing")],{env:f.env,encoding:"utf8",timeout:10000});
-    assert.equal(rebuilt.status,0,rebuilt.stderr);
-    assert.match(rebuilt.stderr,/Packaging is in progress/);
+    assert.equal(rebuilt.status,1,rebuilt.stderr);
+    assert.match(rebuilt.stderr,/Another LGMod package or testing rebuild holds the package lock/);
     assert.equal(readFileSync(marker,"utf8"),"active");
+    assert.equal(existsSync(f.env.LGM_TEST_BUILD_LOG),false);
     const packaged=spawnSync("flock",["-x",lock,"bash",join(f.root,"scripts/package-linux")],{env:f.env,encoding:"utf8",timeout:10000});
     assert.equal(packaged.status,1);
     assert.match(packaged.stderr,/Another LGMod package or staging cleanup/);
