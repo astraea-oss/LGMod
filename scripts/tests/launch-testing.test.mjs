@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {mkdtempSync, mkdirSync, cpSync, writeFileSync, readFileSync, readdirSync, statSync, existsSync, rmSync} from "node:fs";
+import {mkdtempSync, mkdirSync, cpSync, writeFileSync, readFileSync, readdirSync, renameSync, symlinkSync, unlinkSync, statSync, existsSync, rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {spawnSync} from "node:child_process";
+import {spawn, spawnSync} from "node:child_process";
 
 const testingBinaries=["lgmod-desktop","lgmd","lgm","lgmfs"];
 const binarySnapshot=root=>Object.fromEntries(testingBinaries.map(binary=>[binary,readFileSync(join(root,"target/debug",binary),"utf8")]));
@@ -22,21 +22,20 @@ function fixture() {
   for (const command of ["notify-send", "hyprctl"]) executable(join(root,"commands",command), "exit 0");
   const env = {...process.env, PATH: `${join(root,"commands")}:${process.env.PATH}`, XDG_STATE_HOME:join(root,"state"), LGM_TEST_ROOT:root, LGM_TEST_BUILD_TARGET:buildTarget, LGM_TEST_MV_FAILED:join(root,"mv-failed"), LGM_TEST_APP_STARTED:join(root,"app-started"), LGM_TEST_TOOL_CALLED:join(root,"tool-called"), LGM_TEST_BUILD_LOG:join(root,"build.log")};
   const fakeNpm=()=>executable(join(root,"commands","npm"), 'printf "npm %s\\n" "$*" >> "$LGM_TEST_BUILD_LOG"');
-  const fakeBuild=()=>executable(join(root,"commands","cargo"), `printf 'cargo %s\\n' "$*" >> "$LGM_TEST_BUILD_LOG"
-if [ "$1" = build ]; then
+  const fakeCargo=cargoBody=>executable(join(root,"commands","cargo"), `printf 'cargo %s\\n' "$*" >> "$LGM_TEST_BUILD_LOG"\n${cargoBody}`);
+  const fakeBuild=()=>fakeCargo(`if [ "$1" = build ]; then
   mkdir -p "$LGM_TEST_ROOT/target/$LGM_TEST_BUILD_TARGET/debug"
   for binary in ${testingBinaries.join(" ")}; do
     printf 'new %s\\n' "$binary" > "$LGM_TEST_ROOT/target/$LGM_TEST_BUILD_TARGET/debug/$binary"
     chmod +x "$LGM_TEST_ROOT/target/$LGM_TEST_BUILD_TARGET/debug/$binary"
   done
 fi`);
-  const fakePruning=cargoBody=>{
+  const fakePruning=()=>{
     env.LGMOD_TARGET_MAX_GB="1";
     executable(join(root,"commands","du"), 'printf "1048576\\n"');
     fakeNpm();
-    executable(join(root,"commands","cargo"), `printf 'cargo %s\\n' "$*" >> "$LGM_TEST_BUILD_LOG"\n${cargoBody}`);
   };
-  return {root, env, buildTarget, executable, fakeNpm, fakeBuild, fakePruning, run:(script, args=[])=>spawnSync("bash",[join(root,"scripts",script),...args],{env,encoding:"utf8",timeout:10000}), cleanup:()=>rmSync(root,{recursive:true,force:true})};
+  return {root, env, buildTarget, executable, fakeNpm, fakeCargo, fakeBuild, fakePruning, run:(script, args=[])=>spawnSync("bash",[join(root,"scripts",script),...args],{env,encoding:"utf8",timeout:10000}), cleanup:()=>rmSync(root,{recursive:true,force:true})};
 }
 
 test("normal launch runs the existing binary, passes arguments and invokes no build tools", () => {
@@ -85,7 +84,8 @@ test("explicit rebuild builds frontend and all helpers with embedded assets, wit
 
 test("a failed pruned rebuild restores binaries and cleans both dev caches", () => {
   const f=fixture(); try {
-    f.fakePruning(`
+    f.fakePruning();
+    f.fakeCargo(`
 if [ "$1" = clean ]; then rm -rf "$LGM_TEST_ROOT/target/debug"; fi
 if [ "$1" = build ]; then
   mkdir -p "$LGM_TEST_ROOT/target/$LGM_TEST_BUILD_TARGET/debug/deps"
@@ -148,7 +148,7 @@ exec /bin/mv "$@"`);
 
 test("a host-only dev cache is pruned without an unqualified debug directory", () => {
   const f=fixture(); try {
-    f.fakePruning("");
+    f.fakePruning();
     f.fakeBuild();
     rmSync(join(f.root,"target/debug"),{recursive:true,force:true});
     mkdirSync(join(f.root,"target",f.buildTarget,"debug"),{recursive:true});
@@ -159,6 +159,51 @@ test("a host-only dev cache is pruned without an unqualified debug directory", (
     assert.equal(existsSync(stale),false);
     for(const binary of testingBinaries) assert.equal(readFileSync(join(f.root,"target/debug",binary),"utf8"),`new ${binary}\n`);
   } finally {f.cleanup();}
+});
+
+test("a symlinked target is resolved before measuring and pruning", () => {
+  const f=fixture(); try {
+    const actualTarget=join(f.root,"actual-target");
+    renameSync(join(f.root,"target"),actualTarget);
+    symlinkSync(actualTarget,join(f.root,"target"),"dir");
+    f.fakePruning();
+    f.fakeBuild();
+    f.env.LGM_TEST_DU_LOG=join(f.root,"du.log");
+    f.executable(join(f.root,"commands","du"), `printf '%s\\n' "$2" >> "$LGM_TEST_DU_LOG"
+printf '1048576\\n'`);
+    mkdirSync(join(actualTarget,f.buildTarget,"debug"),{recursive:true});
+    const stale=join(actualTarget,f.buildTarget,"debug/stale-artifact");
+    writeFileSync(stale,"stale");
+    const result=f.run("rebuild-testing");
+    assert.equal(result.status,0,result.stderr);
+    assert.equal(readFileSync(f.env.LGM_TEST_DU_LOG,"utf8").trim(),actualTarget);
+    assert.equal(existsSync(stale),false);
+  } finally {f.cleanup();}
+});
+
+test("a symlinked checkout cannot hide a running testing binary", () => {
+  const f=fixture();
+  const linked=`${f.root}-checkout`;
+  symlinkSync(f.root,linked,"dir");
+  let running;
+  try {
+    f.fakePruning();
+    f.fakeBuild();
+    mkdirSync(join(f.root,"target",f.buildTarget,"debug"),{recursive:true});
+    const stale=join(f.root,"target",f.buildTarget,"debug/stale-artifact");
+    writeFileSync(stale,"stale");
+    cpSync("/bin/sleep",join(f.root,"target/debug/lgm"));
+    running=spawn(join(f.root,"target/debug/lgm"),["30"],{stdio:"ignore"});
+    spawnSync("sleep",["0.1"]);
+    const result=spawnSync("bash",[join(linked,"scripts/rebuild-testing")],{env:f.env,encoding:"utf8",timeout:10000});
+    assert.equal(result.status,0,result.stderr);
+    assert.match(result.stderr,/but .* is running; not pruning/);
+    assert.equal(readFileSync(stale,"utf8"),"stale");
+  } finally {
+    if(running) running.kill();
+    unlinkSync(linked);
+    f.cleanup();
+  }
 });
 
 test("consecutive incremental rebuilds accept identical hard-linked outputs", () => {
@@ -197,7 +242,8 @@ test("an explicit host target overrides incompatible Cargo target configuration"
 
 test("SIGTERM after cleanup restores every previous binary", () => {
   const f=fixture(); try {
-    f.fakePruning(`
+    f.fakePruning();
+    f.fakeCargo(`
 if [ "$1" = clean ]; then rm -rf "$LGM_TEST_ROOT/target/debug"; fi
 if [ "$1" = build ]; then kill -TERM "$PPID"; exit 0; fi`);
     const before=binarySnapshot(f.root);
