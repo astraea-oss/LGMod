@@ -47,7 +47,7 @@ export function sessionView(session) {
 
 export function reportView(report) {
   if (report.crash) return {tone: "error", title: "Cyberpunk crashed", detail: report.crash.reason, next: "Settings from this session were not saved. Your previous settings are still available."};
-  const workerFailure = report.worker_attempts?.find(attempt => !["running", "expected_exit"].includes(attempt.state));
+  const workerFailure = report.worker_attempts?.find(attempt => !regularWorkerStates.includes(attempt.state));
   if (workerFailure) return {tone: "error", title: "Mod filesystem worker needs attention", detail: workerFailure.detail, next: "Review the logs in the session report. Close the game before recovering."};
   const failure = report.failures.failures[0];
   const failedFramework = report.frameworks.find(item => item.state === "failed");
@@ -81,6 +81,25 @@ export function reportContext(report, session) {
       ? "Recorded by an older version of LGMod."
       : historical ? "From your last session." : "Live session diagnostics.",
   };
+}
+
+const regularWorkerStates = ["running", "expected_exit"];
+
+export function sessionReportPresentation(report, session, { seenSavedAt } = {}) {
+  const summary = reportView(report);
+  const savedAt = session.reportSavedAt;
+  const seen = Number.isFinite(savedAt) && Number.isFinite(seenSavedAt) && seenSavedAt >= savedAt;
+  const problems = report.failures.failures.length
+    + report.frameworks.filter(item => ["failed", "loaded_with_errors"].includes(item.state)).length
+    + (report.worker_attempts ?? []).filter(attempt => !regularWorkerStates.includes(attempt.state)).length
+    + (report.crash || report.exit_status === "abnormal" ? 1 : 0);
+  const count = Math.max(1, problems);
+  const severity = summary.tone === "error" ? "Error" : "Warning";
+  const alert = ["error", "attention"].includes(summary.tone) ? {
+    tone: summary.tone, count, headline: summary.title, seen,
+    accessibleLabel: `Session diagnostics: ${severity}, ${count} ${count === 1 ? "problem" : "problems"}. ${summary.title}`,
+  } : null;
+  return {alert, summary};
 }
 
 export function gameStatus({ integrated, healthy, session, preparing, prepared, settingsBlocked, steamConfigured, diagnosticsFailed = false }) {

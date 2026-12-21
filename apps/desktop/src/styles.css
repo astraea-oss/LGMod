@@ -328,11 +328,17 @@ code, pre, .mono { font-family: var(--mono); }
 .note.attention strong { color: var(--amber); }
 .note.error { background: rgba(255, 122, 122, .08); }
 .note.error strong { color: var(--red); }
-.diagnostic-banner { display: flex; align-items: flex-start; gap: 12px; margin: 0 30px 16px; padding: 12px 14px; border: 1px solid rgba(255, 122, 122, .25); border-radius: 10px; background: rgba(255, 122, 122, .07); }
-.diagnostic-banner > .icon { flex: none; margin-top: 3px; color: var(--red); }
-.diagnostic-banner > div { flex: 1; min-width: 0; display: grid; gap: 4px; overflow-wrap: anywhere; }
-.diagnostic-banner strong { color: var(--red); }
-.diagnostic-banner small, .diagnostic-banner span { color: var(--muted); font-size: 12px; }
+.button.report-alert { position: relative; flex: none; border-color: transparent; color: var(--bg); }
+.button.report-alert.error { background: var(--red); }
+.button.report-alert.attention { background: var(--amber); }
+.button.report-alert.error:hover:not(:disabled) { border-color: transparent; background: #ff9595; }
+.button.report-alert.attention:hover:not(:disabled) { border-color: transparent; background: #f5d27f; }
+.button.report-alert.seen { background: none; }
+.button.report-alert.seen.error { border-color: rgba(255, 122, 122, .45); color: var(--red); }
+.button.report-alert.seen.attention { border-color: rgba(240, 198, 97, .45); color: var(--amber); }
+.button.report-alert.seen:hover:not(:disabled) { background: var(--panel-hover); }
+.button.report-alert .icon { width: 18px; height: 18px; }
+.report-alert-count { position: absolute; top: -5px; right: -5px; min-width: 17px; height: 17px; padding: 0 4px; border: 2px solid var(--bg); border-radius: 9px; background: var(--text); color: var(--bg); font-size: 10px; font-weight: 700; line-height: 13px; text-align: center; }
 .framework-list > div { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 12.5px; }
 .framework-list > div:last-child { border-bottom: 0; }
 .framework-list small { margin-left: auto; overflow: hidden; color: var(--dim); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { launchBlocker, preparationIssue, preparationValidity, sessionView, reportView, reportContext, gameStatus, overviewVisibility, sourceCandidates, sourceNeedsChoice } from "../src/presentation.mjs";
+import { sessionReportPresentation, launchBlocker, preparationIssue, preparationValidity, sessionView, reportView, reportContext, gameStatus, overviewVisibility, sourceCandidates, sourceNeedsChoice } from "../src/presentation.mjs";
 
 test("Steam build and folder changes explain re-preparation before launch",()=>{
   const reason=preparationIssue({generationId:'old-plan',state:'build_changed',gameBuildId:'20383525'},'20494547');
@@ -211,4 +211,56 @@ test("diagnostic failures remain visible without blocking a corrective relaunch"
   assert.deepEqual(gameStatus({...ready, session: {present: true, state: "mounted", launchState: "running"}}), {label: "Running · diagnostics failed", tone: "error"});
   assert.equal(gameStatus({...ready, session: {present: true, state: "recovery_required", launchState: ""}}).label, "Recovery needed");
   assert.equal(gameStatus({...ready, integrated: false}).tone, "idle");
+});
+
+const cleanReport = {session_id: "s1", summary: "Session completed", game_started: true, projection_visible: true, cleanup: "unmounted", exit_status: "clean", graceful_shutdown: true, frameworks: [{name: "CET", owner: "cet", state: "initialized", evidence: "Initialized"}], failures: {failures: [], dropped: 0}, worker_attempts: [], logs: []};
+const lastSession = {present: false, reportSavedAt: 1791976201, currentPolicyVersion: 5};
+const erofs = {path: "bin/x64/plugins/cyber_engine_tweaks/mods/a/db.sqlite3", operation: "create", errno: 30, rule: "undeclared", owner: "a", count: 1};
+
+test("the diagnostics alert appears only for error and attention reports", () => {
+  const present = (report) => sessionReportPresentation(report, lastSession, {seenSavedAt: null}).alert;
+  assert.equal(present(cleanReport), null);
+  assert.equal(present({...cleanReport, game_started: false}), null);
+  const attention = present({...cleanReport, frameworks: [{name: "TweakXL", state: "loaded_with_errors", evidence: "bad tweak"}]});
+  assert.equal(attention.tone, "attention");
+  assert.equal(attention.headline, "TweakXL loaded with errors");
+  const error = present({...cleanReport, failures: {failures: [erofs], dropped: 0}});
+  assert.equal(error.tone, "error");
+  assert.equal(error.headline, "A filesystem operation failed");
+});
+
+test("an opened report stays quiet until a newer report is saved", () => {
+  const report = {...cleanReport, failures: {failures: [erofs], dropped: 0}};
+  const seen = (seenSavedAt) => sessionReportPresentation(report, lastSession, {seenSavedAt}).alert.seen;
+  assert.equal(seen(null), false);
+  assert.equal(seen(lastSession.reportSavedAt - 60), false);
+  assert.equal(seen(lastSession.reportSavedAt), true);
+  assert.equal(seen(lastSession.reportSavedAt + 60), true);
+  assert.equal(sessionReportPresentation(report, {present: false}, {seenSavedAt: 1791976201}).alert.seen, false);
+});
+
+test("the alert counts distinct problems, not occurrences, and is never zero", () => {
+  const count = (report) => sessionReportPresentation(report, lastSession, {seenSavedAt: null}).alert.count;
+  const attempt = (state, id) => ({state, detail: state, record: {intent: {role: "gameplay", attempt_id: id}, worker: {pid: 10}, supervisor: {pid: 9}, shutdown_reason: null, progress: null}});
+  const mixed = {...cleanReport,
+    failures: {failures: [{...erofs, count: 7}, {...erofs, path: "archive/pc/mod/a.archive", operation: "write"}], dropped: 0},
+    frameworks: [{name: "CET", state: "initialized", evidence: ""}, {name: "TweakXL", state: "loaded_with_errors", evidence: "bad"}, {name: "AppearanceRuntimePlugin", state: "failed", evidence: "missing"}, {name: "RED4ext", state: "unknown", evidence: ""}],
+    worker_attempts: [attempt("expected_exit", "a"), attempt("unexpected_exit", "b"), attempt("running", "c")],
+  };
+  assert.equal(count(mixed), 5);
+  assert.equal(count({...mixed, crash: {reason: "Access violation"}}), 6);
+  assert.equal(count({...mixed, exit_status: "abnormal"}), 6);
+  assert.equal(count({...cleanReport, frameworks: [{name: "TweakXL", state: "loaded_with_errors", evidence: "bad"}]}), 1);
+  assert.equal(count({...cleanReport, failures: {failures: [], dropped: 3}}), 1);
+  assert.equal(count({...cleanReport, cleanup: "recovery_required"}), 1);
+});
+
+test("the alert's accessible name carries severity and problem count", () => {
+  const error = sessionReportPresentation({...cleanReport, failures: {failures: [erofs, {...erofs, path: "b"}], dropped: 0}}, lastSession, {seenSavedAt: null}).alert;
+  assert.match(error.accessibleLabel, /error/i);
+  assert.match(error.accessibleLabel, /2 problems/);
+  assert(error.accessibleLabel.includes(error.headline));
+  const warning = sessionReportPresentation({...cleanReport, frameworks: [{name: "TweakXL", state: "loaded_with_errors", evidence: "bad"}]}, lastSession, {seenSavedAt: null}).alert;
+  assert.match(warning.accessibleLabel, /warning/i);
+  assert.match(warning.accessibleLabel, /1 problem\b/);
 });

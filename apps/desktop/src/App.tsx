@@ -5,7 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { launchBlocker as explainLaunchBlocker, preparationIssue, preparationValidity, sessionView, reportView, reportContext, gameStatus, overviewVisibility, sourceCandidates, sourceNeedsChoice } from "./presentation.mjs";
+import { launchBlocker as explainLaunchBlocker, preparationIssue, preparationValidity, sessionView, sessionReportPresentation, reportContext, gameStatus, overviewVisibility, sourceCandidates, sourceNeedsChoice } from "./presentation.mjs";
 import { modColumns, normaliseModColumns, sortMods, type ColumnId } from "./mod-columns.mjs";
 import { previewBatch, importBatch, type BatchEntry } from "./batch-import.mjs";
 import { MinecraftLibrary } from "./MinecraftLibrary";
@@ -136,6 +136,11 @@ const emptyPreparation: PreparationSummary = {
 };
 
 const pendingOperationKey = "lgmod.pendingOperation";
+const reportSeenKey = "lgmod.sessionReportSeen.v1";
+const readReportSeen = () => {
+  try { const value = JSON.parse(localStorage.getItem(reportSeenKey) || "null"); return Number.isFinite(value) ? value as number : null; }
+  catch { return null; }
+};
 
 type ModSummary = {
   id: string;
@@ -426,6 +431,15 @@ function App() {
   const playMenuAnchor = useRef<HTMLDivElement>(null), moreMenuAnchor = useRef<HTMLButtonElement>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
   const [reportOpen, setReportOpen] = useState(false);
+  const [reportSeenAt, setReportSeenAt] = useState<number | null>(readReportSeen);
+  const openedReportSavedAt = reportOpen ? session.reportSavedAt : undefined;
+  useEffect(() => {
+    if (!Number.isFinite(openedReportSavedAt)) return;
+    const savedAt = openedReportSavedAt as number;
+    setReportSeenAt(current => current !== null && current >= savedAt ? current : savedAt);
+    try { localStorage.setItem(reportSeenKey, JSON.stringify(savedAt)); }
+    catch { /* Seen state stays in memory when webview storage is unavailable. */ }
+  }, [openedReportSavedAt]);
   const [section, setSection] = useState<"library" | "settings">("library");
   useEffect(() => { setModMenu(null); setDeleteTarget(null); }, [actionGameId, section, tab]);
   const [preferences, setPreferences] = useState<DesktopPreferences | null>(null);
@@ -659,7 +673,8 @@ function App() {
   const preparationReason = preparationIssue(preparation, games.find(item => item.gameId === integrationGameId)?.buildId);
   const launchBlocker = explainLaunchBlocker({ healthy, busy: busyAction !== null, prepared: preparation.prepared, settingsBlocked, steamConfigured, preparationReason });
   const sessionDisplay = sessionView(session);
-  const reportDisplay = sessionReport ? reportView(sessionReport) : null;
+  const reportPresentation = sessionReport ? sessionReportPresentation(sessionReport, session, {seenSavedAt: reportSeenAt}) : null;
+  const reportDisplay = reportPresentation?.summary ?? null, reportAlert = reportPresentation?.alert ?? null;
   const reportInfo = sessionReport ? reportContext(sessionReport, session) : null;
   const game = games.find((item) => item.gameId === selectedGameId) ?? games.find((item) => item.gameId === integrationGameId) ?? games[0];
   const minecraftSelected = selectedGameId === "family:minecraft";
@@ -1493,15 +1508,11 @@ function App() {
           {(preparing || (!preparation.prepared && !session.present)) && <button className="button large attention" onClick={() => void prepareMods()} disabled={!healthy || mods.length === 0 || busyAction !== null}>{preparing ? `Preparing · ${operationPercent}%` : "Prepare"}</button>}
           {!compact && <button className="button large" onClick={() => void chooseArchive()} disabled={!healthy || inspecting || busyAction !== null || session.present}><PlusIcon />{inspecting ? "Inspecting…" : "Add mod"}</button>}
           {moreMenu()}
+          {reportAlert && <button className={`button large icon report-alert ${reportAlert.tone} ${reportAlert.seen ? "seen" : ""}`} data-tooltip={reportAlert.headline} aria-label={reportAlert.accessibleLabel} onClick={() => setReportOpen(true)}><WarnIcon /><span className="report-alert-count" aria-hidden="true">{reportAlert.count}</span></button>}
         </> : <span className="muted">LGMod doesn’t support this game yet.</span>}
         <dl className="game-meta"><div><dt>Runtime</dt><dd>{game.runtime || "Not detected"}</dd></div><div><dt>Build</dt><dd>{game.buildId || "—"}</dd></div>{integrated && <div><dt>Plan</dt><dd>{planSummary}</dd></div>}</dl>
       </div>
       {integrated && !session.present && launchBlocker && busyAction === null && <p className="blocker" role="status"><WarnIcon />{launchBlocker}</p>}
-      {integrated && reportDisplay?.tone === "error" && <section className="diagnostic-banner" role="status" aria-label={`${session.present ? "Current" : "Last"} session diagnostics`}>
-        <WarnIcon />
-        <div><small>{reportInfo?.label} · diagnostics need attention</small><small>{reportInfo?.savedAt}</small><strong>{reportDisplay.title}</strong><span>{reportDisplay.detail}</span><span>{reportInfo?.note}</span><span>{reportDisplay.next}</span></div>
-        <button className="button small" onClick={() => setReportOpen(true)}>View report</button>
-      </section>}
       {integrated && session.present && session.state === "preparing" && <section className="card" role="status" aria-live="polite" aria-label="Mod filesystem startup">
         <div className="card-head"><span className="spinner" /><strong>{session.startupProgress?.phase === "verifying" ? "Verifying mod files" : session.startupProgress?.phase === "indexing" ? "Indexing the game view" : session.startupProgress?.phase === "mounting" ? "Mounting the mod filesystem" : "Preparing mod filesystem"}</strong></div>
         {session.startupProgress?.phase === "verifying" && <><p className="muted">{formatBytes(session.startupProgress.completed)} / {formatBytes(session.startupProgress.total)} · Mod Files</p><progress max={Math.max(1, session.startupProgress.total)} value={session.startupProgress.completed} /></>}
