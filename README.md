@@ -22,6 +22,13 @@ all helpers together; it does not restart the app, daemon or game. Reopen LGMod
 after rebuilding. An incompatible running daemon still requires an idle service
 restart; never stop it during a game session or operation.
 
+Cargo never deletes stale build artifacts. When `target/` exceeds
+`LGMOD_TARGET_MAX_GB` (default 40; `0` disables), the rebuild command clears the
+dev build cache before building. Previous testing binaries are restored if the
+rebuild fails; successful builds always replace them. Cleanup skips anything
+running from `target/debug`. Mod data, archives and projections live in
+`~/.local/share/lgmod` and are never touched.
+
 For coding with live frontend reload and Rust watchers, use
 `./scripts/dev-desktop` explicitly. That development mode intentionally builds
 and starts Vite; it is no longer used by the desktop launcher.

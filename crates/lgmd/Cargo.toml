@@ -15,7 +15,7 @@ lgm-core = { version = "0.1.0", path = "../lgm-core" }
 lgm-proto = { version = "0.1.0", path = "../lgm-proto" }
 lgmfs = { version = "0.1.0", path = "../lgmfs" }
 prost.workspace = true
-rusqlite = { version = "0.32", features = ["bundled", "backup", "functions"] }
+rusqlite = { workspace = true, features = ["backup", "functions"] }
 sha2 = "0.10"
 md-5 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

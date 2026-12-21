@@ -18,6 +18,10 @@ allow = ["ISC"]
 [[licenses.exceptions]]
 name = "untrusted"
 allow = ["ISC"]
+# Portal file dialogs (rfd via ashpd) load libwayland through dlib/libloading.
+[[licenses.exceptions]]
+name = "libloading"
+allow = ["ISC"]
 [[licenses.exceptions]]
 name = "webpki-roots"
 allow = ["CDLA-Permissive-2.0"]

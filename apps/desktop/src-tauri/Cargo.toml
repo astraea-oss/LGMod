@@ -23,6 +23,8 @@ lgm-proto = { version = "0.1.0", path = "../../../crates/lgm-proto" }
 serde.workspace = true
 serde_json = "1.0"
 tauri = { version = "2", features = [] }
-tauri-plugin-dialog = "2"
+# Portal backend: the default gtk3 backend runs a second GTK main loop on its
+# own thread next to tao's, which is unsound and left stray X11 windows mapped.
+tauri-plugin-dialog = { version = "2", default-features = false, features = ["xdg-portal"] }
 tokio.workspace = true
 tonic.workspace = true

@@ -24,13 +24,15 @@ Use `LGM_NATIVE_WAYLAND=1` to opt into native Wayland; an explicit
 remain disabled; packaging does not add a title bar.
 
 Debian/Ubuntu: install the downloaded `.deb` with your package manager. It declares
-the GTK/WebKit, libarchive and FUSE runtime dependencies. This is not installed
-automatically by the build process.
+the GTK/WebKit, libarchive, FUSE and Zenity runtime dependencies. Zenity is required
+for portal confirmation dialogs. These dependencies are not installed automatically
+by the build process.
 
 Other compatible Linux distributions: extract the `.tar.gz`, review its checksums
 and run `./install-local` in that extracted folder. This is an explicit local
 installation into your XDG data directory and adds a launcher entry. On Arch,
-install `gtk3`, `webkit2gtk-4.1`, `libarchive` and `fuse3` through your package manager.
+install `gtk3`, `webkit2gtk-4.1`, `libarchive`, `fuse3` and `zenity` through your
+package manager.
 The installer does not import mods, launch Steam, alter Steam launch options,
 replace saved state, or stop existing processes.
 
@@ -44,7 +46,7 @@ never delete `~/.local/share/lgmod` without an explicit separate decision.
 
 ## Building and verifying
 
-Use Rust 1.88 or newer, Node 22 or newer, `protoc`, `pkg-config`, a C/C++ compiler,
+Use Rust 1.90 or newer, Node 22 or newer, `protoc`, `pkg-config`, a C/C++ compiler,
 GTK3/WebKitGTK 4.1 and libarchive development headers. Debian/Ubuntu build packages:
 `libwebkit2gtk-4.1-dev libgtk-3-dev libarchive-dev libayatana-appindicator3-dev
 librsvg2-dev patchelf build-essential pkg-config protobuf-compiler fuse3`.
