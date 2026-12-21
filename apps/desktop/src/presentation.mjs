@@ -141,7 +141,37 @@ export function sessionReportPresentation(report, session, { seenSavedAt } = {})
     redmod,
     workers: (report.worker_attempts ?? []).map(workerView),
     logs: {items: [...logs].sort((a, b) => logRank(a) - logRank(b)), emptyCount: logs.filter(log => log.empty).length},
+    frameworks: frameworkGroups(report.frameworks),
+    failures: failureList(report.failures),
   };
+}
+
+// #7: frameworks and failed filesystem operations.
+const frameworkDisplay = {
+  failed: {label: "failed", tone: "error"},
+  loaded_with_errors: {label: "loaded with errors", tone: "attention"},
+  unknown: {label: "not confirmed", tone: "pending"},
+};
+function frameworkGroups(frameworks) {
+  const items = frameworks.map(({name, state, evidence}) => ({name, evidence, ...(frameworkDisplay[state] ?? {label: state, tone: "ready"})}));
+  return {problems: items.filter(item => item.tone !== "ready"), healthy: items.filter(item => item.tone === "ready")};
+}
+const errnoNames = {
+  1: ["not permitted", "EPERM"], 2: ["not found", "ENOENT"], 5: ["I/O error", "EIO"], 13: ["permission denied", "EACCES"],
+  16: ["busy", "EBUSY"], 17: ["already exists", "EEXIST"], 18: ["cross-device link", "EXDEV"], 20: ["not a folder", "ENOTDIR"],
+  21: ["is a folder", "EISDIR"], 28: ["no space left", "ENOSPC"], 30: ["read-only", "EROFS"], 36: ["name too long", "ENAMETOOLONG"],
+  39: ["folder not empty", "ENOTEMPTY"],
+};
+const errnoLabel = (errno) => errnoNames[errno] ? `${errnoNames[errno][0]} (${errnoNames[errno][1]})` : `errno ${errno}`;
+function failureList({failures, dropped}) {
+  const items = failures.map(({path, operation, errno, rule, count}) => {
+    const slash = path.lastIndexOf("/");
+    return {
+      key: `${path}:${operation}:${errno}`, name: path.slice(slash + 1), folder: slash < 0 ? "" : path.slice(0, slash), operation,
+      errnoLabel: errnoLabel(errno), ruleLabel: rule === "undeclared" ? "no write rule for this path" : rule, count: count > 1 ? count : null,
+    };
+  });
+  return {items, dropped};
 }
 
 export function gameStatus({ integrated, healthy, session, preparing, prepared, settingsBlocked, steamConfigured, diagnosticsFailed = false }) {

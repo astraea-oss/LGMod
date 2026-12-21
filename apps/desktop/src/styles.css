@@ -347,7 +347,19 @@ code, pre, .mono { font-family: var(--mono); }
 .report-alert-count { position: absolute; top: -5px; right: -5px; min-width: 17px; height: 17px; padding: 0 4px; border: 2px solid var(--bg); border-radius: 9px; background: var(--text); color: var(--bg); font-size: 10px; font-weight: 700; line-height: 13px; text-align: center; }
 .framework-list > div { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 12.5px; }
 .framework-list > div:last-child { border-bottom: 0; }
-.framework-list small { margin-left: auto; overflow: hidden; color: var(--dim); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
+.framework-list small { margin-left: auto; color: var(--dim); font-size: 11.5px; white-space: nowrap; }
+.framework-list > div, .framework-healthy > div { flex-wrap: wrap; }
+.framework-list p { flex-basis: 100%; margin: 2px 0 0 18px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.framework-healthy > summary { display: flex; align-items: center; gap: 10px; padding: 7px 0; color: var(--muted); font-size: 12.5px; cursor: pointer; }
+.framework-healthy > div { display: flex; align-items: center; gap: 10px; padding: 5px 0 5px 18px; border-top: 1px solid var(--line); font-size: 12.5px; }
+.failure-list { margin: 0; padding: 0; list-style: none; }
+.failure-list li { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+.failure-list li:last-child { border-bottom: 0; }
+.failure-list strong, .failure-list small { overflow-wrap: anywhere; }
+.failure-list small { color: var(--dim); font-size: 11.5px; }
+.failure-list span { color: var(--muted); font-size: 12px; }
+.failure-list b { color: var(--text); font-weight: 600; }
+.framework-list .tone-dot.pending { background: var(--dim); animation: none; }
 
 .modal-backdrop { position: fixed; z-index: 40; inset: 0; display: grid; place-items: center; background: rgba(2, 4, 3, .72); backdrop-filter: blur(3px); }
 .batch-entries { min-height: 0; overflow: auto; }
@@ -389,7 +401,7 @@ code, pre, .mono { font-family: var(--mono); }
 .mod-row .mono, .conflict-badge, .mod-state, .conflict-row strong,
 .conflict-row small, .plan-bar .mono, .drawer-foot .mono, .drawer pre,
 .label, .field > span, .facts span, .source, .file-map > div,
-.framework-list small, .dialog .drawer-head small { font-size: 12px; }
+.framework-list small, .failure-list small, .dialog .drawer-head small { font-size: 12px; }
 
 @media (max-width: 1180px) {
   .game-meta { display: none; }
