@@ -57,7 +57,7 @@ if ! flock -n 8; then echo "Another LGMod package or testing rebuild holds the p
 # directory. Skipped while anything still runs from target/debug.
 prune=0
 max_gb="${LGMOD_TARGET_MAX_GB:-40}"
-if [[ "$max_gb" =~ ^[0-9]+$ && "$max_gb" -gt 0 && -d "$repo_root/target/debug" ]]; then
+if [[ "$max_gb" =~ ^[0-9]+$ && "$max_gb" -gt 0 && ( -d "$repo_root/target/debug" || -d "$repo_root/target/$build_target/debug" ) ]]; then
   used_gb="$(( $(du -sk "$repo_root/target" | cut -f 1) / 1024 / 1024 ))"
   if (( used_gb >= max_gb )); then
     in_use=""
@@ -112,6 +112,9 @@ for binary in "${testing_binaries[@]}"; do
 done
 mkdir -p "$repo_root/target/debug"
 for binary in "${testing_binaries[@]}"; do
+  if [[ "$built_debug/$binary" -ef "$repo_root/target/debug/$binary" ]]; then
+    continue
+  fi
   mv -f "$built_debug/$binary" "$repo_root/target/debug/$binary"
 done
 for binary in "${testing_binaries[@]}"; do

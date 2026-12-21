@@ -30,7 +30,13 @@ if [ "$1" = build ]; then
     chmod +x "$LGM_TEST_ROOT/target/$LGM_TEST_BUILD_TARGET/debug/$binary"
   done
 fi`);
-  return {root, env, buildTarget, executable, fakeNpm, fakeBuild, run:(script, args=[])=>spawnSync("bash",[join(root,"scripts",script),...args],{env,encoding:"utf8",timeout:10000}), cleanup:()=>rmSync(root,{recursive:true,force:true})};
+  const fakePruning=cargoBody=>{
+    env.LGMOD_TARGET_MAX_GB="1";
+    executable(join(root,"commands","du"), 'printf "1048576\\n"');
+    fakeNpm();
+    executable(join(root,"commands","cargo"), `printf 'cargo %s\\n' "$*" >> "$LGM_TEST_BUILD_LOG"\n${cargoBody}`);
+  };
+  return {root, env, buildTarget, executable, fakeNpm, fakeBuild, fakePruning, run:(script, args=[])=>spawnSync("bash",[join(root,"scripts",script),...args],{env,encoding:"utf8",timeout:10000}), cleanup:()=>rmSync(root,{recursive:true,force:true})};
 }
 
 test("normal launch runs the existing binary, passes arguments and invokes no build tools", () => {
@@ -79,10 +85,7 @@ test("explicit rebuild builds frontend and all helpers with embedded assets, wit
 
 test("a failed pruned rebuild restores binaries and cleans both dev caches", () => {
   const f=fixture(); try {
-    f.env.LGMOD_TARGET_MAX_GB="1";
-    f.executable(join(f.root,"commands","du"), 'printf "1048576\\n"');
-    f.fakeNpm();
-    f.executable(join(f.root,"commands","cargo"), `printf 'cargo %s\\n' "$*" >> "$LGM_TEST_BUILD_LOG"
+    f.fakePruning(`
 if [ "$1" = clean ]; then rm -rf "$LGM_TEST_ROOT/target/debug"; fi
 if [ "$1" = build ]; then
   mkdir -p "$LGM_TEST_ROOT/target/$LGM_TEST_BUILD_TARGET/debug/deps"
@@ -143,6 +146,42 @@ exec /bin/mv "$@"`);
   } finally {f.cleanup();}
 });
 
+test("a host-only dev cache is pruned without an unqualified debug directory", () => {
+  const f=fixture(); try {
+    f.fakePruning("");
+    f.fakeBuild();
+    rmSync(join(f.root,"target/debug"),{recursive:true,force:true});
+    mkdirSync(join(f.root,"target",f.buildTarget,"debug"),{recursive:true});
+    const stale=join(f.root,"target",f.buildTarget,"debug/stale-artifact");
+    writeFileSync(stale,"stale");
+    const result=f.run("rebuild-testing");
+    assert.equal(result.status,0,result.stderr);
+    assert.equal(existsSync(stale),false);
+    for(const binary of testingBinaries) assert.equal(readFileSync(join(f.root,"target/debug",binary),"utf8"),`new ${binary}\n`);
+  } finally {f.cleanup();}
+});
+
+test("consecutive incremental rebuilds accept identical hard-linked outputs", () => {
+  const f=fixture(); try {
+    f.fakeNpm();
+    f.fakeBuild();
+    const first=f.run("rebuild-testing");
+    assert.equal(first.status,0,first.stderr);
+    const before=binarySnapshot(f.root);
+    f.executable(join(f.root,"commands","cargo"), `printf 'cargo %s\\n' "$*" >> "$LGM_TEST_BUILD_LOG"
+if [ "$1" = build ]; then
+  mkdir -p "$LGM_TEST_ROOT/target/$LGM_TEST_BUILD_TARGET/debug"
+  for binary in ${testingBinaries.join(" ")}; do
+    ln "$LGM_TEST_ROOT/target/debug/$binary" "$LGM_TEST_ROOT/target/$LGM_TEST_BUILD_TARGET/debug/$binary"
+  done
+fi`);
+    const second=f.run("rebuild-testing");
+    assert.equal(second.status,0,second.stderr);
+    assertBinarySnapshot(f.root,before);
+    assert.doesNotMatch(second.stderr,/restored the previous testing binaries/);
+  } finally {f.cleanup();}
+});
+
 test("an explicit host target overrides incompatible Cargo target configuration", () => {
   const f=fixture(); try {
     f.env.CARGO_BUILD_TARGET="not-the-host-target";
@@ -158,10 +197,7 @@ test("an explicit host target overrides incompatible Cargo target configuration"
 
 test("SIGTERM after cleanup restores every previous binary", () => {
   const f=fixture(); try {
-    f.env.LGMOD_TARGET_MAX_GB="1";
-    f.executable(join(f.root,"commands","du"), 'printf "1048576\\n"');
-    f.fakeNpm();
-    f.executable(join(f.root,"commands","cargo"), `printf 'cargo %s\\n' "$*" >> "$LGM_TEST_BUILD_LOG"
+    f.fakePruning(`
 if [ "$1" = clean ]; then rm -rf "$LGM_TEST_ROOT/target/debug"; fi
 if [ "$1" = build ]; then kill -TERM "$PPID"; exit 0; fi`);
     const before=binarySnapshot(f.root);
