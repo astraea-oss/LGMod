@@ -1,6 +1,6 @@
 type View = { tone: string; title: string; detail: string; next: string };
 export function overviewVisibility(state: {sessionPresent: boolean; importing: boolean; hasLaunchOptions: boolean; settingsCount: number; hasReport: boolean}): {session: boolean; import: boolean; plan: boolean; steam: boolean; settings: boolean; report: boolean};
-export function reportContext(report: {policy_version?: number}, session: {present: boolean; reportSavedAt?: number; currentPolicyVersion?: number}): {label: string; savedAt: string; policyLabel: string; note: string};
+export function reportContext(report: {policy_version?: number}, session: {present: boolean; reportSavedAt?: number; currentPolicyVersion?: number}): {label: string; savedAt: string; policyLabel: string; policyMismatch: string | null; note: string};
 export function preparationIssue(preparation: {generationId: string; state: string; gameBuildId: string}, currentBuildId?: string): string;
 export function preparationValidity(preparation: {prepared: boolean; generationId: string; state: string; gameBuildId: string}, currentBuildId?: string): {prepared: boolean; state: string};
 export function launchBlocker(state: {healthy: boolean; busy: boolean; prepared: boolean; settingsBlocked: boolean; steamConfigured: boolean; preparationReason?: string}): string;

@@ -59,16 +59,16 @@ const frameworksWithTone = (frameworks, tone) => frameworks.filter(item => frame
 
 // Every problem the report holds, in summary precedence order. The summary and the alert both read this list.
 function reportProblems(report) {
-  const problem = (kind, tone, title, detail, next) => ({kind, tone, view: {tone, title, detail, next}});
+  const problem = (tone, title, detail, next) => ({tone, title, detail, next});
   const problems = [];
-  if (report.crash) problems.push(problem("crash", "error", "Cyberpunk crashed", report.crash.reason, "Settings from this session were not saved. Your previous settings are still available."));
-  for (const attempt of (report.worker_attempts ?? []).filter(attempt => !isRegularWorker(attempt))) problems.push(problem("worker", "error", "Mod filesystem worker needs attention", attempt.detail, "Review the logs in the session report. Close the game before recovering."));
-  for (const failure of report.failures.failures) problems.push(problem("failure", "error", "A filesystem operation failed", `${failure.operation}: ${failure.path} (errno ${failure.errno})`, "Check permissions for this path, or save the report to share it."));
-  if (report.failures.dropped > 0) problems.push(problem("dropped", "error", "Diagnostics are incomplete", report.summary, "Some failure events exceeded the capture limit. Save the report before retrying."));
-  for (const item of frameworksWithTone(report.frameworks, "error")) problems.push(problem("framework_error", "error", `${item.name} reported a failure`, item.evidence, "Review its logs, version and dependencies; other frameworks may still have loaded."));
-  if (report.cleanup === "recovery_required") problems.push(problem("recovery", "error", "Session needs recovery", report.summary, "Close the game and use Recover session. Previous captured files are retained."));
-  if (!report.crash && report.exit_status === "abnormal") problems.push(problem("abnormal_exit", "error", "Game exited abnormally", report.summary, "Settings from this session were not saved. Review the session report before retrying."));
-  for (const item of frameworksWithTone(report.frameworks, "attention")) problems.push(problem("framework_warning", "attention", `${item.name} loaded with errors`, item.evidence, "Tweak processing completed. Review the affected mod tweaks in its logs."));
+  if (report.crash) problems.push(problem("error", "Cyberpunk crashed", report.crash.reason, "Settings from this session were not saved. Your previous settings are still available."));
+  for (const attempt of (report.worker_attempts ?? []).filter(attempt => !isRegularWorker(attempt))) problems.push(problem("error", "Mod filesystem worker needs attention", attempt.detail, "Review the logs in the session report. Close the game before recovering."));
+  for (const failure of report.failures.failures) problems.push(problem("error", "A filesystem operation failed", `${failure.operation}: ${failure.path} (errno ${failure.errno})`, "Check permissions for this path, or save the report to share it."));
+  if (report.failures.dropped > 0) problems.push(problem("error", "Diagnostics are incomplete", report.summary, "Some failure events exceeded the capture limit. Save the report before retrying."));
+  for (const item of frameworksWithTone(report.frameworks, "error")) problems.push(problem("error", `${item.name} reported a failure`, item.evidence, "Review its logs, version and dependencies; other frameworks may still have loaded."));
+  if (report.cleanup === "recovery_required") problems.push(problem("error", "Session needs recovery", report.summary, "Close the game and use Recover session. Previous captured files are retained."));
+  if (!report.crash && report.exit_status === "abnormal") problems.push(problem("error", "Game exited abnormally", report.summary, "Settings from this session were not saved. Review the session report before retrying."));
+  for (const item of frameworksWithTone(report.frameworks, "attention")) problems.push(problem("attention", `${item.name} loaded with errors`, item.evidence, "Tweak processing completed. Review the affected mod tweaks in its logs."));
   return problems;
 }
 
@@ -76,7 +76,7 @@ function reportProblems(report) {
 function summarize(report, problems) {
   const [top] = problems;
   const exitUnconfirmed = report.exit_status === "unknown" && !report.graceful_shutdown && !report.redmod?.deployment_only;
-  if (top) return exitUnconfirmed ? {...top.view, next: `${top.view.next} The game also didn't confirm a clean exit, so settings from this session were not saved.`} : top.view;
+  if (top) return exitUnconfirmed ? {...top, next: `${top.next} The game also didn't confirm a clean exit, so settings from this session were not saved.`} : top;
   if (report.redmod?.deployment_only && report.redmod.phase === "gameplay" && report.cleanup === "unmounted") return { tone: "ready", title: "REDmod deployment verified", detail: "REDmod was deployed without launching the game.", next: "" };
   if (exitUnconfirmed) return {tone: "pending", title: "Game exit status unconfirmed", detail: report.summary, next: "Settings from this session were not saved because the game didn't confirm a clean exit."};
   if (!report.game_started || !report.projection_visible || frameworksWithTone(report.frameworks, "pending").length) return { tone: "pending", title: "Not fully confirmed", detail: report.summary, next: "Some startup checks couldn't be confirmed. Check the session report if mods didn't load." };
@@ -92,6 +92,7 @@ const policyVersion = (value) => Number.isInteger(value) && value > 0 ? value : 
 export function reportContext(report, session) {
   const historical = !session.present;
   const policy = policyVersion(report.policy_version), current = policyVersion(session.currentPolicyVersion);
+  const policyLabel = `Report policy ${policy ?? "unknown"} · current build policy ${current ?? "unknown"}`;
   const timestamp = session.reportSavedAt;
   const date = Number.isFinite(timestamp) && timestamp > 0 ? new Date(timestamp * 1000) : null;
   const savedAt = date && Number.isFinite(date.getTime())
@@ -100,7 +101,9 @@ export function reportContext(report, session) {
   return {
     label: historical ? "Last session" : "Current session",
     savedAt,
-    policyLabel: `Report policy ${policy ?? "unknown"} · current build policy ${current ?? "unknown"}`,
+    policyLabel,
+    // Hidden only when both versions are known and equal.
+    policyMismatch: policy !== null && policy === current ? null : policyLabel,
     note: historical && policy && current && policy < current
       ? "Recorded by an older version of LGMod."
       : historical ? "From your last session." : "Live session diagnostics.",
@@ -139,7 +142,7 @@ const logRank = (log) => log.hasErrors ? 0 : log.empty ? 2 : 1;
 function sessionAlert(problems, seen) {
   if (!problems.length) return null;
   // Errors precede warnings in the list, so the first problem sets the tone and headline.
-  const {tone, view: {title: headline}} = problems[0], count = problems.length;
+  const {tone, title: headline} = problems[0], count = problems.length;
   return {
     tone, count, headline, seen,
     accessibleLabel: `Session diagnostics: ${tone === "error" ? "Error" : "Warning"}, ${count} ${count === 1 ? "problem" : "problems"}. ${headline}`,
@@ -173,9 +176,7 @@ export function sessionReportPresentation(report, session, { seenSavedAt = null,
   const savedAt = session.reportSavedAt;
   const saved = Number.isFinite(savedAt) && savedAt > 0;
   const seen = saved ? Number.isFinite(seenSavedAt) && seenSavedAt >= savedAt : Boolean(report.session_id) && seenSessionId === report.session_id;
-  const {label, savedAt: savedLabel, policyLabel, note} = reportContext(report, session);
-  const policy = policyVersion(report.policy_version);
-  const policyMismatch = policy !== null && policy === policyVersion(session.currentPolicyVersion) ? null : policyLabel;
+  const {label, savedAt: savedLabel, policyMismatch, note} = reportContext(report, session);
   const logs = (report.logs ?? []).map(logView);
   return {
     alert: sessionAlert(problems, seen),
