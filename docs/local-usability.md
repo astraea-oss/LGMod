@@ -200,9 +200,10 @@ bounded to 64 KiB; binary data and deletion markers are not previewable. A seale
 manifest is provenance, not a new verification of every backing file's bytes.
 
 Historical diagnostic summaries and the report drawer display the retained
-report's saved-file timestamp (not a claimed game-start time), recorded policy
-version and current build policy version. Missing timestamps/versions are shown
-as unavailable/unknown. An older-policy report stays visibly historical and is
+report's saved-file timestamp (not a claimed game-start time). The drawer shows
+the recorded policy version and current build policy version only when they
+differ or either is unknown; when both are known and equal the line is hidden.
+Missing timestamps/versions are shown as unavailable/unknown. An older-policy report stays visibly historical and is
 never relabelled successful merely because the current policy is newer.
 
 The reviewed gameplay policy 4 → 5 transition changes disposable runtime-output

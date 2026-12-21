@@ -54,7 +54,7 @@ const frameworkStates = {
   loaded_with_errors: {label: "loaded with errors", tone: "attention"},
   unknown: {label: "not confirmed", tone: "pending"},
 };
-const frameworkDisplay = (state) => frameworkStates[state] ?? frameworkStates.unknown;
+const frameworkDisplay = (state) => Object.hasOwn(frameworkStates, state) ? frameworkStates[state] : frameworkStates.unknown;
 const frameworksWithTone = (frameworks, tone) => frameworks.filter(item => frameworkDisplay(item.state).tone === tone);
 
 // Every problem the report holds, in summary precedence order. The summary and the alert both read this list.
@@ -72,13 +72,13 @@ function reportProblems(report) {
   return problems;
 }
 
+// The most severe problem always leads, so the summary and the alert agree. Pending and ready summaries need no problems.
 function summarize(report, problems) {
   const [top] = problems;
-  if (top && !["abnormal_exit", "framework_warning"].includes(top.kind)) return top.view;
+  const exitUnconfirmed = report.exit_status === "unknown" && !report.graceful_shutdown && !report.redmod?.deployment_only;
+  if (top) return exitUnconfirmed ? {...top.view, next: `${top.view.next} The game also didn't confirm a clean exit, so settings from this session were not saved.`} : top.view;
   if (report.redmod?.deployment_only && report.redmod.phase === "gameplay" && report.cleanup === "unmounted") return { tone: "ready", title: "REDmod deployment verified", detail: "REDmod was deployed without launching the game.", next: "" };
-  if (top?.kind === "abnormal_exit") return top.view;
-  if (report.exit_status === "unknown" && !report.graceful_shutdown) return {tone: "pending", title: "Game exit status unconfirmed", detail: report.summary, next: "Settings from this session were not saved because the game didn't confirm a clean exit."};
-  if (top) return top.view;
+  if (exitUnconfirmed) return {tone: "pending", title: "Game exit status unconfirmed", detail: report.summary, next: "Settings from this session were not saved because the game didn't confirm a clean exit."};
   if (!report.game_started || !report.projection_visible || frameworksWithTone(report.frameworks, "pending").length) return { tone: "pending", title: "Not fully confirmed", detail: report.summary, next: "Some startup checks couldn't be confirmed. Check the session report if mods didn't load." };
   return { tone: "ready", title: report.cleanup === "unmounted" ? "Session completed and cleaned up" : "Startup checks passed", detail: report.summary, next: "" };
 }
@@ -174,7 +174,8 @@ export function sessionReportPresentation(report, session, { seenSavedAt = null,
   const saved = Number.isFinite(savedAt) && savedAt > 0;
   const seen = saved ? Number.isFinite(seenSavedAt) && seenSavedAt >= savedAt : Boolean(report.session_id) && seenSessionId === report.session_id;
   const {label, savedAt: savedLabel, policyLabel, note} = reportContext(report, session);
-  const policyMismatch = policyVersion(report.policy_version) === policyVersion(session.currentPolicyVersion) ? null : policyLabel;
+  const policy = policyVersion(report.policy_version);
+  const policyMismatch = policy !== null && policy === policyVersion(session.currentPolicyVersion) ? null : policyLabel;
   const logs = (report.logs ?? []).map(logView);
   return {
     alert: sessionAlert(problems, seen),

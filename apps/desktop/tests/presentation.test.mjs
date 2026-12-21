@@ -28,7 +28,7 @@ test("completed tweak processing with mod errors is a warning, with crash and ex
   assert.match(view.next, /processing completed/i);
   assert.equal(reportView({...report, crash: {reason: "Access violation"}}).title, "Cyberpunk crashed");
   assert.equal(reportView({...report, exit_status: "abnormal"}).title, "Game exited abnormally");
-  assert.equal(reportView({...report, graceful_shutdown: false}).title, "Game exit status unconfirmed");
+  assert.equal(reportView({...report, graceful_shutdown: false}).title, "TweakXL loaded with errors");
   assert.equal(reportView({...report, frameworks: [{name: "RedLogger", state: "failed", evidence: "incompatible"}]}).tone, "error");
 });
 
@@ -222,6 +222,7 @@ test("diagnostic failures remain visible without blocking a corrective relaunch"
 
 const cleanReport = {session_id: "s1", summary: "Session completed", game_started: true, projection_visible: true, cleanup: "unmounted", exit_status: "clean", graceful_shutdown: true, frameworks: [{name: "CET", owner: "cet", state: "initialized", evidence: "Initialized"}], failures: {failures: [], dropped: 0}, worker_attempts: [], logs: []};
 const lastSession = {present: false, reportSavedAt: 1791976201, currentPolicyVersion: 5};
+const workerAttempt = (state, overrides = {}) => ({state, detail: `Worker ${state}`, record: {intent: {role: "gameplay", attempt_id: `a-${state}`}, worker: {pid: 4242}, supervisor: {pid: 4241}, ready_ms: 10, ended_ms: 900, shutdown_reason: "session ended", progress: {phase: "mounted", path: "/tmp/m"}, ...overrides}});
 const erofs = {path: "bin/x64/plugins/cyber_engine_tweaks/mods/a/db.sqlite3", operation: "create", errno: 30, rule: "undeclared", owner: "a", count: 1};
 
 test("the diagnostics alert appears only for error and attention reports", () => {
@@ -265,11 +266,10 @@ test("a report without a save time stays seen in memory once opened", () => {
 
 test("the alert counts distinct problems, not occurrences, and is never zero", () => {
   const count = (report) => sessionReportPresentation(report, lastSession, {seenSavedAt: null}).alert.count;
-  const attempt = (state, id) => ({state, detail: state, record: {intent: {role: "gameplay", attempt_id: id}, worker: {pid: 10}, supervisor: {pid: 9}, shutdown_reason: null, progress: null}});
   const mixed = {...cleanReport,
     failures: {failures: [{...erofs, count: 7}, {...erofs, path: "archive/pc/mod/a.archive", operation: "write"}], dropped: 0},
     frameworks: [{name: "CET", state: "initialized", evidence: ""}, {name: "TweakXL", state: "loaded_with_errors", evidence: "bad"}, {name: "AppearanceRuntimePlugin", state: "failed", evidence: "missing"}, {name: "RED4ext", state: "unknown", evidence: ""}],
-    worker_attempts: [attempt("expected_exit", "a"), attempt("unexpected_exit", "b"), attempt("running", "c")],
+    worker_attempts: [workerAttempt("expected_exit"), workerAttempt("unexpected_exit"), workerAttempt("running")],
   };
   assert.equal(count(mixed), 5);
   assert.equal(count({...mixed, crash: {reason: "Access violation"}}), 6);
@@ -281,7 +281,7 @@ test("the alert counts distinct problems, not occurrences, and is never zero", (
   assert.equal(count({...cleanReport, cleanup: "recovery_required", failures: {failures: [erofs], dropped: 0}}), 2);
   const tweak = (name) => ({name, state: "loaded_with_errors", evidence: "bad"});
   assert.equal(count({...cleanReport, frameworks: [tweak("TweakXL"), tweak("ArchiveXL")]}), 2);
-  for (const report of [{...cleanReport, crash: {reason: "x"}}, {...cleanReport, exit_status: "abnormal"}, {...cleanReport, worker_attempts: [attempt("unknown_exit", "z")]}, {...cleanReport, frameworks: [{name: "CET", state: "failed", evidence: ""}]}])
+  for (const report of [{...cleanReport, crash: {reason: "x"}}, {...cleanReport, exit_status: "abnormal"}, {...cleanReport, worker_attempts: [workerAttempt("unknown_exit")]}, {...cleanReport, frameworks: [{name: "CET", state: "failed", evidence: ""}]}])
     assert.equal(count(report), 1);
 });
 
@@ -307,6 +307,16 @@ test("the report header names the session and shows the policy only when it diff
   assert.match(older.note, /older version/);
   assert.notEqual(header({...cleanReport}, lastSession).policyMismatch, null);
   assert.equal(header({...cleanReport, policy_version: 5}, {...lastSession, present: true}).label, "Current session");
+});
+
+test("the policy line hides only when both versions are known and equal", () => {
+  const policy = (report, session = lastSession) => sessionReportPresentation({...cleanReport, ...report}, session, {seenSavedAt: null}).header.policyMismatch;
+  assert.equal(policy({policy_version: 5}), null);
+  assert.equal(policy({policy_version: 6}), "Report policy 6 · current build policy 5");
+  assert.equal(policy({policy_version: 5}, {...lastSession, currentPolicyVersion: undefined}), "Report policy 5 · current build policy unknown");
+  assert.equal(policy({}), "Report policy unknown · current build policy 5");
+  assert.equal(policy({}, {...lastSession, currentPolicyVersion: null}), "Report policy unknown · current build policy unknown");
+  assert.equal(policy({policy_version: 0}, {...lastSession, currentPolicyVersion: 0}), "Report policy unknown · current build policy unknown");
 });
 
 test("status labels tell confirmed evidence apart from failures and missing evidence", () => {
@@ -345,8 +355,6 @@ test("REDmod deployment details appear only when the session used REDmod", () =>
   assert.match(cached, /a → b/);
   assert.match(redmod({...cleanReport, redmod: {phase: "build", cache_reused: false}}), /build.*awaiting Steam runtime/);
 });
-
-const workerAttempt = (state, overrides = {}) => ({state, detail: `Worker ${state}`, record: {intent: {role: "gameplay", attempt_id: `a-${state}`}, worker: {pid: 4242}, supervisor: {pid: 4241}, ready_ms: 10, ended_ms: 900, shutdown_reason: "session ended", progress: {phase: "mounted", path: "/tmp/m"}, ...overrides}});
 
 test("a regular worker exit collapses while an unexpected or unknown exit is a problem", () => {
   const workers = (attempts) => sessionReportPresentation({...cleanReport, worker_attempts: attempts}, lastSession, {seenSavedAt: null}).workers;
@@ -462,13 +470,53 @@ test("an unrecognised framework state is unconfirmed, never healthy", () => {
   assert.equal(view.summary.tone, "pending");
 });
 
-test("a warning still shows the alert when an unconfirmed exit leads the summary", () => {
+test("a framework state named after an inherited object key is unconfirmed, never healthy", () => {
+  for (const state of ["constructor", "__proto__", "toString", "hasOwnProperty", "valueOf"]) {
+    const view = sessionReportPresentation({...cleanReport, frameworks: [{name: "Codeware", state, evidence: ""}]}, lastSession, {seenSavedAt: null});
+    assert.deepEqual(view.frameworks.healthy, [], state);
+    assert.deepEqual(view.frameworks.problems.map(item => [item.tone, item.label]), [["pending", "not confirmed"]], state);
+    assert.equal(view.summary.tone, "pending", state);
+    assert.equal(view.alert, null, state);
+  }
+});
+
+test("a framework warning leads the summary over an unconfirmed exit, which stays visible", () => {
   const view = sessionReportPresentation({...cleanReport, exit_status: "unknown", graceful_shutdown: false, frameworks: [{name: "TweakXL", state: "loaded_with_errors", evidence: "bad"}]}, lastSession, {seenSavedAt: null});
-  assert.equal(view.summary.tone, "pending");
-  assert.equal(view.alert.tone, "attention");
+  assert.deepEqual([view.summary.tone, view.summary.title], ["attention", "TweakXL loaded with errors"]);
+  assert.deepEqual([view.alert.tone, view.alert.headline], ["attention", "TweakXL loaded with errors"]);
+  assert.match(view.summary.next, /didn't confirm a clean exit/);
   assert.equal(view.alert.count, 1);
   assert.match(view.alert.accessibleLabel, /warning/i);
   assert.equal(sessionReportPresentation({...cleanReport, exit_status: "unknown", graceful_shutdown: false}, lastSession, {seenSavedAt: null}).alert, null);
+});
+
+test("a REDmod deployment-only run with a problem is not reported as verified", () => {
+  const deployment = {...cleanReport, exit_status: "unknown", graceful_shutdown: false, frameworks: [], redmod: {phase: "gameplay", deployment_only: true}};
+  const summary = (report) => sessionReportPresentation(report, lastSession, {seenSavedAt: null}).summary;
+  assert.deepEqual([summary(deployment).tone, summary(deployment).title], ["ready", "REDmod deployment verified"]);
+  assert.deepEqual([summary({...deployment, exit_status: "abnormal"}).tone, summary({...deployment, exit_status: "abnormal"}).title], ["error", "Game exited abnormally"]);
+  const warned = summary({...deployment, frameworks: [{name: "TweakXL", state: "loaded_with_errors", evidence: "bad"}]});
+  assert.deepEqual([warned.tone, warned.title], ["attention", "TweakXL loaded with errors"]);
+  assert.doesNotMatch(warned.next, /clean exit/);
+});
+
+test("the alert appears exactly when the summary is an error or warning, with the same tone and headline", () => {
+  const tweak = {name: "TweakXL", state: "loaded_with_errors", evidence: "bad"};
+  const unconfirmed = {exit_status: "unknown", graceful_shutdown: false};
+  const deployment = {redmod: {phase: "gameplay", deployment_only: true}};
+  const variants = [
+    {}, {game_started: false}, {projection_visible: false}, {frameworks: [{name: "CET", state: "unknown", evidence: ""}]}, unconfirmed,
+    {frameworks: [tweak]}, {...unconfirmed, frameworks: [tweak]}, {exit_status: "abnormal"}, {exit_status: "abnormal", frameworks: [tweak]},
+    {crash: {reason: "x"}, frameworks: [tweak]}, {cleanup: "recovery_required"}, {failures: {failures: [erofs], dropped: 2}},
+    {worker_attempts: [workerAttempt("unknown_exit")], frameworks: [tweak]}, {frameworks: [tweak, {name: "CET", state: "failed", evidence: ""}]},
+    deployment, {...deployment, ...unconfirmed}, {...deployment, exit_status: "abnormal"}, {...deployment, frameworks: [tweak]}, {...deployment, ...unconfirmed, frameworks: [tweak]},
+  ];
+  for (const variant of variants) {
+    const {summary, alert} = sessionReportPresentation({...cleanReport, ...variant}, lastSession, {seenSavedAt: null});
+    const label = JSON.stringify(variant);
+    if (["error", "attention"].includes(summary.tone)) assert.deepEqual([alert?.tone, alert?.headline], [summary.tone, summary.title], label);
+    else assert.equal(alert, null, label);
+  }
 });
 
 test("a save time of 0 counts as no save time", () => {
