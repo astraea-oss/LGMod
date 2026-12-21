@@ -1,11 +1,13 @@
 import {ModTable} from './ModTable';
+import {SessionReportDrawer} from './SessionReportDrawer';
+import {LibraryIcon, DownloadIcon, SettingsIcon, RefreshIcon, SearchIcon, PlayIcon, PlusIcon, CaretIcon, MoreIcon, CheckIcon, WarnIcon, ShieldIcon, CloseIcon, CopyIcon} from './icons';
 import {NexusUpdateDetails, updateLabel, type NexusUpdate} from './NexusUpdateDetails';
 import {GameListSkeleton,LibraryPageSkeleton,SkeletonBlock} from './LibrarySkeleton';
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { launchBlocker as explainLaunchBlocker, preparationIssue, preparationValidity, sessionView, reportView, reportContext, gameStatus, overviewVisibility, sourceCandidates, sourceNeedsChoice } from "./presentation.mjs";
+import { launchBlocker as explainLaunchBlocker, preparationIssue, preparationValidity, sessionView, sessionReportPresentation, laterSeenTime, type SessionReport, gameStatus, overviewVisibility, sourceCandidates, sourceNeedsChoice } from "./presentation.mjs";
 import { modColumns, normaliseModColumns, sortMods, type ColumnId } from "./mod-columns.mjs";
 import { previewBatch, importBatch, type BatchEntry } from "./batch-import.mjs";
 import { MinecraftLibrary } from "./MinecraftLibrary";
@@ -77,19 +79,6 @@ const emptySession: SessionSummary = {
   launchState: "", launchOptions: "", outputRoot: "", reportJson: "", reportPath: "",
 };
 
-type SessionReport = {
-  crash?: {path: string; reason: string; written_at: number} | null;
-  graceful_shutdown?: boolean;
-  policy_version?: number;
-  session_id: string; summary: string; game_started: boolean; projection_visible: boolean; cleanup: string;
-  exit_status?: "clean" | "abnormal" | "unknown" | null;
-  worker_attempts?: {state: string; detail: string; record: {intent: {attempt_id: string; role: string}; worker: {pid: number} | null; supervisor: {pid: number} | null; ready_ms: number | null; ended_ms: number | null; shutdown_reason: string | null; progress: {phase: string; path: string} | null}}[];
-  frameworks: { name: string; owner: string; state: string; evidence: string }[];
-  failures: { failures: { path: string; operation: string; errno: number; rule: string; owner: string; count: number }[]; dropped: number };
-  logs: { path: string; text: string }[];
-  redmod?: { phase: string; cache_reused: boolean; deployment_only?: boolean; identity?: { order: string[] } };
-};
-
 type ConflictSummary = {
   destination: string;
   winnerModId: string;
@@ -136,6 +125,11 @@ const emptyPreparation: PreparationSummary = {
 };
 
 const pendingOperationKey = "lgmod.pendingOperation";
+const reportSeenKey = "lgmod.sessionReportSeen.v1";
+const readReportSeen = () => {
+  try { const value = JSON.parse(localStorage.getItem(reportSeenKey) || "null"); return Number.isFinite(value) ? value as number : null; }
+  catch { return null; }
+};
 
 type ModSummary = {
   id: string;
@@ -241,24 +235,6 @@ function useGameArt(gameId: string | undefined, kind: ArtKind) {
   }, [gameId, kind]);
   return url;
 }
-
-function Icon({ children, size = 16 }: { children: ReactNode; size?: number }) {
-  return <svg className="icon" width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">{children}</svg>;
-}
-const LibraryIcon = () => <Icon size={19}><rect x="4" y="4" width="6.5" height="6.5" rx="1.6" /><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6" /><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6" /><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6" /></Icon>;
-const DownloadIcon = () => <Icon size={19}><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14" /></Icon>;
-const SettingsIcon = () => <Icon size={19}><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z" /></Icon>;
-const RefreshIcon = () => <Icon><path d="M19.5 11.5a7.5 7.5 0 1 0-2.2 5.3" /><path d="M19.5 4.5v7h-7" /></Icon>;
-const SearchIcon = () => <Icon size={14}><circle cx="11" cy="11" r="6.5" /><path d="m20 20-4.2-4.2" /></Icon>;
-const PlayIcon = () => <Icon size={14}><path className="filled" d="M8 5.5v13l10.5-6.5L8 5.5Z" /></Icon>;
-const PlusIcon = () => <Icon size={14}><path d="M12 5v14M5 12h14" /></Icon>;
-const CaretIcon = () => <Icon size={14}><path d="m6.5 9.5 5.5 5.5 5.5-5.5" /></Icon>;
-const MoreIcon = () => <Icon><circle className="filled" cx="5.5" cy="12" r="1.2" /><circle className="filled" cx="12" cy="12" r="1.2" /><circle className="filled" cx="18.5" cy="12" r="1.2" /></Icon>;
-const CheckIcon = () => <Icon size={14}><path d="m5 12.5 4.5 4.5L19 7.5" /></Icon>;
-const WarnIcon = () => <Icon size={14}><path d="M12 4 2.8 19.5h18.4L12 4Z" /><path d="M12 10v4.5M12 17.2v.1" /></Icon>;
-const ShieldIcon = () => <Icon size={14}><path d="M12 3.5 5 6v5.5c0 4.5 3 7.7 7 9 4-1.3 7-4.5 7-9V6l-7-2.5Z" /><path d="m9 12 2.2 2.2L15.5 10" /></Icon>;
-const CloseIcon = () => <Icon><path d="M6.5 6.5l11 11M17.5 6.5l-11 11" /></Icon>;
-const CopyIcon = () => <Icon size={14}><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3" /></Icon>;
 
 function Mark() {
   return (
@@ -426,6 +402,8 @@ function App() {
   const playMenuAnchor = useRef<HTMLDivElement>(null), moreMenuAnchor = useRef<HTMLButtonElement>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
   const [reportOpen, setReportOpen] = useState(false);
+  const [reportSeenAt, setReportSeenAt] = useState<number | null>(readReportSeen);
+  const [reportSeenSessionId, setReportSeenSessionId] = useState<string | null>(null);
   const [section, setSection] = useState<"library" | "settings">("library");
   useEffect(() => { setModMenu(null); setDeleteTarget(null); }, [actionGameId, section, tab]);
   const [preferences, setPreferences] = useState<DesktopPreferences | null>(null);
@@ -659,8 +637,20 @@ function App() {
   const preparationReason = preparationIssue(preparation, games.find(item => item.gameId === integrationGameId)?.buildId);
   const launchBlocker = explainLaunchBlocker({ healthy, busy: busyAction !== null, prepared: preparation.prepared, settingsBlocked, steamConfigured, preparationReason });
   const sessionDisplay = sessionView(session);
-  const reportDisplay = sessionReport ? reportView(sessionReport) : null;
-  const reportInfo = sessionReport ? reportContext(sessionReport, session) : null;
+  const reportPresentation = sessionReport ? sessionReportPresentation(sessionReport, session, {seenSavedAt: reportSeenAt, seenSessionId: reportSeenSessionId}) : null;
+  const reportSummary = reportPresentation?.summary ?? null, reportAlert = reportPresentation?.alert ?? null;
+  const reportInfo = reportPresentation?.header ?? null;
+  const seenOnOpen = reportOpen ? reportPresentation?.seenSavedAtOnOpen ?? null : null;
+  const unsavedReportOpened = reportOpen && reportPresentation !== null && seenOnOpen === null ? sessionReport?.session_id ?? null : null;
+  useEffect(() => {
+    // A report without a save time stays seen in memory for the rest of this app session.
+    if (unsavedReportOpened) setReportSeenSessionId(unsavedReportOpened);
+    if (seenOnOpen === null) return;
+    const seenAt = laterSeenTime(readReportSeen(), seenOnOpen);
+    setReportSeenAt(seenAt);
+    try { localStorage.setItem(reportSeenKey, JSON.stringify(seenAt)); }
+    catch { /* Seen state stays in memory when webview storage is unavailable. */ }
+  }, [seenOnOpen, unsavedReportOpened]);
   const game = games.find((item) => item.gameId === selectedGameId) ?? games.find((item) => item.gameId === integrationGameId) ?? games[0];
   const minecraftSelected = selectedGameId === "family:minecraft";
   const integrated = !minecraftSelected && Boolean(game) && game.gameId === integrationGameId && game.capabilities.manageMods;
@@ -681,7 +671,7 @@ function App() {
     return () => { stopped = true; };
   }, [healthy, integrated, mods, sourceReviewsRefresh]);
   const statusFor = (item: GameSummary) => gameStatus({
-    integrated: item.gameId === integrationGameId, healthy, session, preparing: busyAction === "prepare", prepared: preparation.prepared, settingsBlocked, steamConfigured, diagnosticsFailed: reportDisplay?.tone === "error",
+    integrated: item.gameId === integrationGameId, healthy, session, preparing: busyAction === "prepare", prepared: preparation.prepared, settingsBlocked, steamConfigured, diagnosticsFailed: reportAlert?.tone === "error",
   });
   const enabledCount = mods.filter((item) => item.enabled).length;
   const activeTab: GameTab = integrated ? tab : "overview";
@@ -1354,10 +1344,10 @@ function App() {
             </div>;
           })}
         </section>}
-        {overviewPanels.report && sessionReport && reportDisplay && <section className="card">
+        {overviewPanels.report && sessionReport && reportSummary && <section className="card">
           <div className="card-head"><strong>{reportInfo?.label}</strong><span className="spacer" /><button className="button small ghost" onClick={() => setReportOpen(true)}>Report</button></div>
           <p className="report-context muted">{reportInfo?.savedAt}</p>
-          <div className="report-line"><i className={`tone-dot ${reportDisplay.tone}`} /><div><strong>{reportDisplay.title}</strong><small>{reportDisplay.detail}</small></div></div>
+          <div className="report-line"><i className={`tone-dot ${reportSummary.tone}`} /><div><strong>{reportSummary.title}</strong><small>{reportSummary.detail}</small></div></div>
         </section>}
       </div>
     </div>
@@ -1493,15 +1483,11 @@ function App() {
           {(preparing || (!preparation.prepared && !session.present)) && <button className="button large attention" onClick={() => void prepareMods()} disabled={!healthy || mods.length === 0 || busyAction !== null}>{preparing ? `Preparing · ${operationPercent}%` : "Prepare"}</button>}
           {!compact && <button className="button large" onClick={() => void chooseArchive()} disabled={!healthy || inspecting || busyAction !== null || session.present}><PlusIcon />{inspecting ? "Inspecting…" : "Add mod"}</button>}
           {moreMenu()}
+          {reportAlert && <button className={`button large icon report-alert ${reportAlert.tone} ${reportAlert.seen ? "seen" : ""}`} data-tooltip={reportAlert.headline} aria-label={reportAlert.accessibleLabel} onClick={() => setReportOpen(true)}><WarnIcon /><span className="report-alert-count" aria-hidden="true">{reportAlert.count}</span></button>}
         </> : <span className="muted">LGMod doesn’t support this game yet.</span>}
         <dl className="game-meta"><div><dt>Runtime</dt><dd>{game.runtime || "Not detected"}</dd></div><div><dt>Build</dt><dd>{game.buildId || "—"}</dd></div>{integrated && <div><dt>Plan</dt><dd>{planSummary}</dd></div>}</dl>
       </div>
       {integrated && !session.present && launchBlocker && busyAction === null && <p className="blocker" role="status"><WarnIcon />{launchBlocker}</p>}
-      {integrated && reportDisplay?.tone === "error" && <section className="diagnostic-banner" role="status" aria-label={`${session.present ? "Current" : "Last"} session diagnostics`}>
-        <WarnIcon />
-        <div><small>{reportInfo?.label} · diagnostics need attention</small><small>{reportInfo?.savedAt}</small><strong>{reportDisplay.title}</strong><span>{reportDisplay.detail}</span><span>{reportInfo?.note}</span><span>{reportDisplay.next}</span></div>
-        <button className="button small" onClick={() => setReportOpen(true)}>View report</button>
-      </section>}
       {integrated && session.present && session.state === "preparing" && <section className="card" role="status" aria-live="polite" aria-label="Mod filesystem startup">
         <div className="card-head"><span className="spinner" /><strong>{session.startupProgress?.phase === "verifying" ? "Verifying mod files" : session.startupProgress?.phase === "indexing" ? "Indexing the game view" : session.startupProgress?.phase === "mounting" ? "Mounting the mod filesystem" : "Preparing mod filesystem"}</strong></div>
         {session.startupProgress?.phase === "verifying" && <><p className="muted">{formatBytes(session.startupProgress.completed)} / {formatBytes(session.startupProgress.total)} · Mod Files</p><progress max={Math.max(1, session.startupProgress.total)} value={session.startupProgress.completed} /></>}
@@ -1622,24 +1608,7 @@ function App() {
         </>}
       </aside>}
 
-      {reportOpen && sessionReport && reportDisplay && <aside className="drawer report" aria-labelledby="report-title">
-        <header className="drawer-head"><h2 id="report-title">{reportInfo?.label}</h2><button className="button icon ghost" onClick={() => setReportOpen(false)} aria-label="Close"><CloseIcon /></button></header>
-        <div className="report-context"><span>{reportInfo?.savedAt}</span><span>{reportInfo?.policyLabel}</span><span>{reportInfo?.note}</span></div>
-        <div className={`note ${reportDisplay.tone}`}><strong>{reportDisplay.title}</strong><span>{reportDisplay.detail}</span><span>{reportDisplay.next}</span></div>
-        <p className="muted">Game process: {sessionReport.game_started ? "observed" : "not yet observed"} · Projection: {sessionReport.projection_visible ? "visible to the game" : "unconfirmed"} · Cleanup: {sessionReport.cleanup}</p>
-        {sessionReport.redmod && <p className="muted">REDmod: {sessionReport.redmod.phase === "gameplay" ? sessionReport.redmod.cache_reused ? "validated cached deployment" : "deployment completed" : sessionReport.redmod.phase} · Order: {sessionReport.redmod.identity?.order.join(" → ") || "awaiting Steam runtime"}</p>}
-        {sessionReport.frameworks.length > 0 && <div className="framework-list">{sessionReport.frameworks.map((framework) => <div key={framework.name}><i className={`tone-dot ${framework.state === "failed" ? "error" : framework.state === "unknown" ? "pending" : framework.state === "loaded_with_errors" ? "attention" : "ready"}`} /><strong>{framework.name}</strong><small>{framework.state === "unknown" ? "not confirmed" : framework.state === "loaded_with_errors" ? "loaded with errors" : framework.state}{framework.evidence ? ` · ${framework.evidence}` : ""}</small></div>)}</div>}
-        {!!sessionReport.worker_attempts?.length && <details open><summary>Filesystem worker lifetimes</summary>{sessionReport.worker_attempts.map(attempt => <section key={attempt.record.intent.attempt_id}>
-          <strong>{attempt.record.intent.role} · {attempt.state.replaceAll("_", " ")}</strong><p>{attempt.detail}</p>
-          <small className="muted">Worker PID {attempt.record.worker?.pid ?? "not recorded"} · Supervisor PID {attempt.record.supervisor?.pid ?? "not recorded"}{attempt.record.progress ? ` · Last startup phase: ${attempt.record.progress.phase}` : ""}</small>
-          {attempt.record.shutdown_reason && <p className="muted">Requested shutdown: {attempt.record.shutdown_reason}</p>}
-        </section>)}</details>}
-        {sessionReport.failures.failures.length > 0 && <details open><summary>Failed filesystem operations ({sessionReport.failures.failures.length})</summary>{sessionReport.failures.failures.map((failure) => <p key={`${failure.path}:${failure.operation}:${failure.errno}`}><code>{failure.path}</code><br />{failure.operation} · errno {failure.errno} · rule {failure.rule} · {failure.count} occurrence(s)</p>)}</details>}
-        {sessionReport.failures.dropped > 0 && <p className="muted">{sessionReport.failures.dropped} additional diagnostic events omitted by the retention limit.</p>}
-        {sessionReport.logs.map((log) => <details key={log.path}><summary>{log.path} {log.text ? "" : "(empty)"}</summary><pre>{log.text || "No log content was written."}</pre></details>)}
-        <details><summary>Preview diagnostic export (review paths and logs before sharing)</summary><pre>{JSON.stringify(sessionReport, null, 2)}</pre></details>
-        <footer className="drawer-foot"><span className="mono muted" data-tooltip={session.reportPath}>Retained locally</span><span className="spacer" /><button className="button small" onClick={() => void exportReport()}>Save report as JSON</button></footer>
-      </aside>}
+      {reportOpen && sessionReport && reportPresentation && <SessionReportDrawer view={reportPresentation} exportPreview={JSON.stringify(sessionReport, null, 2)} reportPath={session.reportPath} onClose={() => setReportOpen(false)} onSave={() => void exportReport()} />}
 
       {archiveError && <div className="toast" role="alert"><WarnIcon /><div><strong>LGMod couldn’t complete that action</strong><span>{archiveError}</span></div><button className="button icon ghost small" onClick={() => setArchiveError(null)} aria-label="Dismiss"><CloseIcon /></button></div>}
 

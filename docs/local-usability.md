@@ -40,8 +40,11 @@ decoration-free window are retained.
 Overview retains the launch plan, collapsed Steam setup status, retained-settings
 compatibility and last-session summary, including healthy results. Only the
 miniature mod list is removed; mod management stays in Mods. Active sessions and
-operations still appear, errors keep their cross-tab banner, and full reports
-remain accessible from the summary or game actions menu.
+operations still appear. When the last report has errors or warnings, a
+warning button beside the game actions shows the problem count and opens the
+session report drawer; it dims once that report has been opened. The drawer
+groups status, frameworks, failed filesystem operations, worker exits and logs,
+and full reports also remain accessible from the summary or game actions menu.
 
 ## Settings
 
@@ -197,9 +200,10 @@ bounded to 64 KiB; binary data and deletion markers are not previewable. A seale
 manifest is provenance, not a new verification of every backing file's bytes.
 
 Historical diagnostic summaries and the report drawer display the retained
-report's saved-file timestamp (not a claimed game-start time), recorded policy
-version and current build policy version. Missing timestamps/versions are shown
-as unavailable/unknown. An older-policy report stays visibly historical and is
+report's saved-file timestamp (not a claimed game-start time). The drawer shows
+the recorded policy version and current build policy version only when they
+differ or either is unknown; when both are known and equal the line is hidden.
+Missing timestamps/versions are shown as unavailable/unknown. An older-policy report stays visibly historical and is
 never relabelled successful merely because the current policy is newer.
 
 The reviewed gameplay policy 4 → 5 transition changes disposable runtime-output
