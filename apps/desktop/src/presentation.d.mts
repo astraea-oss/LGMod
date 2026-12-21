@@ -30,6 +30,7 @@ export type SessionReportPresentation = {alert: SessionAlert | null; seenSavedAt
   frameworks: {problems: ReportFramework[]; healthy: ReportFramework[]};
   failures: {items: ReportFailure[]; dropped: number};
   workers: SessionWorker[]; logs: {items: SessionLog[]; emptyCount: number}};
+export function laterSeenTime(seenSavedAt: number | null, savedAt: number): number;
 export function sessionReportPresentation(report: SessionReport, session: {present: boolean; reportSavedAt?: number; currentPolicyVersion?: number}, options: {seenSavedAt: number | null; seenSessionId?: string | null}): SessionReportPresentation;
 export function gameStatus(state: {integrated: boolean; healthy: boolean; session: {present: boolean; state: string; launchState: string}; preparing: boolean; prepared: boolean; settingsBlocked: boolean; steamConfigured: boolean; diagnosticsFailed?: boolean}): {label: string; tone: "ready" | "pending" | "attention" | "error" | "idle"};
 export function sourceCandidates<T extends {fileId: number}>(source: {selectedFileId: number; candidates: T[]}): T[];

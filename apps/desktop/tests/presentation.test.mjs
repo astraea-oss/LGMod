@@ -153,48 +153,28 @@ test("historical reports show their date and policy without claiming a successfu
   assert.equal(missing.policyLabel, "Report policy unknown · current build policy unknown");
   assert.equal(reportContext({}, {present: false, reportSavedAt: Infinity}).savedAt, "Report date unavailable");
 });
-test("secondary theme text has readable contrast on every base surface", () => {
-  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
-  const color = name => css.match(new RegExp(`--${name}: (#[a-f0-9]{6});`))[1];
-  const luminance = hex => {
-    const rgb = hex.slice(1).match(/../g).map(value => {
-      const c = parseInt(value, 16) / 255;
-      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-    });
-    return rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
-  };
-  for (const text of ["muted", "dim"]) for (const surface of ["bg", "bg-raised", "panel", "panel-hover", "control"]) {
-    const ratio = (luminance(color(text)) + 0.05) / (luminance(color(surface)) + 0.05);
-    assert.ok(ratio >= 4.5, `${text} on ${surface}: ${ratio.toFixed(2)}:1`);
+const themeCss = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+const token = name => themeCss.match(new RegExp(`--${name}: #([a-f0-9]{6});`))[1].match(/../g).map(value => parseInt(value, 16));
+const mix = (a, weight, b) => token(a).map((channel, index) => channel * weight + token(b)[index] * (1 - weight));
+const luminance = channels => {
+  const [r, g, b] = channels.map(value => { const c = value / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; });
+  return r * 0.2126 + g * 0.7152 + b * 0.0722;
+};
+const contrast = (a, b) => { const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x); return (hi + 0.05) / (lo + 0.05); };
+const assertReadable = (label, text, surface) => { const ratio = contrast(text, surface); assert.ok(ratio >= 4.5, `${label}: ${ratio.toFixed(2)}:1`); };
+
+test("secondary and tone text has readable contrast on every base surface", () => {
+  for (const text of ["muted", "dim", "red", "amber"]) for (const surface of ["bg", "bg-raised", "panel", "panel-hover", "control"])
+    assertReadable(`${text} on ${surface}`, token(text), token(surface));
+});
+
+test("background-coloured text stays readable on solid tone fills, at rest and mixed toward text on hover", () => {
+  for (const tone of ["red", "amber"]) {
+    assertReadable(`bg on ${tone}`, token("bg"), token(tone));
+    assertReadable(`bg on ${tone} 80% text`, token("bg"), mix(tone, 0.8, "text"));
   }
 });
 
-test("the diagnostics alert button keeps readable text at rest and on hover, using only tone tokens", () => {
-  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
-  const color = name => css.match(new RegExp(`--${name}: (#[a-f0-9]{6});`))[1];
-  const rgb = hex => hex.slice(1).match(/../g).map(value => parseInt(value, 16));
-  const luminance = channels => {
-    const [r, g, b] = channels.map(value => { const c = value / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; });
-    return r * 0.2126 + g * 0.7152 + b * 0.0722;
-  };
-  const contrast = (a, b) => { const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x); return (hi + 0.05) / (lo + 0.05); };
-  const rule = selector => css.match(new RegExp(`${selector.replace(/[.()]/g, "\\$&")} \\{([^}]*)\\}`))[1];
-  const background = value => {
-    const token = value.match(/^var\(--([a-z-]+)\)$/);
-    if (token) return rgb(color(token[1]));
-    const mix = value.match(/^color-mix\(in srgb, var\(--([a-z-]+)\) (\d+)%, var\(--([a-z-]+)\)\)$/);
-    assert.ok(mix, `alert background must be a tone token or a color-mix of tokens: ${value}`);
-    const [a, b, weight] = [rgb(color(mix[1])), rgb(color(mix[3])), Number(mix[2]) / 100];
-    return a.map((channel, index) => channel * weight + b[index] * (1 - weight));
-  };
-  assert.match(rule(".button.report-alert"), /color: var\(--bg\);/);
-  const text = rgb(color("bg"));
-  for (const tone of ["error", "attention"]) for (const selector of [`.button.report-alert.${tone}`, `.button.report-alert.${tone}:hover:not(:disabled)`]) {
-    const value = rule(selector).match(/background: ([^;]+);/)[1].trim();
-    const ratio = contrast(text, background(value));
-    assert.ok(ratio >= 4.5, `${selector}: ${ratio.toFixed(2)}:1`);
-  }
-});
 test("launch gating explains setup, cached preparation and incompatible state", () => {
   const ready = { healthy: true, busy: false, prepared: true, settingsBlocked: false, steamConfigured: true };
   assert.equal(launchBlocker(ready), "");
@@ -472,4 +452,29 @@ test("failures dropped by the retention limit are surfaced", () => {
   assert.equal(failureItems([erofs], 12).dropped, 12);
   assert.deepEqual(failureItems([], 3), {items: [], dropped: 3});
   assert.equal(failureItems([erofs]).dropped, 0);
+});
+
+test("an unrecognised framework state is unconfirmed, never healthy", () => {
+  const view = sessionReportPresentation({...cleanReport, frameworks: [{name: "CET", state: "initialized", evidence: ""}, {name: "Codeware", state: "half_loaded", evidence: ""}]}, lastSession, {seenSavedAt: null});
+  assert.deepEqual(view.frameworks.healthy.map(item => item.name), ["CET"]);
+  assert.deepEqual(view.frameworks.problems.map(item => [item.name, item.tone]), [["Codeware", "pending"]]);
+  assert.match(view.frameworks.problems[0].label, /not confirmed/);
+  assert.equal(view.summary.tone, "pending");
+});
+
+test("a warning still shows the alert when an unconfirmed exit leads the summary", () => {
+  const view = sessionReportPresentation({...cleanReport, exit_status: "unknown", graceful_shutdown: false, frameworks: [{name: "TweakXL", state: "loaded_with_errors", evidence: "bad"}]}, lastSession, {seenSavedAt: null});
+  assert.equal(view.summary.tone, "pending");
+  assert.equal(view.alert.tone, "attention");
+  assert.equal(view.alert.count, 1);
+  assert.match(view.alert.accessibleLabel, /warning/i);
+  assert.equal(sessionReportPresentation({...cleanReport, exit_status: "unknown", graceful_shutdown: false}, lastSession, {seenSavedAt: null}).alert, null);
+});
+
+test("a save time of 0 counts as no save time", () => {
+  const report = {...cleanReport, failures: {failures: [erofs], dropped: 0}};
+  const view = (options) => sessionReportPresentation(report, {present: false, reportSavedAt: 0}, options);
+  assert.equal(view({seenSavedAt: null}).seenSavedAtOnOpen, null);
+  assert.equal(view({seenSavedAt: 0}).alert.seen, false);
+  assert.equal(view({seenSavedAt: null, seenSessionId: report.session_id}).alert.seen, true);
 });

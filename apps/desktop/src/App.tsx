@@ -7,7 +7,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { launchBlocker as explainLaunchBlocker, preparationIssue, preparationValidity, sessionView, sessionReportPresentation, type SessionReport, gameStatus, overviewVisibility, sourceCandidates, sourceNeedsChoice } from "./presentation.mjs";
+import { launchBlocker as explainLaunchBlocker, preparationIssue, preparationValidity, sessionView, sessionReportPresentation, laterSeenTime, type SessionReport, gameStatus, overviewVisibility, sourceCandidates, sourceNeedsChoice } from "./presentation.mjs";
 import { modColumns, normaliseModColumns, sortMods, type ColumnId } from "./mod-columns.mjs";
 import { previewBatch, importBatch, type BatchEntry } from "./batch-import.mjs";
 import { MinecraftLibrary } from "./MinecraftLibrary";
@@ -646,7 +646,7 @@ function App() {
     // A report without a save time stays seen in memory for the rest of this app session.
     if (unsavedReportOpened) setReportSeenSessionId(unsavedReportOpened);
     if (seenOnOpen === null) return;
-    const seenAt = Math.max(readReportSeen() ?? seenOnOpen, seenOnOpen);
+    const seenAt = laterSeenTime(readReportSeen(), seenOnOpen);
     setReportSeenAt(seenAt);
     try { localStorage.setItem(reportSeenKey, JSON.stringify(seenAt)); }
     catch { /* Seen state stays in memory when webview storage is unavailable. */ }

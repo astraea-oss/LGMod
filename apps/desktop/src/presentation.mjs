@@ -47,32 +47,44 @@ export function sessionView(session) {
 
 const regularWorkerStates = ["running", "expected_exit"];
 const isRegularWorker = (attempt) => regularWorkerStates.includes(attempt.state);
-const crashedOrAbnormal = (report) => Boolean(report.crash) || report.exit_status === "abnormal";
 const frameworkStates = {
+  initialized: {label: "initialized", tone: "ready"},
+  loaded: {label: "loaded", tone: "ready"},
   failed: {label: "failed", tone: "error"},
   loaded_with_errors: {label: "loaded with errors", tone: "attention"},
   unknown: {label: "not confirmed", tone: "pending"},
 };
-const frameworkDisplay = (state) => frameworkStates[state] ?? {label: state, tone: "ready"};
-const frameworkWithTone = (frameworks, tone) => frameworks.find(item => frameworkDisplay(item.state).tone === tone);
+const frameworkDisplay = (state) => frameworkStates[state] ?? frameworkStates.unknown;
+const frameworksWithTone = (frameworks, tone) => frameworks.filter(item => frameworkDisplay(item.state).tone === tone);
+
+// Every problem the report holds, in summary precedence order. The summary and the alert both read this list.
+function reportProblems(report) {
+  const problem = (kind, tone, title, detail, next) => ({kind, tone, view: {tone, title, detail, next}});
+  const problems = [];
+  if (report.crash) problems.push(problem("crash", "error", "Cyberpunk crashed", report.crash.reason, "Settings from this session were not saved. Your previous settings are still available."));
+  for (const attempt of (report.worker_attempts ?? []).filter(attempt => !isRegularWorker(attempt))) problems.push(problem("worker", "error", "Mod filesystem worker needs attention", attempt.detail, "Review the logs in the session report. Close the game before recovering."));
+  for (const failure of report.failures.failures) problems.push(problem("failure", "error", "A filesystem operation failed", `${failure.operation}: ${failure.path} (errno ${failure.errno})`, "Check permissions for this path, or save the report to share it."));
+  if (report.failures.dropped > 0) problems.push(problem("dropped", "error", "Diagnostics are incomplete", report.summary, "Some failure events exceeded the capture limit. Save the report before retrying."));
+  for (const item of frameworksWithTone(report.frameworks, "error")) problems.push(problem("framework_error", "error", `${item.name} reported a failure`, item.evidence, "Review its logs, version and dependencies; other frameworks may still have loaded."));
+  if (report.cleanup === "recovery_required") problems.push(problem("recovery", "error", "Session needs recovery", report.summary, "Close the game and use Recover session. Previous captured files are retained."));
+  if (!report.crash && report.exit_status === "abnormal") problems.push(problem("abnormal_exit", "error", "Game exited abnormally", report.summary, "Settings from this session were not saved. Review the session report before retrying."));
+  for (const item of frameworksWithTone(report.frameworks, "attention")) problems.push(problem("framework_warning", "attention", `${item.name} loaded with errors`, item.evidence, "Tweak processing completed. Review the affected mod tweaks in its logs."));
+  return problems;
+}
+
+function summarize(report, problems) {
+  const [top] = problems;
+  if (top && !["abnormal_exit", "framework_warning"].includes(top.kind)) return top.view;
+  if (report.redmod?.deployment_only && report.redmod.phase === "gameplay" && report.cleanup === "unmounted") return { tone: "ready", title: "REDmod deployment verified", detail: "REDmod was deployed without launching the game.", next: "" };
+  if (top?.kind === "abnormal_exit") return top.view;
+  if (report.exit_status === "unknown" && !report.graceful_shutdown) return {tone: "pending", title: "Game exit status unconfirmed", detail: report.summary, next: "Settings from this session were not saved because the game didn't confirm a clean exit."};
+  if (top) return top.view;
+  if (!report.game_started || !report.projection_visible || frameworksWithTone(report.frameworks, "pending").length) return { tone: "pending", title: "Not fully confirmed", detail: report.summary, next: "Some startup checks couldn't be confirmed. Check the session report if mods didn't load." };
+  return { tone: "ready", title: report.cleanup === "unmounted" ? "Session completed and cleaned up" : "Startup checks passed", detail: report.summary, next: "" };
+}
 
 export function reportView(report) {
-  if (report.crash) return {tone: "error", title: "Cyberpunk crashed", detail: report.crash.reason, next: "Settings from this session were not saved. Your previous settings are still available."};
-  const workerFailure = report.worker_attempts?.find(attempt => !isRegularWorker(attempt));
-  if (workerFailure) return {tone: "error", title: "Mod filesystem worker needs attention", detail: workerFailure.detail, next: "Review the logs in the session report. Close the game before recovering."};
-  const failure = report.failures.failures[0];
-  const failedFramework = frameworkWithTone(report.frameworks, "error");
-  if (failure) return { tone: "error", title: "A filesystem operation failed", detail: `${failure.operation}: ${failure.path} (errno ${failure.errno})`, next: "Check permissions for this path, or save the report to share it." };
-  if (report.failures.dropped > 0) return { tone: "error", title: "Diagnostics are incomplete", detail: report.summary, next: "Some failure events exceeded the capture limit. Save the report before retrying." };
-  if (failedFramework) return { tone: "error", title: `${failedFramework.name} reported a failure`, detail: failedFramework.evidence, next: "Review its logs, version and dependencies; other frameworks may still have loaded." };
-  if (report.cleanup === "recovery_required") return { tone: "error", title: "Session needs recovery", detail: report.summary, next: "Close the game and use Recover session. Previous captured files are retained." };
-  if (report.redmod?.deployment_only && report.redmod.phase === "gameplay" && report.cleanup === "unmounted") return { tone: "ready", title: "REDmod deployment verified", detail: "REDmod was deployed without launching the game.", next: "" };
-  if (report.exit_status === "abnormal") return {tone: "error", title: "Game exited abnormally", detail: report.summary, next: "Settings from this session were not saved. Review the session report before retrying."};
-  if (report.exit_status === "unknown" && !report.graceful_shutdown) return {tone: "pending", title: "Game exit status unconfirmed", detail: report.summary, next: "Settings from this session were not saved because the game didn't confirm a clean exit."};
-  const pluginErrors = frameworkWithTone(report.frameworks, "attention");
-  if (pluginErrors) return {tone: "attention", title: `${pluginErrors.name} loaded with errors`, detail: pluginErrors.evidence, next: "Tweak processing completed. Review the affected mod tweaks in its logs."};
-  if (!report.game_started || !report.projection_visible || frameworkWithTone(report.frameworks, "pending")) return { tone: "pending", title: "Not fully confirmed", detail: report.summary, next: "Some startup checks couldn't be confirmed. Check the session report if mods didn't load." };
-  return { tone: "ready", title: report.cleanup === "unmounted" ? "Session completed and cleaned up" : "Startup checks passed", detail: report.summary, next: "" };
+  return summarize(report, reportProblems(report));
 }
 
 const policyVersion = (value) => Number.isInteger(value) && value > 0 ? value : null;
@@ -124,22 +136,13 @@ const logView = ({path, text = ""}) => {
 
 const logRank = (log) => log.hasErrors ? 0 : log.empty ? 2 : 1;
 
-function problemCount(report) {
-  return report.failures.failures.length
-    + (report.failures.dropped > 0 ? 1 : 0)
-    + report.frameworks.filter(item => ["error", "attention"].includes(frameworkDisplay(item.state).tone)).length
-    + (report.worker_attempts ?? []).filter(attempt => !isRegularWorker(attempt)).length
-    + (report.cleanup === "recovery_required" ? 1 : 0)
-    + (crashedOrAbnormal(report) ? 1 : 0);
-}
-
-function sessionAlert(report, summary, seen) {
-  if (!["error", "attention"].includes(summary.tone)) return null;
-  const count = problemCount(report);
-  const severity = summary.tone === "error" ? "Error" : "Warning";
+function sessionAlert(problems, seen) {
+  if (!problems.length) return null;
+  // Errors precede warnings in the list, so the first problem sets the tone and headline.
+  const {tone, view: {title: headline}} = problems[0], count = problems.length;
   return {
-    tone: summary.tone, count, headline: summary.title, seen,
-    accessibleLabel: `Session diagnostics: ${severity}, ${count} ${count === 1 ? "problem" : "problems"}. ${summary.title}`,
+    tone, count, headline, seen,
+    accessibleLabel: `Session diagnostics: ${tone === "error" ? "Error" : "Warning"}, ${count} ${count === 1 ? "problem" : "problems"}. ${headline}`,
   };
 }
 
@@ -162,17 +165,20 @@ function redmodLine(redmod) {
   return `REDmod: ${phase} · Order: ${redmod.identity?.order.join(" → ") || "awaiting Steam runtime"}`;
 }
 
+// The seen time only moves forward: opening an older report never lowers it.
+export const laterSeenTime = (seenSavedAt, savedAt) => Math.max(Number.isFinite(seenSavedAt) ? seenSavedAt : savedAt, savedAt);
+
 export function sessionReportPresentation(report, session, { seenSavedAt = null, seenSessionId = null } = {}) {
-  const summary = reportView(report);
+  const problems = reportProblems(report), summary = summarize(report, problems);
   const savedAt = session.reportSavedAt;
-  const saved = Number.isFinite(savedAt);
+  const saved = Number.isFinite(savedAt) && savedAt > 0;
   const seen = saved ? Number.isFinite(seenSavedAt) && seenSavedAt >= savedAt : Boolean(report.session_id) && seenSessionId === report.session_id;
   const {label, savedAt: savedLabel, policyLabel, note} = reportContext(report, session);
   const policyMismatch = policyVersion(report.policy_version) === policyVersion(session.currentPolicyVersion) ? null : policyLabel;
   const logs = (report.logs ?? []).map(logView);
   return {
-    alert: sessionAlert(report, summary, seen),
-    seenSavedAtOnOpen: saved ? Math.max(Number.isFinite(seenSavedAt) ? seenSavedAt : savedAt, savedAt) : null,
+    alert: sessionAlert(problems, seen),
+    seenSavedAtOnOpen: saved ? laterSeenTime(seenSavedAt, savedAt) : null,
     header: {label, savedAt: savedLabel, policyMismatch, note},
     summary,
     status: sessionStatus(report),
