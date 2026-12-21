@@ -1,11 +1,12 @@
 import {ModTable} from './ModTable';
+import {SessionReportDrawer, type SessionReport} from './SessionReportDrawer';
 import {NexusUpdateDetails, updateLabel, type NexusUpdate} from './NexusUpdateDetails';
 import {GameListSkeleton,LibraryPageSkeleton,SkeletonBlock} from './LibrarySkeleton';
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { launchBlocker as explainLaunchBlocker, preparationIssue, preparationValidity, sessionView, sessionReportPresentation, reportContext, gameStatus, overviewVisibility, sourceCandidates, sourceNeedsChoice } from "./presentation.mjs";
+import { launchBlocker as explainLaunchBlocker, preparationIssue, preparationValidity, sessionView, sessionReportPresentation, gameStatus, overviewVisibility, sourceCandidates, sourceNeedsChoice } from "./presentation.mjs";
 import { modColumns, normaliseModColumns, sortMods, type ColumnId } from "./mod-columns.mjs";
 import { previewBatch, importBatch, type BatchEntry } from "./batch-import.mjs";
 import { MinecraftLibrary } from "./MinecraftLibrary";
@@ -75,19 +76,6 @@ const emptySession: SessionSummary = {
   gameId: "",
   id: "", generationId: "", state: "", mountRoot: "", workerPid: 0, error: "", present: false,
   launchState: "", launchOptions: "", outputRoot: "", reportJson: "", reportPath: "",
-};
-
-type SessionReport = {
-  crash?: {path: string; reason: string; written_at: number} | null;
-  graceful_shutdown?: boolean;
-  policy_version?: number;
-  session_id: string; summary: string; game_started: boolean; projection_visible: boolean; cleanup: string;
-  exit_status?: "clean" | "abnormal" | "unknown" | null;
-  worker_attempts?: {state: string; detail: string; record: {intent: {attempt_id: string; role: string}; worker: {pid: number} | null; supervisor: {pid: number} | null; ready_ms: number | null; ended_ms: number | null; shutdown_reason: string | null; progress: {phase: string; path: string} | null}}[];
-  frameworks: { name: string; owner: string; state: string; evidence: string }[];
-  failures: { failures: { path: string; operation: string; errno: number; rule: string; owner: string; count: number }[]; dropped: number };
-  logs: { path: string; text: string }[];
-  redmod?: { phase: string; cache_reused: boolean; deployment_only?: boolean; identity?: { order: string[] } };
 };
 
 type ConflictSummary = {
@@ -675,7 +663,7 @@ function App() {
   const sessionDisplay = sessionView(session);
   const reportPresentation = sessionReport ? sessionReportPresentation(sessionReport, session, {seenSavedAt: reportSeenAt}) : null;
   const reportDisplay = reportPresentation?.summary ?? null, reportAlert = reportPresentation?.alert ?? null;
-  const reportInfo = sessionReport ? reportContext(sessionReport, session) : null;
+  const reportInfo = reportPresentation?.header ?? null;
   const game = games.find((item) => item.gameId === selectedGameId) ?? games.find((item) => item.gameId === integrationGameId) ?? games[0];
   const minecraftSelected = selectedGameId === "family:minecraft";
   const integrated = !minecraftSelected && Boolean(game) && game.gameId === integrationGameId && game.capabilities.manageMods;
@@ -1633,24 +1621,7 @@ function App() {
         </>}
       </aside>}
 
-      {reportOpen && sessionReport && reportDisplay && <aside className="drawer report" aria-labelledby="report-title">
-        <header className="drawer-head"><h2 id="report-title">{reportInfo?.label}</h2><button className="button icon ghost" onClick={() => setReportOpen(false)} aria-label="Close"><CloseIcon /></button></header>
-        <div className="report-context"><span>{reportInfo?.savedAt}</span><span>{reportInfo?.policyLabel}</span><span>{reportInfo?.note}</span></div>
-        <div className={`note ${reportDisplay.tone}`}><strong>{reportDisplay.title}</strong><span>{reportDisplay.detail}</span><span>{reportDisplay.next}</span></div>
-        <p className="muted">Game process: {sessionReport.game_started ? "observed" : "not yet observed"} · Projection: {sessionReport.projection_visible ? "visible to the game" : "unconfirmed"} · Cleanup: {sessionReport.cleanup}</p>
-        {sessionReport.redmod && <p className="muted">REDmod: {sessionReport.redmod.phase === "gameplay" ? sessionReport.redmod.cache_reused ? "validated cached deployment" : "deployment completed" : sessionReport.redmod.phase} · Order: {sessionReport.redmod.identity?.order.join(" → ") || "awaiting Steam runtime"}</p>}
-        {sessionReport.frameworks.length > 0 && <div className="framework-list">{sessionReport.frameworks.map((framework) => <div key={framework.name}><i className={`tone-dot ${framework.state === "failed" ? "error" : framework.state === "unknown" ? "pending" : framework.state === "loaded_with_errors" ? "attention" : "ready"}`} /><strong>{framework.name}</strong><small>{framework.state === "unknown" ? "not confirmed" : framework.state === "loaded_with_errors" ? "loaded with errors" : framework.state}{framework.evidence ? ` · ${framework.evidence}` : ""}</small></div>)}</div>}
-        {!!sessionReport.worker_attempts?.length && <details open><summary>Filesystem worker lifetimes</summary>{sessionReport.worker_attempts.map(attempt => <section key={attempt.record.intent.attempt_id}>
-          <strong>{attempt.record.intent.role} · {attempt.state.replaceAll("_", " ")}</strong><p>{attempt.detail}</p>
-          <small className="muted">Worker PID {attempt.record.worker?.pid ?? "not recorded"} · Supervisor PID {attempt.record.supervisor?.pid ?? "not recorded"}{attempt.record.progress ? ` · Last startup phase: ${attempt.record.progress.phase}` : ""}</small>
-          {attempt.record.shutdown_reason && <p className="muted">Requested shutdown: {attempt.record.shutdown_reason}</p>}
-        </section>)}</details>}
-        {sessionReport.failures.failures.length > 0 && <details open><summary>Failed filesystem operations ({sessionReport.failures.failures.length})</summary>{sessionReport.failures.failures.map((failure) => <p key={`${failure.path}:${failure.operation}:${failure.errno}`}><code>{failure.path}</code><br />{failure.operation} · errno {failure.errno} · rule {failure.rule} · {failure.count} occurrence(s)</p>)}</details>}
-        {sessionReport.failures.dropped > 0 && <p className="muted">{sessionReport.failures.dropped} additional diagnostic events omitted by the retention limit.</p>}
-        {sessionReport.logs.map((log) => <details key={log.path}><summary>{log.path} {log.text ? "" : "(empty)"}</summary><pre>{log.text || "No log content was written."}</pre></details>)}
-        <details><summary>Preview diagnostic export (review paths and logs before sharing)</summary><pre>{JSON.stringify(sessionReport, null, 2)}</pre></details>
-        <footer className="drawer-foot"><span className="mono muted" data-tooltip={session.reportPath}>Retained locally</span><span className="spacer" /><button className="button small" onClick={() => void exportReport()}>Save report as JSON</button></footer>
-      </aside>}
+      {reportOpen && sessionReport && reportPresentation && <SessionReportDrawer view={reportPresentation} report={sessionReport} reportPath={session.reportPath} onClose={() => setReportOpen(false)} onSave={() => void exportReport()} />}
 
       {archiveError && <div className="toast" role="alert"><WarnIcon /><div><strong>LGMod couldn’t complete that action</strong><span>{archiveError}</span></div><button className="button icon ghost small" onClick={() => setArchiveError(null)} aria-label="Dismiss"><CloseIcon /></button></div>}
 

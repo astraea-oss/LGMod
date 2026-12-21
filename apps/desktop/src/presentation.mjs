@@ -64,10 +64,11 @@ export function reportView(report) {
   return { tone: "ready", title: report.cleanup === "unmounted" ? "Session completed and cleaned up" : "Startup checks passed", detail: report.summary, next: "" };
 }
 
+const policyVersion = (value) => Number.isInteger(value) && value > 0 ? value : null;
+
 export function reportContext(report, session) {
   const historical = !session.present;
-  const policy = Number.isInteger(report.policy_version) && report.policy_version > 0 ? report.policy_version : null;
-  const current = Number.isInteger(session.currentPolicyVersion) && session.currentPolicyVersion > 0 ? session.currentPolicyVersion : null;
+  const policy = policyVersion(report.policy_version), current = policyVersion(session.currentPolicyVersion);
   const timestamp = session.reportSavedAt;
   const date = Number.isFinite(timestamp) && timestamp > 0 ? new Date(timestamp * 1000) : null;
   const savedAt = date && Number.isFinite(date.getTime())
@@ -99,7 +100,22 @@ export function sessionReportPresentation(report, session, { seenSavedAt } = {})
     tone: summary.tone, count, headline: summary.title, seen,
     accessibleLabel: `Session diagnostics: ${severity}, ${count} ${count === 1 ? "problem" : "problems"}. ${summary.title}`,
   } : null;
-  return {alert, summary};
+  const {label, savedAt: savedLabel, policyLabel, note} = reportContext(report, session);
+  const policyMismatch = policyVersion(report.policy_version) === policyVersion(session.currentPolicyVersion) ? null : policyLabel;
+  const status = [
+    {id: "game", label: "Game ran", state: report.crash || report.exit_status === "abnormal" ? "failed" : report.game_started ? "confirmed" : "unconfirmed"},
+    {id: "projection", label: "Mods visible", state: report.projection_visible ? "confirmed" : "unconfirmed"},
+    {id: "cleanup", label: "Cleaned up", state: report.cleanup === "unmounted" ? "confirmed" : report.cleanup === "recovery_required" ? "failed" : "unconfirmed"},
+  ];
+  const {redmod: deploy} = report;
+  const redmod = deploy ? `REDmod: ${deploy.phase === "gameplay" ? deploy.cache_reused ? "validated cached deployment" : "deployment completed" : deploy.phase} · Order: ${deploy.identity?.order.join(" → ") || "awaiting Steam runtime"}` : null;
+  return {
+    alert,
+    header: {label, savedAt: savedLabel, policyMismatch, note},
+    summary,
+    status,
+    redmod,
+  };
 }
 
 export function gameStatus({ integrated, healthy, session, preparing, prepared, settingsBlocked, steamConfigured, diagnosticsFailed = false }) {

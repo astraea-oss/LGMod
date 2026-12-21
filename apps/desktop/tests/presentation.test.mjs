@@ -264,3 +264,36 @@ test("the alert's accessible name carries severity and problem count", () => {
   assert.match(warning.accessibleLabel, /warning/i);
   assert.match(warning.accessibleLabel, /1 problem\b/);
 });
+
+test("the report header names the session and shows the policy only when it differs", () => {
+  const header = (report, session) => sessionReportPresentation(report, session, {seenSavedAt: null}).header;
+  const matching = header({...cleanReport, policy_version: 5}, lastSession);
+  assert.equal(matching.label, "Last session");
+  assert.match(matching.savedAt, /2026/);
+  assert.equal(matching.policyMismatch, null);
+  const older = header({...cleanReport, policy_version: 4}, lastSession);
+  assert.match(older.policyMismatch, /4/);
+  assert.match(older.policyMismatch, /5/);
+  assert.match(older.note, /older version/);
+  assert.notEqual(header({...cleanReport}, lastSession).policyMismatch, null);
+  assert.equal(header({...cleanReport, policy_version: 5}, {...lastSession, present: true}).label, "Current session");
+});
+
+test("status labels tell confirmed evidence apart from failures and missing evidence", () => {
+  const status = (report) => Object.fromEntries(sessionReportPresentation(report, lastSession, {seenSavedAt: null}).status.map(item => [item.id, item.state]));
+  assert.deepEqual(sessionReportPresentation(cleanReport, lastSession, {seenSavedAt: null}).status.map(item => item.id), ["game", "projection", "cleanup"]);
+  assert.deepEqual(status(cleanReport), {game: "confirmed", projection: "confirmed", cleanup: "confirmed"});
+  assert.deepEqual(status({...cleanReport, game_started: false, projection_visible: false, cleanup: "mounted"}), {game: "unconfirmed", projection: "unconfirmed", cleanup: "unconfirmed"});
+  assert.equal(status({...cleanReport, cleanup: "recovery_required"}).cleanup, "failed");
+  assert.equal(status({...cleanReport, crash: {reason: "Access violation"}}).game, "failed");
+  assert.equal(status({...cleanReport, exit_status: "abnormal"}).game, "failed");
+});
+
+test("REDmod deployment details appear only when the session used REDmod", () => {
+  const redmod = (report) => sessionReportPresentation(report, lastSession, {seenSavedAt: null}).redmod;
+  assert.equal(redmod(cleanReport), null);
+  const cached = redmod({...cleanReport, redmod: {phase: "gameplay", cache_reused: true, identity: {order: ["a", "b"]}}});
+  assert.match(cached, /cached/);
+  assert.match(cached, /a → b/);
+  assert.match(redmod({...cleanReport, redmod: {phase: "build", cache_reused: false}}), /build.*awaiting Steam runtime/);
+});
