@@ -1,5 +1,5 @@
-import type {ReactNode} from "react";
-import type {SessionReportPresentation} from "./presentation.mjs";
+import {useState, type ReactNode} from "react";
+import type {SessionLog, SessionReportPresentation, SessionWorker} from "./presentation.mjs";
 
 export type SessionReport = {
   crash?: {path: string; reason: string; written_at: number} | null;
@@ -51,26 +51,49 @@ function FailuresSection({report}: {report: SessionReport}) {
   </>;
 }
 
-// Filesystem worker section, reworked by #8.
-function WorkersSection({report}: {report: SessionReport}) {
-  if (!report.worker_attempts?.length) return null;
-  return <details open><summary>Filesystem worker lifetimes</summary>{report.worker_attempts.map(attempt => <section key={attempt.record.intent.attempt_id}>
-    <strong>{attempt.record.intent.role} · {attempt.state.replaceAll("_", " ")}</strong><p>{attempt.detail}</p>
-    <small className="muted">Worker PID {attempt.record.worker?.pid ?? "not recorded"} · Supervisor PID {attempt.record.supervisor?.pid ?? "not recorded"}{attempt.record.progress ? ` · Last startup phase: ${attempt.record.progress.phase}` : ""}</small>
-    {attempt.record.shutdown_reason && <p className="muted">Requested shutdown: {attempt.record.shutdown_reason}</p>}
-  </section>)}</details>;
+// Filesystem worker section (#8): a regular exit is one collapsed line, anything else is an expanded problem.
+function WorkersSection({workers}: {workers: SessionWorker[]}) {
+  if (!workers.length) return null;
+  return <section className="report-workers" aria-label="Filesystem worker">{workers.map((worker, index) => {
+    const {workerPid, supervisorPid, lastPhase, shutdownReason} = worker.details;
+    return <details key={index} className={`report-worker${worker.regular ? "" : " problem"}`} open={!worker.regular}>
+      <summary><i className={`tone-dot ${worker.regular ? "ready" : "error"}`} /><span>{worker.summary}</span></summary>
+      <dl>
+        <dt>Worker PID</dt><dd>{workerPid ?? "not recorded"}</dd>
+        <dt>Supervisor PID</dt><dd>{supervisorPid ?? "not recorded"}</dd>
+        {lastPhase && <><dt>Last startup phase</dt><dd>{lastPhase}</dd></>}
+        {shutdownReason && <><dt>Shutdown reason</dt><dd>{shutdownReason}</dd></>}
+      </dl>
+    </details>;
+  })}</section>;
 }
 
-// Logs section, reworked by #8.
-function LogsSection({report}: {report: SessionReport}) {
-  return <>{report.logs.map((log) => <details key={log.path}><summary>{log.path} {log.text ? "" : "(empty)"}</summary><pre>{log.text || "No log content was written."}</pre></details>)}</>;
+const logLabel = (log: SessionLog) => log.hasErrors ? "has errors" : log.empty ? "empty" : `${log.lines} ${log.lines === 1 ? "line" : "lines"}`;
+
+// Logs section (#8): one heading, error logs first, empty logs behind a toggle.
+function LogsSection({logs}: {logs: SessionReportPresentation["logs"]}) {
+  const [showEmpty, setShowEmpty] = useState(false);
+  if (!logs.items.length) return null;
+  const visible = showEmpty ? logs.items : logs.items.filter(log => !log.empty);
+  return <section className="report-logs">
+    <h3>Logs ({logs.items.length})</h3>
+    {visible.map(log => <details key={log.path} className="report-log">
+      <summary><span className="report-log-name"><strong>{log.name}</strong>{log.folder && <small>{log.folder}</small>}</span><span className={`report-log-label${log.hasErrors ? " error" : ""}`}>{logLabel(log)}</span></summary>
+      <pre className="report-log-text">{log.empty ? "No log content was written." : log.text}</pre>
+    </details>)}
+    {logs.emptyCount > 0 && <button className="button small ghost" aria-pressed={showEmpty} onClick={() => setShowEmpty(value => !value)}>{showEmpty ? "Hide empty logs" : `Show empty logs (${logs.emptyCount})`}</button>}
+  </section>;
 }
 
-// Export preview and footer, reworked by #8.
+// Footer (#8): saving is the primary action; the raw export preview is a secondary toggle.
 function ReportFooter({report, reportPath, onSave}: {report: SessionReport; reportPath: string; onSave: () => void}) {
+  const [preview, setPreview] = useState(false);
   return <>
-    <details><summary>Preview diagnostic export (review paths and logs before sharing)</summary><pre>{JSON.stringify(report, null, 2)}</pre></details>
-    <footer className="drawer-foot"><span className="mono muted" data-tooltip={reportPath}>Retained locally</span><span className="spacer" /><button className="button small" onClick={onSave}>Save report as JSON</button></footer>
+    {preview && <div className="report-export"><small className="muted">Diagnostic export preview. Review paths and logs before sharing.</small><pre>{JSON.stringify(report, null, 2)}</pre></div>}
+    <footer className="drawer-foot"><span className="mono muted" data-tooltip={reportPath}>Retained locally</span><span className="spacer" />
+      <button className="button small ghost" aria-expanded={preview} onClick={() => setPreview(value => !value)}>{preview ? "Hide JSON preview" : "Preview JSON"}</button>
+      <button className="button small" onClick={onSave}>Save report as JSON</button>
+    </footer>
   </>;
 }
 
@@ -81,8 +104,8 @@ export function SessionReportDrawer({view, report, reportPath, onClose, onSave}:
     <ReportTop view={view} onClose={onClose} />
     <FrameworksSection report={report} />
     <FailuresSection report={report} />
-    <WorkersSection report={report} />
-    <LogsSection report={report} />
+    <WorkersSection workers={view.workers} />
+    <LogsSection logs={view.logs} />
     <ReportFooter report={report} reportPath={reportPath} onSave={onSave} />
   </aside>;
 }

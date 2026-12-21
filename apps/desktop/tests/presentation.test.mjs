@@ -297,3 +297,51 @@ test("REDmod deployment details appear only when the session used REDmod", () =>
   assert.match(cached, /a → b/);
   assert.match(redmod({...cleanReport, redmod: {phase: "build", cache_reused: false}}), /build.*awaiting Steam runtime/);
 });
+
+// Workers, logs and footer (#8).
+const workerAttempt = (state, overrides = {}) => ({state, detail: `Worker ${state}`, record: {intent: {role: "gameplay", attempt_id: `a-${state}`}, worker: {pid: 4242}, supervisor: {pid: 4241}, ready_ms: 10, ended_ms: 900, shutdown_reason: "session ended", progress: {phase: "mounted", path: "/tmp/m"}, ...overrides}});
+
+test("a regular worker exit collapses while an unexpected or unknown exit is a problem", () => {
+  const workers = (attempts) => sessionReportPresentation({...cleanReport, worker_attempts: attempts}, lastSession, {seenSavedAt: null}).workers;
+  assert.deepEqual(workers([]), []);
+  const [regular, unexpected, unknown] = workers([workerAttempt("expected_exit"), workerAttempt("unexpected_exit"), workerAttempt("unknown_exit")]);
+  assert.equal(regular.regular, true);
+  assert.equal(regular.role, "gameplay");
+  assert.match(regular.summary, /gameplay/);
+  assert.deepEqual(regular.details, {workerPid: 4242, supervisorPid: 4241, lastPhase: "mounted", shutdownReason: "session ended"});
+  assert.equal(unexpected.regular, false);
+  assert.equal(unknown.regular, false);
+  assert.equal(workers([workerAttempt("running")])[0].regular, true);
+  const bare = workers([workerAttempt("unexpected_exit", {worker: null, supervisor: null, progress: null, shutdown_reason: null})])[0].details;
+  assert.deepEqual(bare, {workerPid: null, supervisorPid: null, lastPhase: null, shutdownReason: null});
+});
+
+test("logs with errors come first, then non-empty, then empty, each group in capture order", () => {
+  const logs = [
+    {path: "red4ext/logs/red4ext.log", text: "loaded\nready\n"},
+    {path: "bin/x64/plugins/cyber_engine_tweaks/scripting.log", text: "   \n"},
+    {path: "r6/logs/tweakxl.log", text: "[ERROR] Cannot modify item.statModifiers"},
+    {path: "archive.log", text: ""},
+    {path: "r6/logs/redscript.log", text: "Unhandled Exception in Main"},
+    {path: "r6/logs/plain.log", text: "one line"},
+    {path: "no-text.log"},
+  ];
+  const view = sessionReportPresentation({...cleanReport, logs}, lastSession, {seenSavedAt: null}).logs;
+  assert.deepEqual(view.items.map(item => item.path), ["r6/logs/tweakxl.log", "r6/logs/redscript.log", "red4ext/logs/red4ext.log", "r6/logs/plain.log", "bin/x64/plugins/cyber_engine_tweaks/scripting.log", "archive.log", "no-text.log"]);
+  assert.equal(view.emptyCount, 3);
+  const [tweak, , red4ext, plain, scripting, archive] = view.items;
+  assert.deepEqual([tweak.name, tweak.folder, tweak.hasErrors, tweak.empty], ["tweakxl.log", "r6/logs", true, false]);
+  assert.deepEqual([archive.name, archive.folder, archive.empty, archive.hasErrors], ["archive.log", "", true, false]);
+  assert.equal(scripting.empty, true);
+  assert.equal(red4ext.lines, 2);
+  assert.equal(plain.lines, 1);
+  assert.equal(archive.lines, 0);
+  assert.equal(tweak.text, logs[2].text);
+});
+
+test("log error markers match case-insensitively and ordinary words do not", () => {
+  const hasErrors = (text) => sessionReportPresentation({...cleanReport, logs: [{path: "a.log", text}]}, lastSession, {seenSavedAt: null}).logs.items[0].hasErrors;
+  for (const text of ["[error] x", "Error: failed", "[CRITICAL] boom", "java.lang.EXCEPTION"]) assert.equal(hasErrors(text), true, text);
+  for (const text of ["0 errors reported", "error handling enabled", "critical path ok"]) assert.equal(hasErrors(text), false, text);
+  assert.deepEqual(sessionReportPresentation(cleanReport, lastSession, {seenSavedAt: null}).logs, {items: [], emptyCount: 0});
+});

@@ -6,11 +6,14 @@ export function preparationValidity(preparation: {prepared: boolean; generationI
 export function launchBlocker(state: {healthy: boolean; busy: boolean; prepared: boolean; settingsBlocked: boolean; steamConfigured: boolean; preparationReason?: string}): string;
 export function sessionView(session: {state: string; launchState: string}): {label: string; tone: string; canDeactivate: boolean; hint: string};
 export function reportView(report: {crash?: {reason: string} | null; graceful_shutdown?: boolean; summary: string; game_started: boolean; projection_visible: boolean; cleanup: string; frameworks: {name: string; state: string; evidence: string}[]; failures: {failures: {operation: string; path: string; errno: number}[]; dropped: number}; redmod?: {phase: string; deployment_only?: boolean; cache_reused?: boolean; identity?: {order: string[]}}}): View;
-type SessionReportInput = Parameters<typeof reportView>[0] & {policy_version?: number; exit_status?: string | null; worker_attempts?: {state: string}[]};
+type SessionReportInput = Parameters<typeof reportView>[0] & {policy_version?: number; exit_status?: string | null; worker_attempts?: {state: string; detail: string; record: {intent: {role: string}; worker?: {pid: number} | null; supervisor?: {pid: number} | null; progress?: {phase: string} | null; shutdown_reason?: string | null}}[]; logs?: {path: string; text?: string | null}[]};
 export type SessionAlert = {tone: "error" | "attention"; count: number; headline: string; seen: boolean; accessibleLabel: string};
 export type SessionReportHeader = {label: string; savedAt: string; policyMismatch: string | null; note: string};
 export type SessionStatusItem = {id: "game" | "projection" | "cleanup"; label: string; state: "confirmed" | "failed" | "unconfirmed"};
-export type SessionReportPresentation = {alert: SessionAlert | null; header: SessionReportHeader; summary: View; status: SessionStatusItem[]; redmod: string | null};
+export type SessionWorker = {role: string; regular: boolean; summary: string; details: {workerPid: number | null; supervisorPid: number | null; lastPhase: string | null; shutdownReason: string | null}};
+export type SessionLog = {name: string; folder: string; path: string; hasErrors: boolean; empty: boolean; lines: number; text: string};
+export type SessionReportPresentation = {alert: SessionAlert | null; header: SessionReportHeader; summary: View; status: SessionStatusItem[]; redmod: string | null;
+  workers: SessionWorker[]; logs: {items: SessionLog[]; emptyCount: number}};
 export function sessionReportPresentation(report: SessionReportInput, session: {present: boolean; reportSavedAt?: number; currentPolicyVersion?: number}, options: {seenSavedAt: number | null}): SessionReportPresentation;
 export function gameStatus(state: {integrated: boolean; healthy: boolean; session: {present: boolean; state: string; launchState: string}; preparing: boolean; prepared: boolean; settingsBlocked: boolean; steamConfigured: boolean; diagnosticsFailed?: boolean}): {label: string; tone: "ready" | "pending" | "attention" | "error" | "idle"};
 export function sourceCandidates<T extends {fileId: number}>(source: {selectedFileId: number; candidates: T[]}): T[];

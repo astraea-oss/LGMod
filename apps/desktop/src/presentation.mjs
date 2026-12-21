@@ -86,6 +86,29 @@ export function reportContext(report, session) {
 
 const regularWorkerStates = ["running", "expected_exit"];
 
+const workerView = ({state, detail, record}) => {
+  const regular = regularWorkerStates.includes(state);
+  return {
+    role: record.intent.role, regular,
+    summary: `${record.intent.role} worker · ${state.replaceAll("_", " ")}${detail ? ` · ${detail}` : ""}`,
+    details: {workerPid: record.worker?.pid ?? null, supervisorPid: record.supervisor?.pid ?? null, lastPhase: record.progress?.phase ?? null, shutdownReason: record.shutdown_reason ?? null},
+  };
+};
+
+const logErrorMarkers = /\[error\]|error:|\[critical\]|exception/i;
+
+const logView = ({path, text = ""}) => {
+  const slash = path.lastIndexOf("/");
+  const empty = !text?.trim();
+  return {
+    name: path.slice(slash + 1), folder: slash < 0 ? "" : path.slice(0, slash), path,
+    hasErrors: !empty && logErrorMarkers.test(text), empty,
+    lines: empty ? 0 : text.replace(/\n$/, "").split("\n").length, text: text ?? "",
+  };
+};
+
+const logRank = (log) => log.hasErrors ? 0 : log.empty ? 2 : 1;
+
 export function sessionReportPresentation(report, session, { seenSavedAt } = {}) {
   const summary = reportView(report);
   const savedAt = session.reportSavedAt;
@@ -107,6 +130,7 @@ export function sessionReportPresentation(report, session, { seenSavedAt } = {})
     {id: "projection", label: "Mods visible", state: report.projection_visible ? "confirmed" : "unconfirmed"},
     {id: "cleanup", label: "Cleaned up", state: report.cleanup === "unmounted" ? "confirmed" : report.cleanup === "recovery_required" ? "failed" : "unconfirmed"},
   ];
+  const logs = (report.logs ?? []).map(logView);
   const {redmod: deploy} = report;
   const redmod = deploy ? `REDmod: ${deploy.phase === "gameplay" ? deploy.cache_reused ? "validated cached deployment" : "deployment completed" : deploy.phase} · Order: ${deploy.identity?.order.join(" → ") || "awaiting Steam runtime"}` : null;
   return {
@@ -115,6 +139,8 @@ export function sessionReportPresentation(report, session, { seenSavedAt } = {})
     summary,
     status,
     redmod,
+    workers: (report.worker_attempts ?? []).map(workerView),
+    logs: {items: [...logs].sort((a, b) => logRank(a) - logRank(b)), emptyCount: logs.filter(log => log.empty).length},
   };
 }
 

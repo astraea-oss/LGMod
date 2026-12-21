@@ -472,3 +472,23 @@ code, pre, .mono { font-family: var(--mono); }
 .batch-update-choice { display: grid; gap: 4px; margin: 4px 0 6px; }
 .batch-update-choice select { max-width: 100%; }
 .mod-name-cell .version-count { margin-left: 8px; }
+/* Session report: workers, logs and footer (#8) */
+.report-workers, .report-logs { display: grid; gap: 6px; }
+.report-worker { padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; }
+.report-worker > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; overflow-wrap: anywhere; }
+.report-worker.problem { border-color: rgba(255, 122, 122, .35); background: rgba(255, 122, 122, .05); }
+.report-worker.problem > summary { color: var(--red); }
+.report-worker dl { display: grid; grid-template-columns: max-content 1fr; gap: 3px 12px; margin: 8px 0 0; font-size: 11.5px; }
+.report-worker dt { color: var(--dim); }
+.report-worker dd { margin: 0; overflow-wrap: anywhere; }
+.report-logs h3 { margin: 0; font-size: 13px; }
+.report-log > summary { display: flex; align-items: baseline; gap: 10px; padding: 4px 0; cursor: pointer; }
+.report-log-name { display: flex; flex: 1; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; overflow-wrap: anywhere; }
+.report-log-name strong { color: var(--text); font-size: 12px; font-weight: 600; }
+.report-log-name small { color: var(--dim); font-size: 11px; }
+.report-log-label { flex: none; color: var(--muted); font-size: 11px; }
+.report-log-label.error { color: var(--red); }
+.drawer pre.report-log-text { max-height: 240px; overflow: auto; font-family: var(--mono); white-space: pre; }
+.report-logs > .button { justify-self: start; }
+.report-export { display: grid; gap: 6px; }
+.drawer-foot .button { flex: none; }
