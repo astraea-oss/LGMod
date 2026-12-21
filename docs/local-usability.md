@@ -40,8 +40,11 @@ decoration-free window are retained.
 Overview retains the launch plan, collapsed Steam setup status, retained-settings
 compatibility and last-session summary, including healthy results. Only the
 miniature mod list is removed; mod management stays in Mods. Active sessions and
-operations still appear, errors keep their cross-tab banner, and full reports
-remain accessible from the summary or game actions menu.
+operations still appear. When the last report has errors or warnings, a
+warning button beside the game actions shows the problem count and opens the
+session report drawer; it dims once that report has been opened. The drawer
+groups status, frameworks, failed filesystem operations, worker exits and logs,
+and full reports also remain accessible from the summary or game actions menu.
 
 ## Settings
 

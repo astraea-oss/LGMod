@@ -337,8 +337,8 @@ code, pre, .mono { font-family: var(--mono); }
 .button.report-alert { position: relative; flex: none; border-color: transparent; color: var(--bg); }
 .button.report-alert.error { background: var(--red); }
 .button.report-alert.attention { background: var(--amber); }
-.button.report-alert.error:hover:not(:disabled) { border-color: transparent; background: #ff9595; }
-.button.report-alert.attention:hover:not(:disabled) { border-color: transparent; background: #f5d27f; }
+.button.report-alert.error:hover:not(:disabled) { border-color: transparent; background: color-mix(in srgb, var(--red) 80%, var(--text)); }
+.button.report-alert.attention:hover:not(:disabled) { border-color: transparent; background: color-mix(in srgb, var(--amber) 80%, var(--text)); }
 .button.report-alert.seen { background: none; }
 .button.report-alert.seen.error { border-color: rgba(255, 122, 122, .45); color: var(--red); }
 .button.report-alert.seen.attention { border-color: rgba(240, 198, 97, .45); color: var(--amber); }
@@ -484,7 +484,7 @@ code, pre, .mono { font-family: var(--mono); }
 .batch-update-choice { display: grid; gap: 4px; margin: 4px 0 6px; }
 .batch-update-choice select { max-width: 100%; }
 .mod-name-cell .version-count { margin-left: 8px; }
-/* Session report: workers, logs and footer (#8) */
+/* Session report: workers, logs and footer */
 .report-workers, .report-logs { display: grid; gap: 6px; }
 .report-worker { padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; }
 .report-worker > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; overflow-wrap: anywhere; }

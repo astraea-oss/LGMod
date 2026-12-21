@@ -1,12 +1,13 @@
 import {ModTable} from './ModTable';
-import {SessionReportDrawer, type SessionReport} from './SessionReportDrawer';
+import {SessionReportDrawer} from './SessionReportDrawer';
+import {LibraryIcon, DownloadIcon, SettingsIcon, RefreshIcon, SearchIcon, PlayIcon, PlusIcon, CaretIcon, MoreIcon, CheckIcon, WarnIcon, ShieldIcon, CloseIcon, CopyIcon} from './icons';
 import {NexusUpdateDetails, updateLabel, type NexusUpdate} from './NexusUpdateDetails';
 import {GameListSkeleton,LibraryPageSkeleton,SkeletonBlock} from './LibrarySkeleton';
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { launchBlocker as explainLaunchBlocker, preparationIssue, preparationValidity, sessionView, sessionReportPresentation, gameStatus, overviewVisibility, sourceCandidates, sourceNeedsChoice } from "./presentation.mjs";
+import { launchBlocker as explainLaunchBlocker, preparationIssue, preparationValidity, sessionView, sessionReportPresentation, type SessionReport, gameStatus, overviewVisibility, sourceCandidates, sourceNeedsChoice } from "./presentation.mjs";
 import { modColumns, normaliseModColumns, sortMods, type ColumnId } from "./mod-columns.mjs";
 import { previewBatch, importBatch, type BatchEntry } from "./batch-import.mjs";
 import { MinecraftLibrary } from "./MinecraftLibrary";
@@ -235,24 +236,6 @@ function useGameArt(gameId: string | undefined, kind: ArtKind) {
   return url;
 }
 
-function Icon({ children, size = 16 }: { children: ReactNode; size?: number }) {
-  return <svg className="icon" width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">{children}</svg>;
-}
-const LibraryIcon = () => <Icon size={19}><rect x="4" y="4" width="6.5" height="6.5" rx="1.6" /><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6" /><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6" /><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6" /></Icon>;
-const DownloadIcon = () => <Icon size={19}><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14" /></Icon>;
-const SettingsIcon = () => <Icon size={19}><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z" /></Icon>;
-const RefreshIcon = () => <Icon><path d="M19.5 11.5a7.5 7.5 0 1 0-2.2 5.3" /><path d="M19.5 4.5v7h-7" /></Icon>;
-const SearchIcon = () => <Icon size={14}><circle cx="11" cy="11" r="6.5" /><path d="m20 20-4.2-4.2" /></Icon>;
-const PlayIcon = () => <Icon size={14}><path className="filled" d="M8 5.5v13l10.5-6.5L8 5.5Z" /></Icon>;
-const PlusIcon = () => <Icon size={14}><path d="M12 5v14M5 12h14" /></Icon>;
-const CaretIcon = () => <Icon size={14}><path d="m6.5 9.5 5.5 5.5 5.5-5.5" /></Icon>;
-const MoreIcon = () => <Icon><circle className="filled" cx="5.5" cy="12" r="1.2" /><circle className="filled" cx="12" cy="12" r="1.2" /><circle className="filled" cx="18.5" cy="12" r="1.2" /></Icon>;
-const CheckIcon = () => <Icon size={14}><path d="m5 12.5 4.5 4.5L19 7.5" /></Icon>;
-const WarnIcon = () => <Icon size={14}><path d="M12 4 2.8 19.5h18.4L12 4Z" /><path d="M12 10v4.5M12 17.2v.1" /></Icon>;
-const ShieldIcon = () => <Icon size={14}><path d="M12 3.5 5 6v5.5c0 4.5 3 7.7 7 9 4-1.3 7-4.5 7-9V6l-7-2.5Z" /><path d="m9 12 2.2 2.2L15.5 10" /></Icon>;
-const CloseIcon = () => <Icon><path d="M6.5 6.5l11 11M17.5 6.5l-11 11" /></Icon>;
-const CopyIcon = () => <Icon size={14}><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3" /></Icon>;
-
 function Mark() {
   return (
     <svg className="mark" viewBox="96 30 320 410" aria-label="LGMod">
@@ -420,14 +403,7 @@ function App() {
   const closeMenu = useCallback(() => setMenu(null), []);
   const [reportOpen, setReportOpen] = useState(false);
   const [reportSeenAt, setReportSeenAt] = useState<number | null>(readReportSeen);
-  const openedReportSavedAt = reportOpen ? session.reportSavedAt : undefined;
-  useEffect(() => {
-    if (!Number.isFinite(openedReportSavedAt)) return;
-    const savedAt = openedReportSavedAt as number;
-    setReportSeenAt(current => current !== null && current >= savedAt ? current : savedAt);
-    try { localStorage.setItem(reportSeenKey, JSON.stringify(savedAt)); }
-    catch { /* Seen state stays in memory when webview storage is unavailable. */ }
-  }, [openedReportSavedAt]);
+  const [reportSeenSessionId, setReportSeenSessionId] = useState<string | null>(null);
   const [section, setSection] = useState<"library" | "settings">("library");
   useEffect(() => { setModMenu(null); setDeleteTarget(null); }, [actionGameId, section, tab]);
   const [preferences, setPreferences] = useState<DesktopPreferences | null>(null);
@@ -661,9 +637,20 @@ function App() {
   const preparationReason = preparationIssue(preparation, games.find(item => item.gameId === integrationGameId)?.buildId);
   const launchBlocker = explainLaunchBlocker({ healthy, busy: busyAction !== null, prepared: preparation.prepared, settingsBlocked, steamConfigured, preparationReason });
   const sessionDisplay = sessionView(session);
-  const reportPresentation = sessionReport ? sessionReportPresentation(sessionReport, session, {seenSavedAt: reportSeenAt}) : null;
-  const reportDisplay = reportPresentation?.summary ?? null, reportAlert = reportPresentation?.alert ?? null;
+  const reportPresentation = sessionReport ? sessionReportPresentation(sessionReport, session, {seenSavedAt: reportSeenAt, seenSessionId: reportSeenSessionId}) : null;
+  const reportSummary = reportPresentation?.summary ?? null, reportAlert = reportPresentation?.alert ?? null;
   const reportInfo = reportPresentation?.header ?? null;
+  const seenOnOpen = reportOpen ? reportPresentation?.seenSavedAtOnOpen ?? null : null;
+  const unsavedReportOpened = reportOpen && reportPresentation !== null && seenOnOpen === null ? sessionReport?.session_id ?? null : null;
+  useEffect(() => {
+    // A report without a save time stays seen in memory for the rest of this app session.
+    if (unsavedReportOpened) setReportSeenSessionId(unsavedReportOpened);
+    if (seenOnOpen === null) return;
+    const seenAt = Math.max(readReportSeen() ?? seenOnOpen, seenOnOpen);
+    setReportSeenAt(seenAt);
+    try { localStorage.setItem(reportSeenKey, JSON.stringify(seenAt)); }
+    catch { /* Seen state stays in memory when webview storage is unavailable. */ }
+  }, [seenOnOpen, unsavedReportOpened]);
   const game = games.find((item) => item.gameId === selectedGameId) ?? games.find((item) => item.gameId === integrationGameId) ?? games[0];
   const minecraftSelected = selectedGameId === "family:minecraft";
   const integrated = !minecraftSelected && Boolean(game) && game.gameId === integrationGameId && game.capabilities.manageMods;
@@ -684,7 +671,7 @@ function App() {
     return () => { stopped = true; };
   }, [healthy, integrated, mods, sourceReviewsRefresh]);
   const statusFor = (item: GameSummary) => gameStatus({
-    integrated: item.gameId === integrationGameId, healthy, session, preparing: busyAction === "prepare", prepared: preparation.prepared, settingsBlocked, steamConfigured, diagnosticsFailed: reportDisplay?.tone === "error",
+    integrated: item.gameId === integrationGameId, healthy, session, preparing: busyAction === "prepare", prepared: preparation.prepared, settingsBlocked, steamConfigured, diagnosticsFailed: reportAlert?.tone === "error",
   });
   const enabledCount = mods.filter((item) => item.enabled).length;
   const activeTab: GameTab = integrated ? tab : "overview";
@@ -1357,10 +1344,10 @@ function App() {
             </div>;
           })}
         </section>}
-        {overviewPanels.report && sessionReport && reportDisplay && <section className="card">
+        {overviewPanels.report && sessionReport && reportSummary && <section className="card">
           <div className="card-head"><strong>{reportInfo?.label}</strong><span className="spacer" /><button className="button small ghost" onClick={() => setReportOpen(true)}>Report</button></div>
           <p className="report-context muted">{reportInfo?.savedAt}</p>
-          <div className="report-line"><i className={`tone-dot ${reportDisplay.tone}`} /><div><strong>{reportDisplay.title}</strong><small>{reportDisplay.detail}</small></div></div>
+          <div className="report-line"><i className={`tone-dot ${reportSummary.tone}`} /><div><strong>{reportSummary.title}</strong><small>{reportSummary.detail}</small></div></div>
         </section>}
       </div>
     </div>
@@ -1621,7 +1608,7 @@ function App() {
         </>}
       </aside>}
 
-      {reportOpen && sessionReport && reportPresentation && <SessionReportDrawer view={reportPresentation} report={sessionReport} reportPath={session.reportPath} onClose={() => setReportOpen(false)} onSave={() => void exportReport()} />}
+      {reportOpen && sessionReport && reportPresentation && <SessionReportDrawer view={reportPresentation} exportPreview={JSON.stringify(sessionReport, null, 2)} reportPath={session.reportPath} onClose={() => setReportOpen(false)} onSave={() => void exportReport()} />}
 
       {archiveError && <div className="toast" role="alert"><WarnIcon /><div><strong>LGMod couldn’t complete that action</strong><span>{archiveError}</span></div><button className="button icon ghost small" onClick={() => setArchiveError(null)} aria-label="Dismiss"><CloseIcon /></button></div>}
 

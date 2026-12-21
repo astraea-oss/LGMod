@@ -168,6 +168,33 @@ test("secondary theme text has readable contrast on every base surface", () => {
     assert.ok(ratio >= 4.5, `${text} on ${surface}: ${ratio.toFixed(2)}:1`);
   }
 });
+
+test("the diagnostics alert button keeps readable text at rest and on hover, using only tone tokens", () => {
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  const color = name => css.match(new RegExp(`--${name}: (#[a-f0-9]{6});`))[1];
+  const rgb = hex => hex.slice(1).match(/../g).map(value => parseInt(value, 16));
+  const luminance = channels => {
+    const [r, g, b] = channels.map(value => { const c = value / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; });
+    return r * 0.2126 + g * 0.7152 + b * 0.0722;
+  };
+  const contrast = (a, b) => { const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x); return (hi + 0.05) / (lo + 0.05); };
+  const rule = selector => css.match(new RegExp(`${selector.replace(/[.()]/g, "\\$&")} \\{([^}]*)\\}`))[1];
+  const background = value => {
+    const token = value.match(/^var\(--([a-z-]+)\)$/);
+    if (token) return rgb(color(token[1]));
+    const mix = value.match(/^color-mix\(in srgb, var\(--([a-z-]+)\) (\d+)%, var\(--([a-z-]+)\)\)$/);
+    assert.ok(mix, `alert background must be a tone token or a color-mix of tokens: ${value}`);
+    const [a, b, weight] = [rgb(color(mix[1])), rgb(color(mix[3])), Number(mix[2]) / 100];
+    return a.map((channel, index) => channel * weight + b[index] * (1 - weight));
+  };
+  assert.match(rule(".button.report-alert"), /color: var\(--bg\);/);
+  const text = rgb(color("bg"));
+  for (const tone of ["error", "attention"]) for (const selector of [`.button.report-alert.${tone}`, `.button.report-alert.${tone}:hover:not(:disabled)`]) {
+    const value = rule(selector).match(/background: ([^;]+);/)[1].trim();
+    const ratio = contrast(text, background(value));
+    assert.ok(ratio >= 4.5, `${selector}: ${ratio.toFixed(2)}:1`);
+  }
+});
 test("launch gating explains setup, cached preparation and incompatible state", () => {
   const ready = { healthy: true, busy: false, prepared: true, settingsBlocked: false, steamConfigured: true };
   assert.equal(launchBlocker(ready), "");
@@ -236,7 +263,24 @@ test("an opened report stays quiet until a newer report is saved", () => {
   assert.equal(seen(lastSession.reportSavedAt - 60), false);
   assert.equal(seen(lastSession.reportSavedAt), true);
   assert.equal(seen(lastSession.reportSavedAt + 60), true);
-  assert.equal(sessionReportPresentation(report, {present: false}, {seenSavedAt: 1791976201}).alert.seen, false);
+});
+
+test("opening a report never lowers the stored seen time", () => {
+  const report = {...cleanReport, failures: {failures: [erofs], dropped: 0}};
+  const onOpen = (seenSavedAt, session = lastSession) => sessionReportPresentation(report, session, {seenSavedAt}).seenSavedAtOnOpen;
+  assert.equal(onOpen(null), lastSession.reportSavedAt);
+  assert.equal(onOpen(lastSession.reportSavedAt - 60), lastSession.reportSavedAt);
+  assert.equal(onOpen(lastSession.reportSavedAt + 60), lastSession.reportSavedAt + 60);
+  assert.equal(onOpen(lastSession.reportSavedAt + 60, {present: false}), null);
+});
+
+test("a report without a save time stays seen in memory once opened", () => {
+  const report = {...cleanReport, failures: {failures: [erofs], dropped: 0}};
+  const seen = (options) => sessionReportPresentation(report, {present: false}, options).alert.seen;
+  assert.equal(seen({seenSavedAt: 1791976201}), false);
+  assert.equal(seen({seenSavedAt: null, seenSessionId: "another"}), false);
+  assert.equal(seen({seenSavedAt: null, seenSessionId: report.session_id}), true);
+  assert.equal(sessionReportPresentation(report, lastSession, {seenSavedAt: null, seenSessionId: report.session_id}).alert.seen, false);
 });
 
 test("the alert counts distinct problems, not occurrences, and is never zero", () => {
@@ -253,6 +297,12 @@ test("the alert counts distinct problems, not occurrences, and is never zero", (
   assert.equal(count({...cleanReport, frameworks: [{name: "TweakXL", state: "loaded_with_errors", evidence: "bad"}]}), 1);
   assert.equal(count({...cleanReport, failures: {failures: [], dropped: 3}}), 1);
   assert.equal(count({...cleanReport, cleanup: "recovery_required"}), 1);
+  assert.equal(count({...cleanReport, failures: {failures: [erofs], dropped: 3}}), 2);
+  assert.equal(count({...cleanReport, cleanup: "recovery_required", failures: {failures: [erofs], dropped: 0}}), 2);
+  const tweak = (name) => ({name, state: "loaded_with_errors", evidence: "bad"});
+  assert.equal(count({...cleanReport, frameworks: [tweak("TweakXL"), tweak("ArchiveXL")]}), 2);
+  for (const report of [{...cleanReport, crash: {reason: "x"}}, {...cleanReport, exit_status: "abnormal"}, {...cleanReport, worker_attempts: [attempt("unknown_exit", "z")]}, {...cleanReport, frameworks: [{name: "CET", state: "failed", evidence: ""}]}])
+    assert.equal(count(report), 1);
 });
 
 test("the alert's accessible name carries severity and problem count", () => {
@@ -285,8 +335,26 @@ test("status labels tell confirmed evidence apart from failures and missing evid
   assert.deepEqual(status(cleanReport), {game: "confirmed", projection: "confirmed", cleanup: "confirmed"});
   assert.deepEqual(status({...cleanReport, game_started: false, projection_visible: false, cleanup: "mounted"}), {game: "unconfirmed", projection: "unconfirmed", cleanup: "unconfirmed"});
   assert.equal(status({...cleanReport, cleanup: "recovery_required"}).cleanup, "failed");
-  assert.equal(status({...cleanReport, crash: {reason: "Access violation"}}).game, "failed");
-  assert.equal(status({...cleanReport, exit_status: "abnormal"}).game, "failed");
+  const statusTones = Object.fromEntries(sessionReportPresentation({...cleanReport, projection_visible: false, cleanup: "recovery_required"}, lastSession, {seenSavedAt: null}).status.map(item => [item.id, [item.tone, item.stateLabel]]));
+  assert.deepEqual(statusTones, {game: ["ready", "confirmed"], projection: ["idle", "not confirmed"], cleanup: ["error", "failed"]});
+});
+
+test("a crash or abnormal exit still means the game ran, and the summary carries the failure", () => {
+  const view = (report) => sessionReportPresentation(report, lastSession, {seenSavedAt: null});
+  const crashed = view({...cleanReport, crash: {reason: "Access violation"}});
+  assert.equal(crashed.status[0].state, "confirmed");
+  assert.deepEqual([crashed.summary.tone, crashed.summary.title, crashed.alert.tone], ["error", "Cyberpunk crashed", "error"]);
+  const abnormal = view({...cleanReport, exit_status: "abnormal"});
+  assert.equal(abnormal.status[0].state, "confirmed");
+  assert.deepEqual([abnormal.summary.title, abnormal.alert.tone], ["Game exited abnormally", "error"]);
+  assert.equal(view({...cleanReport, game_started: false, crash: {reason: "x"}}).status[0].state, "unconfirmed");
+});
+
+test("mods visible has no failure signal in the report, so it is only confirmed or unconfirmed", () => {
+  const projection = (report) => sessionReportPresentation(report, lastSession, {seenSavedAt: null}).status.find(item => item.id === "projection").state;
+  for (const report of [{...cleanReport, crash: {reason: "x"}}, {...cleanReport, exit_status: "abnormal"}, {...cleanReport, cleanup: "recovery_required"}, {...cleanReport, failures: {failures: [erofs], dropped: 2}}, {...cleanReport, game_started: false}])
+    assert.equal(projection(report), "confirmed");
+  assert.equal(projection({...cleanReport, projection_visible: false, crash: {reason: "x"}, cleanup: "recovery_required"}), "unconfirmed");
 });
 
 test("REDmod deployment details appear only when the session used REDmod", () => {
@@ -298,7 +366,6 @@ test("REDmod deployment details appear only when the session used REDmod", () =>
   assert.match(redmod({...cleanReport, redmod: {phase: "build", cache_reused: false}}), /build.*awaiting Steam runtime/);
 });
 
-// Workers, logs and footer (#8).
 const workerAttempt = (state, overrides = {}) => ({state, detail: `Worker ${state}`, record: {intent: {role: "gameplay", attempt_id: `a-${state}`}, worker: {pid: 4242}, supervisor: {pid: 4241}, ready_ms: 10, ended_ms: 900, shutdown_reason: "session ended", progress: {phase: "mounted", path: "/tmp/m"}, ...overrides}});
 
 test("a regular worker exit collapses while an unexpected or unknown exit is a problem", () => {
@@ -337,6 +404,9 @@ test("logs with errors come first, then non-empty, then empty, each group in cap
   assert.equal(plain.lines, 1);
   assert.equal(archive.lines, 0);
   assert.equal(tweak.text, logs[2].text);
+  assert.deepEqual([tweak.label, red4ext.label, plain.label, archive.label], ["has errors · 1 line", "2 lines", "1 line", "empty"]);
+  const long = sessionReportPresentation({...cleanReport, logs: [{path: "a.log", text: `[error] x\n${"line\n".repeat(119)}`}]}, lastSession, {seenSavedAt: null}).logs.items[0];
+  assert.equal(long.label, "has errors · 120 lines");
 });
 
 test("log error markers match case-insensitively and ordinary words do not", () => {
@@ -346,7 +416,6 @@ test("log error markers match case-insensitively and ordinary words do not", () 
   assert.deepEqual(sessionReportPresentation(cleanReport, lastSession, {seenSavedAt: null}).logs, {items: [], emptyCount: 0});
 });
 
-// #7: frameworks and failed filesystem operations.
 test("problem frameworks come first and healthy ones collapse, with unconfirmed never healthy", () => {
   const frameworks = (list) => sessionReportPresentation({...cleanReport, frameworks: list}, lastSession, {seenSavedAt: null}).frameworks;
   const view = frameworks([
