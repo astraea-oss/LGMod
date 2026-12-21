@@ -15,7 +15,7 @@ function fixture() {
   const root = mkdtempSync(join(tmpdir(), "lgmod-launch-"));
   const buildTarget=spawnSync("rustc",["-vV"],{encoding:"utf8"}).stdout.match(/^host: (.+)$/m)[1];
   for (const directory of ["scripts", "target/debug", "commands", "state", "apps/desktop/node_modules"]) mkdirSync(join(root, directory), {recursive:true});
-  for (const script of ["launch-testing", "rebuild-testing", "package-linux"]) cpSync(new URL(`../${script}`, import.meta.url), join(root, "scripts", script));
+  for (const script of ["launch-testing", "rebuild-testing", "package-linux", "build-target.sh"]) cpSync(new URL(`../${script}`, import.meta.url), join(root, "scripts", script));
   const executable = (path, source) => writeFileSync(path, `#!/bin/sh\n${source}\n`, {mode:0o755});
   for (const binary of testingBinaries) executable(join(root,"target/debug",binary), 'if [ -e /proc/self/fd/9 ]; then exit 98; fi; printf "%s\\n" "$*" > "$LGM_TEST_APP_STARTED"');
   for (const command of ["npm", "cargo", "node", "npx"]) executable(join(root,"commands",command), 'echo forbidden > "$LGM_TEST_TOOL_CALLED"; exit 97');
@@ -269,7 +269,7 @@ test("package staging cleanup and package builds share a lock", () => {
     assert.equal(existsSync(f.env.LGM_TEST_BUILD_LOG),false);
     const packaged=spawnSync("flock",["-x",lock,"bash",join(f.root,"scripts/package-linux")],{env:f.env,encoding:"utf8",timeout:10000});
     assert.equal(packaged.status,1);
-    assert.match(packaged.stderr,/Another LGMod package or staging cleanup/);
+    assert.match(packaged.stderr,/Another LGMod package or testing rebuild holds the package lock/);
     assert.equal(readFileSync(marker,"utf8"),"active");
     assert.equal(existsSync(f.env.LGM_TEST_TOOL_CALLED),false);
   } finally {f.cleanup();}
@@ -282,5 +282,70 @@ test("legacy daemon launch locks do not prevent the new fast launcher from start
     assert.equal(result.status,0,result.stderr);
     assert.equal(existsSync(f.env.LGM_TEST_APP_STARTED),true);
     assert.equal(existsSync(f.env.LGM_TEST_TOOL_CALLED),false);
+  } finally {f.cleanup();}
+});
+
+test("a linked host directory cannot redirect cleanup into a running external tree", () => {
+  const f=fixture();
+  let running;
+  try {
+    f.fakePruning();
+    f.fakeBuild();
+    const external=join(f.root,"external");
+    mkdirSync(join(external,"debug"),{recursive:true});
+    const sentinel=join(external,"debug/sentinel");
+    writeFileSync(sentinel,"keep");
+    const binary=join(external,"debug/lgm");
+    cpSync("/bin/sleep",binary);
+    running=spawn(binary,["30"],{stdio:"ignore"});
+    symlinkSync(external,join(f.root,"target",f.buildTarget),"dir");
+    const result=f.run("rebuild-testing");
+    assert.equal(result.status,1,result.stderr);
+    assert.match(result.stderr,/Refusing symlinked build path/);
+    assert.equal(readFileSync(sentinel,"utf8"),"keep");
+    assert.equal(existsSync(f.env.LGM_TEST_BUILD_LOG),false);
+  } finally {
+    running?.kill();
+    f.cleanup();
+  }
+});
+
+test("both builds reject target pointing back to the checkout before locking", () => {
+  const f=fixture(); try {
+    renameSync(join(f.root,"target"),join(f.root,"original"));
+    symlinkSync(".",join(f.root,"target"),"dir");
+    const sentinel=join(f.root,"lgmod-package-abcdef");
+    mkdirSync(sentinel);
+    writeFileSync(join(sentinel,".lgmod-stage"),"");
+    for(const script of ["package-linux","rebuild-testing"]) {
+      const result=f.run(script);
+      assert.equal(result.status,1,result.stderr);
+      assert.match(result.stderr,/Refusing unsafe LGMod target directory/);
+      assert.ok(existsSync(sentinel));
+      assert.equal(existsSync(join(f.root,"lgmod-package.lock")),false);
+      assert.equal(existsSync(f.env.LGM_TEST_TOOL_CALLED),false);
+    }
+  } finally {f.cleanup();}
+});
+
+test("pruning removes generated stages and preserves unrelated names and links", () => {
+  const f=fixture(); try {
+    f.fakePruning();
+    f.fakeBuild();
+    const stage=name=>join(f.root,"target","lgmod-package-"+name);
+    mkdirSync(stage("old123"));
+    writeFileSync(join(stage("old123"),".lgmod-stage"),"");
+    const legacy=join(stage("old456"),"LGMod-0.1-linux");
+    mkdirSync(join(legacy,"bin"),{recursive:true});
+    for(const file of ["manifest.json","SHA256SUMS","bin/lgmod-desktop"]) writeFileSync(join(legacy,file),"");
+    mkdirSync(stage("active"));
+    writeFileSync(stage("notes1"),"keep");
+    symlinkSync(stage("active"),stage("linked"),"dir");
+    const result=f.run("rebuild-testing");
+    assert.equal(result.status,0,result.stderr);
+    assert.equal(existsSync(stage("old123")),false);
+    assert.equal(existsSync(stage("old456")),false);
+    assert.ok(existsSync(stage("linked")));
+    assert.equal(readFileSync(stage("notes1"),"utf8"),"keep");
   } finally {f.cleanup();}
 });

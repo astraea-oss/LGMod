@@ -10,17 +10,9 @@ for tool in npm cargo rustc flock cmp; do
     exit 1
   fi
 done
-build_target="$(rustc -vV | sed -n 's/^host: //p')"
-target_root="$repo_root/target"
-mkdir -p "$target_root"
-# /proc reports physical executable paths and du follows a resolved target, so
-# logical checkout/target symlinks cannot bypass the running-process or size checks.
-target_root="$(cd "$target_root" && pwd -P)"
-if [[ "$target_root" == "/" || "$target_root" == "$repo_root" ]]; then
-  echo "Refusing unsafe LGMod target directory: $target_root" >&2
-  exit 1
-fi
-exec 9>"$target_root/testing-rebuild.lock"
+source "$repo_root/scripts/build-target.sh"
+prepare_build_target
+exec 9>>"$target_root/testing-rebuild.lock"
 if ! flock -n 9; then echo "Another LGMod rebuild is already running." >&2; exit 1; fi
 
 testing_binaries=(lgmod-desktop lgmd lgm lgmfs)
@@ -54,8 +46,7 @@ trap 'exit 143' TERM
 # Package builds run the same frontend build before embedding. Hold this lock
 # through cleanup, frontend generation and Cargo embedding so neither process
 # can clear the other's assets or staging directories.
-exec 8>"$target_root/lgmod-package.lock"
-if ! flock -n 8; then echo "Another LGMod package or testing rebuild holds the package lock." >&2; exit 1; fi
+lock_package_build
 
 # Cargo never removes stale artifacts, so target/debug grows without bound.
 # Above the cap, drop the dev cache here, under the rebuild lock and right
@@ -100,7 +91,7 @@ if (( prune )); then
   (cd "$repo_root" && cargo clean --profile dev --target-dir "$target_root")
   # Cargo cleans only the unqualified debug directory here, even with --target.
   rm -rf "$target_root/$build_target/debug"
-  rm -rf "$target_root"/lgmod-package-*
+  clean_package_stages
 fi
 
 if [[ ! -d "$repo_root/apps/desktop/node_modules" ]]; then

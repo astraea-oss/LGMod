@@ -3,10 +3,9 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$repo_root"
 if [[ "$(uname -s)" != Linux ]]; then echo "LGMod packages currently support Linux only." >&2; exit 1; fi
-mkdir -p "$repo_root/target"
-exec 8>"$repo_root/target/lgmod-package.lock"
-if ! flock -n 8; then echo "Another LGMod package or staging cleanup is already running." >&2; exit 1; fi
-build_target="$(rustc -vV | sed -n 's/^host: //p')"
+source "$repo_root/scripts/build-target.sh"
+prepare_build_target
+lock_package_build
 package_version="$(node -p 'JSON.parse(require("fs").readFileSync("apps/desktop/package.json", "utf8")).version')"
 cargo build --locked --release -p lgmd -p lgm -p lgmfs
 mkdir -p apps/desktop/src-tauri/binaries
@@ -20,8 +19,9 @@ npx --no-install tauri build --ci --config src-tauri/tauri.bundle.conf.json --bu
 cd "$repo_root"
 package_name="LGMod-$package_version-$build_target"
 # Keep only the newest staging tree; older ones accumulated without bound.
-rm -rf "$repo_root"/target/lgmod-package-*
-package_stage="$(mktemp -d "$repo_root/target/lgmod-package-XXXXXX")"
+clean_package_stages
+package_stage="$(mktemp -d "$target_root/lgmod-package-XXXXXX")"
+: > "$package_stage/.lgmod-stage"
 mkdir -p "$package_stage/$package_name/bin" "$package_stage/$package_name/share"
 for binary in lgmod-desktop lgmd lgm lgmfs; do
   install -m 755 "target/release/$binary" "$package_stage/$package_name/bin/$binary"
