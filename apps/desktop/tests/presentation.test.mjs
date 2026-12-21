@@ -297,3 +297,62 @@ test("REDmod deployment details appear only when the session used REDmod", () =>
   assert.match(cached, /a → b/);
   assert.match(redmod({...cleanReport, redmod: {phase: "build", cache_reused: false}}), /build.*awaiting Steam runtime/);
 });
+
+// #7: frameworks and failed filesystem operations.
+test("problem frameworks come first and healthy ones collapse, with unconfirmed never healthy", () => {
+  const frameworks = (list) => sessionReportPresentation({...cleanReport, frameworks: list}, lastSession, {seenSavedAt: null}).frameworks;
+  const view = frameworks([
+    {name: "CET", state: "initialized", evidence: "Initialized"},
+    {name: "TweakXL", state: "loaded_with_errors", evidence: "3 tweaks failed to apply in r6/tweaks/a.yaml"},
+    {name: "ArchiveXL", state: "loaded", evidence: ""},
+    {name: "AppearanceRuntimePlugin", state: "failed", evidence: "missing dependency"},
+    {name: "RED4ext", state: "unknown", evidence: ""},
+  ]);
+  assert.deepEqual(view.problems.map(item => item.name), ["TweakXL", "AppearanceRuntimePlugin", "RED4ext"]);
+  assert.deepEqual(view.healthy.map(item => item.name), ["CET", "ArchiveXL"]);
+  assert.equal(view.problems[0].evidence, "3 tweaks failed to apply in r6/tweaks/a.yaml");
+  assert.deepEqual(view.problems.map(item => item.tone), ["attention", "error", "pending"]);
+  assert.match(view.problems[2].label, /not confirmed/);
+  assert.match(view.problems[0].label, /loaded with errors/);
+  assert(view.healthy.every(item => item.tone === "ready"));
+  assert.deepEqual(frameworks([]), {problems: [], healthy: []});
+});
+
+const failureItems = (failures, dropped = 0) => sessionReportPresentation({...cleanReport, failures: {failures, dropped}}, lastSession, {seenSavedAt: null}).failures;
+
+test("failed paths split into file name and folder", () => {
+  const [nested, bare] = failureItems([erofs, {...erofs, path: "db.sqlite3"}]).items;
+  assert.equal(nested.name, "db.sqlite3");
+  assert.equal(nested.folder, "bin/x64/plugins/cyber_engine_tweaks/mods/a");
+  assert.equal(bare.name, "db.sqlite3");
+  assert.equal(bare.folder, "");
+});
+
+test("errno codes get plain names and unknown codes fall back to the number", () => {
+  const label = (errno) => failureItems([{...erofs, errno}]).items[0].errnoLabel;
+  const known = {1: "EPERM", 2: "ENOENT", 5: "EIO", 13: "EACCES", 16: "EBUSY", 17: "EEXIST", 18: "EXDEV", 20: "ENOTDIR", 21: "EISDIR", 28: "ENOSPC", 30: "EROFS", 36: "ENAMETOOLONG", 39: "ENOTEMPTY"};
+  for (const [errno, symbol] of Object.entries(known)) assert.match(label(Number(errno)), new RegExp(`\\(${symbol}\\)$`));
+  assert.equal(label(30), "read-only (EROFS)");
+  assert.equal(label(2), "not found (ENOENT)");
+  assert.equal(label(13), "permission denied (EACCES)");
+  assert.equal(label(9999), "errno 9999");
+  const [write] = failureItems([{...erofs, operation: "write"}]).items;
+  assert.equal(write.operation, "write");
+});
+
+test("undeclared rules are explained and named rules are shown as is", () => {
+  const [undeclared, named] = failureItems([erofs, {...erofs, path: "r6/cache/x", rule: "cet-mod-data"}]).items;
+  assert.equal(undeclared.ruleLabel, "no write rule for this path");
+  assert.equal(named.ruleLabel, "cet-mod-data");
+});
+
+test("the occurrence count only shows when a failure repeated", () => {
+  const counts = failureItems([erofs, {...erofs, path: "b", count: 2}, {...erofs, path: "c", count: 140}]).items.map(item => item.count);
+  assert.deepEqual(counts, [null, 2, 140]);
+});
+
+test("failures dropped by the retention limit are surfaced", () => {
+  assert.equal(failureItems([erofs], 12).dropped, 12);
+  assert.deepEqual(failureItems([], 3), {items: [], dropped: 3});
+  assert.equal(failureItems([erofs]).dropped, 0);
+});

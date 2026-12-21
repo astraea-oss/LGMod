@@ -1,5 +1,5 @@
 import type {ReactNode} from "react";
-import type {SessionReportPresentation} from "./presentation.mjs";
+import type {ReportFramework, SessionReportPresentation} from "./presentation.mjs";
 
 export type SessionReport = {
   crash?: {path: string; reason: string; written_at: number} | null;
@@ -36,17 +36,25 @@ function ReportTop({view, onClose}: {view: SessionReportPresentation; onClose: (
   </>;
 }
 
-// Frameworks section, reworked by #7.
-function FrameworksSection({report}: {report: SessionReport}) {
-  if (!report.frameworks.length) return null;
-  return <div className="framework-list">{report.frameworks.map((framework) => <div key={framework.name}><i className={`tone-dot ${framework.state === "failed" ? "error" : framework.state === "unknown" ? "pending" : framework.state === "loaded_with_errors" ? "attention" : "ready"}`} /><strong>{framework.name}</strong><small>{framework.state === "unknown" ? "not confirmed" : framework.state === "loaded_with_errors" ? "loaded with errors" : framework.state}{framework.evidence ? ` · ${framework.evidence}` : ""}</small></div>)}</div>;
+// Frameworks section (#7): problems first with full evidence, healthy collapsed.
+function FrameworkRow({framework}: {framework: ReportFramework}) {
+  return <div><i className={`tone-dot ${framework.tone}`} /><strong>{framework.name}</strong><small>{framework.label}</small>{framework.tone !== "ready" && framework.evidence && <p>{framework.evidence}</p>}</div>;
+}
+function FrameworksSection({frameworks: {problems, healthy}}: {frameworks: SessionReportPresentation["frameworks"]}) {
+  if (!problems.length && !healthy.length) return null;
+  return <div className="framework-list">
+    {problems.map(framework => <FrameworkRow key={framework.name} framework={framework} />)}
+    {healthy.length > 0 && <details className="framework-healthy"><summary><i className="tone-dot ready" />{healthy.length} loaded normally</summary>{healthy.map(framework => <FrameworkRow key={framework.name} framework={framework} />)}</details>}
+  </div>;
 }
 
-// Failed filesystem operations section, reworked by #7.
-function FailuresSection({report}: {report: SessionReport}) {
-  const {failures, dropped} = report.failures;
+// Failed filesystem operations section (#7).
+function FailuresSection({failures: {items, dropped}}: {failures: SessionReportPresentation["failures"]}) {
   return <>
-    {failures.length > 0 && <details open><summary>Failed filesystem operations ({failures.length})</summary>{failures.map((failure) => <p key={`${failure.path}:${failure.operation}:${failure.errno}`}><code>{failure.path}</code><br />{failure.operation} · errno {failure.errno} · rule {failure.rule} · {failure.count} occurrence(s)</p>)}</details>}
+    {items.length > 0 && <details open><summary>Failed filesystem operations ({items.length})</summary><ul className="failure-list">{items.map(failure => <li key={failure.key}>
+      <strong>{failure.name}</strong>{failure.folder && <small className="mono">{failure.folder}</small>}
+      <span>{failure.operation} · {failure.errnoLabel} · {failure.ruleLabel}{failure.count !== null && <b> · {failure.count}×</b>}</span>
+    </li>)}</ul></details>}
     {dropped > 0 && <p className="muted">{dropped} additional diagnostic events omitted by the retention limit.</p>}
   </>;
 }
@@ -79,8 +87,8 @@ export function SessionReportDrawer({view, report, reportPath, onClose, onSave}:
 }) {
   return <aside className="drawer report" aria-labelledby="report-title">
     <ReportTop view={view} onClose={onClose} />
-    <FrameworksSection report={report} />
-    <FailuresSection report={report} />
+    <FrameworksSection frameworks={view.frameworks} />
+    <FailuresSection failures={view.failures} />
     <WorkersSection report={report} />
     <LogsSection report={report} />
     <ReportFooter report={report} reportPath={reportPath} onSave={onSave} />
