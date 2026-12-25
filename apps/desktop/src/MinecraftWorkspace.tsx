@@ -1,26 +1,20 @@
-import {invoke} from '@tauri-apps/api/core';
-import {open,confirm} from '@tauri-apps/plugin-dialog';
 import {useCallback,useEffect,useRef,useState,type ReactNode} from 'react';
 import {ModTable} from './ModTable';
 import {ModrinthDetails} from './ModrinthDetails';
 import {AnchoredMenu,DeleteModDialog,ModContextMenu,type ModMenuTarget} from './ModActions';
-import {minecraftModColumns,defaultMinecraftModColumns,normaliseMinecraftModColumns,minecraftModRows,selectMinecraftMods,type MinecraftModRow} from './minecraft-mods.mjs';
-import type {ColumnId} from './mod-columns.mjs';
-import type {MinecraftInstance} from './minecraft-library.mjs';
+import {minecraftModColumns,defaultMinecraftModColumns,normaliseMinecraftModColumns,minecraftModRows,selectMinecraftMods,runMinecraftWorkspaceAction,summariseSourceIdentification,openMinecraftModrinthPage,type MinecraftModRow,type MinecraftInstance,type MinecraftWorkspaceSnapshot} from './minecraft.ts';
+import type {ColumnId} from './library.ts';
+import {tauriTransport} from './tauri-adapter.ts';
+import type {DesktopTransport} from './transport.ts';
 
-type Mod={bundled?:boolean;id:string;name:string;version:string;loader:string;dependencies:{id:string;range:unknown;kind:string}[]};
-type Jar={path:string;filename:string;enabled:boolean;mods:Mod[];issues:string[]};
-type Managed={id:string;filename:string;kind:string;source:string;enabled:boolean;mods:Mod[]};
-type Issue={owner:string;dependency:string;requirement:string;installed:string;severity:string;detail:string};
-type Session={id:string;state:string;detail:string;visibilityConfirmed:boolean;worker:{pid:number}|null;game:{pid:number}|null};
-type Snapshot={inventory:{jars:Jar[];issues:Issue[]};managedMods:Managed[];configurations:{id:string;name:string}[];prepared:boolean;projectionRoots:string[];session:Session|null;canLaunch:boolean};
+type Snapshot = MinecraftWorkspaceSnapshot;
 const finished=new Set(['finished','failed']);
 const basename=(path:string)=>path.split('/').pop()||path;
 function ActionIcon({children}:{children:ReactNode}) {return <svg className="icon" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">{children}</svg>;}
 const PlayIcon=()=> <ActionIcon><path className="filled" d="M8 5.5v13l10.5-6.5L8 5.5Z"/></ActionIcon>;
 const PlusIcon=()=> <ActionIcon><path d="M12 5v14M5 12h14"/></ActionIcon>;
 const MoreIcon=()=> <ActionIcon><circle className="filled" cx="5.5" cy="12" r="1.2"/><circle className="filled" cx="12" cy="12" r="1.2"/><circle className="filled" cx="18.5" cy="12" r="1.2"/></ActionIcon>;
-export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:setTab,onArchive}:{instance:MinecraftInstance;instancesDirectory:string;tab:string;onTabChange:(tab:string)=>void;onArchive:()=>void}) {
+export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:setTab,onArchive,transport=tauriTransport}:{instance:MinecraftInstance;instancesDirectory:string;tab:string;onTabChange:(tab:string)=>void;onArchive:()=>void;transport?:DesktopTransport}) {
   const [snapshot,setSnapshot]=useState<Snapshot|null>(null);
   const [menuOpen,setMenuOpen]=useState(false),[importMenu,setImportMenu]=useState(false);
   const [filter,setFilter]=useState('all'),[configurationsOpen,setConfigurationsOpen]=useState(false);
@@ -32,8 +26,8 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
   const importAnchor=useRef<HTMLDivElement>(null),moreAnchor=useRef<HTMLButtonElement>(null);
   const closeImportMenu=useCallback(()=>setImportMenu(false),[]),closeMoreMenu=useCallback(()=>setMenuOpen(false),[]);
   const columnKey=`lgmod.minecraftModColumns.v1:${JSON.stringify([instance.gameId,instance.instanceDirectory])}`;
-  const [columnPrefs,setColumnPrefs]=useState(()=>{try{return normaliseMinecraftModColumns(JSON.parse(localStorage.getItem(columnKey)||'null'));}catch{return normaliseMinecraftModColumns();}});
-  useEffect(()=>{try{localStorage.setItem(columnKey,JSON.stringify(columnPrefs));}catch{/* Keep the list usable without storage. */}},[columnKey,columnPrefs]);
+  const [columnPrefs,setColumnPrefs]=useState(()=>{try{return normaliseMinecraftModColumns(JSON.parse(transport.storage.getItem(columnKey)||'null'));}catch{return normaliseMinecraftModColumns();}});
+  useEffect(()=>{try{transport.storage.setItem(columnKey,JSON.stringify(columnPrefs));}catch{/* Keep the list usable without storage. */}},[columnKey,columnPrefs,transport.storage]);
   useEffect(()=>{
     const close=(event:MouseEvent)=>{if(!(event.target as Element).closest('[data-menu]')){setMenuOpen(false);setImportMenu(false);}};
     const escape=(event:KeyboardEvent)=>{if(event.key==='Escape'){setMenuOpen(false);setImportMenu(false);setDetailsId(null);}};
@@ -49,15 +43,15 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
   const action=useCallback(async(action:string,extra:Record<string,unknown>={},quiet=false)=>{
     if(working.current)return;
     working.current=true;const current=++sequence.current;if(!quiet){setBusy(true);setError('');}
-    try{const result=await invoke<Snapshot>('minecraft_workspace',{gameId:instance.gameId,instancesDirectory,action,...extra});if(mounted.current&&current===sequence.current){setSnapshot(result);if(!quiet)setError('');}return result;}
+    try{const result=await runMinecraftWorkspaceAction(transport,instance.gameId,instancesDirectory,action,extra);if(mounted.current&&current===sequence.current){setSnapshot(result);if(!quiet)setError('');}return result;}
     catch(failure){if(mounted.current&&current===sequence.current)setError(String(failure));}
     finally{if(current===sequence.current){working.current=false;if(mounted.current&&!quiet)setBusy(false);}}
-  },[instance.gameId,instancesDirectory]);
+  },[instance.gameId,instancesDirectory,transport]);
   useEffect(()=>{mounted.current=true;working.current=false;void action('inspect');return()=>{mounted.current=false;sequence.current++;};},[action]);
   const active=!!snapshot?.session&&!finished.has(snapshot.session.state);
   useEffect(()=>{if(!active)return;const timer=window.setInterval(()=>void action('inspect',{},true),2000);return()=>window.clearInterval(timer);},[active,action]);
-  const pick=async(payloadKind=kind)=>{try{const path=await open({multiple:false,directory:false,filters:[{name:payloadKind==='mods'?'Minecraft mod':'Minecraft pack',extensions:[payloadKind==='mods'?'jar':'zip']}]});if(typeof path==='string'){setKind(payloadKind);setPending(path);setTab('mods');}}catch(failure){setError(String(failure));}};
-  const recover=async()=>{if(await confirm('Close this Minecraft instance in Prism before continuing. Recover the interrupted session?',{title:'Recover Minecraft session',kind:'warning'}))void action('recover',{overrideWarnings:true});};
+  const pick=async(payloadKind=kind)=>{try{const path=await transport.dialogs.open({multiple:false,directory:false,filters:[{name:payloadKind==='mods'?'Minecraft mod':'Minecraft pack',extensions:[payloadKind==='mods'?'jar':'zip']}]});if(typeof path==='string'){setKind(payloadKind);setPending(path);setTab('mods');}}catch(failure){setError(String(failure));}};
+  const recover=async()=>{if(await transport.dialogs.confirm('Close this Minecraft instance in Prism before continuing. Recover the interrupted session?',{title:'Recover Minecraft session',kind:'warning'}))void action('recover',{overrideWarnings:true});};
   const issues=snapshot?.inventory.issues||[],blockers=issues.filter(i=>i.severity==='blocker'),warnings=issues.filter(i=>i.severity==='warning');
   const jars=snapshot?.inventory.jars||[];
   const allRows=minecraftModRows(snapshot);
@@ -69,10 +63,10 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
     setIdentifying(true);setSourceNotice('');
     try {
       const result=await action(modId?'refresh_sources':'identify_sources',modId?{modId}:{});
-      if(result&&mounted.current){const identified=minecraftModRows(result).filter(row=>row.kind==='mods'&&(!modId||row.id===modId));const matched=identified.filter(row=>row.sourceStatus==='identified'&&!row.modrinth?.error).length,unavailable=identified.filter(row=>row.sourceStatus==='unavailable'||row.modrinth?.error).length;setSourceNotice(`${matched} identified, ${identified.filter(row=>row.sourceStatus==='unmatched').length} unidentified, ${unavailable} unavailable${identified.some(row=>row.sourceStatus==='unchecked')?', some files changed or have not been checked':''}.`);}
+      if(result&&mounted.current){setSourceNotice(summariseSourceIdentification(result,modId));}
     } finally {if(mounted.current)setIdentifying(false);}
   };
-  const openSource=async(row:MinecraftModRow,version:boolean)=>{try{await invoke('open_minecraft_modrinth_page',{gameId:instance.gameId,instancesDirectory,modId:row.id,version});}catch(failure){setError(String(failure));}};
+  const openSource=async(row:MinecraftModRow,version:boolean)=>{try{await openMinecraftModrinthPage(transport,instance.gameId,instancesDirectory,row.id,version);}catch(failure){setError(String(failure));}};
   const canPrepare=!locked&&blockers.length===0&&(warnings.length===0||override);
   const enabledCount=allRows.filter(row=>row.enabled).length;
   const playLabel=active?(['starting','preparing','launching'].includes(snapshot?.session?.state||'')?'Starting…':snapshot?.session?.state==='recovery_required'?'Recovery needed':'Session active'):enabledCount===0?'Play unmodded':'Play modded';

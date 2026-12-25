@@ -1,13 +1,12 @@
-import {open,confirm} from '@tauri-apps/plugin-dialog';
-import {invoke} from '@tauri-apps/api/core';
 import {useEffect,useId,useRef,useState,type ReactNode} from 'react';
 import {MinecraftCover,MinecraftLandscape} from './MinecraftArt';
-import {instanceColumns,instanceNameColumn,instanceColumnWidth,instanceKey,instanceState,lastPlayedLabel,normaliseInstancePreferences,selectInstances,type MinecraftEntry,type MinecraftSnapshot,type InstancePreferences,type InstanceColumn,type InstanceResizableColumnId} from './minecraft-library.mjs';
+import {deleteMinecraftInstance,instanceColumns,instanceNameColumn,instanceColumnWidth,instanceKey,instanceState,lastPlayedLabel,normaliseInstancePreferences,readInstancePreferences,saveInstancePreferences,selectInstances,type MinecraftEntry,type MinecraftSnapshot,type InstancePreferences,type InstanceColumn,type InstanceResizableColumnId} from './minecraft.ts';
+import {tauriTransport} from './tauri-adapter.ts';
+import type {DesktopTransport} from './transport.ts';
 import './minecraft.css';
 import {MinecraftWorkspace} from './MinecraftWorkspace';
 import {InstanceTableMenu} from './InstanceTableMenu';
 
-const preferenceKey='lgmod.minecraftLibrary.v1';
 function Glyph({children}: {children: ReactNode}) {return <svg className="icon" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">{children}</svg>;}
 const Search=()=> <Glyph><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></Glyph>;
 const Plus=()=> <Glyph><path d="M12 5v14M5 12h14"/></Glyph>;
@@ -16,14 +15,12 @@ const Back=()=> <Glyph><path d="m10 5-7 7 7 7M3 12h17"/></Glyph>;
 const Star=()=> <Glyph><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9Z"/></Glyph>;
 const Sliders=()=> <Glyph><path d="M5 3v18M12 3v18M19 3v18"/><path d="M2 8h6M9 16h6M16 9h6"/></Glyph>;
 
-export function MinecraftLibrary({snapshot,loading,error,onRefresh}: {
+export function MinecraftLibrary({snapshot,loading,error,onRefresh,transport=tauriTransport}: {
   snapshot: MinecraftSnapshot|null; loading: boolean; error: string;
   onRefresh: (root?: string|null)=>Promise<MinecraftSnapshot|null>;
+  transport?: DesktopTransport;
 }) {
-  const [preferences,setPreferences]=useState<InstancePreferences>(()=>{
-    try{return normaliseInstancePreferences(JSON.parse(localStorage.getItem(preferenceKey)||'null'));}
-    catch{return normaliseInstancePreferences();}
-  });
+  const [preferences,setPreferences]=useState<InstancePreferences>(()=>readInstancePreferences(transport.storage));
   const [folderError,setFolderError]=useState('');
   const [deleting,setDeleting]=useState<string|null>(null);
   const [deletedKeys,setDeletedKeys]=useState<string[]>([]);
@@ -38,9 +35,7 @@ export function MinecraftLibrary({snapshot,loading,error,onRefresh}: {
   const resizeHelp=useId();
   const resizing=useRef<{id:InstanceResizableColumnId;x:number;width:number}|null>(null);
   const refresh=()=>onRefresh(preferences.root);
-  useEffect(()=>{
-    try{localStorage.setItem(preferenceKey,JSON.stringify(preferences));}catch{/* Storage failure must not prevent read-only browsing. */}
-  },[preferences]);
+  useEffect(()=>{saveInstancePreferences(transport.storage,preferences);},[preferences,transport.storage]);
   useEffect(()=>{
     const find=(event:KeyboardEvent)=>{
       if((event.ctrlKey||event.metaKey)&&!event.altKey&&event.key.toLowerCase()==='f'&&!document.querySelector('[aria-modal="true"],dialog[open]')) {
@@ -59,7 +54,7 @@ export function MinecraftLibrary({snapshot,loading,error,onRefresh}: {
   const connect=async()=>{
     setChoosing(true);setFolderError('');
     try {
-      const directory=await open({directory:true,multiple:false,title:'Choose instances folder'});
+      const directory=await transport.dialogs.open({directory:true,multiple:false,title:'Choose instances folder'});
       if(typeof directory==='string') {
         if(directory===preferences.root)await refresh();
         else changeRoot(directory);
@@ -90,9 +85,7 @@ export function MinecraftLibrary({snapshot,loading,error,onRefresh}: {
     const key=instanceKey(instance),root=snapshot.instancesDirectory;
     deletionInFlight.current=true;setDeleting(key);
     try {
-      if(!await confirm(`Move “${instance.name}” to Trash?\n\nIts entire folder, including worlds, mods and settings, will be moved to the system Trash. It will also disappear from its launcher. You can restore the folder from Trash.\n\n${instance.instanceDirectory}`,{title:'Delete Minecraft instance',kind:'warning',okLabel:'Move to Trash',cancelLabel:'Cancel'}))return;
-      setFolderError('');setDeletionNotice('');
-      await invoke('delete_minecraft_instance',{instancesDirectory:root,instanceId:instance.instanceId,instanceDirectory:instance.instanceDirectory});
+      if(!await deleteMinecraftInstance(transport,root,instance,()=>{setFolderError('');setDeletionNotice('');}))return;
       setDeletedKeys(current=>[...current,key]);
       setPreferences(current=>({...current,pinned:current.pinned.filter(value=>value!==key),archived:current.archived.filter(value=>value!==key)}));
       if(selectedKey===key)setSelectedKey(null);
@@ -120,7 +113,7 @@ export function MinecraftLibrary({snapshot,loading,error,onRefresh}: {
     {missingSelection&&<div className="mc-error" role="status"><span>This instance is no longer available in the selected folder.</span><button className="button small" onClick={()=>setSelectedKey(null)}>All instances</button></div>}
     {selected?<>
       {'gameId' in selected
-        ? <MinecraftWorkspace key={instanceKey(selected)} instance={selected} instancesDirectory={snapshot?.instancesDirectory||preferences.root||''} tab={instanceTab} onTabChange={setInstanceTab} onArchive={()=>archive(selected)}/>
+        ? <MinecraftWorkspace key={instanceKey(selected)} instance={selected} instancesDirectory={snapshot?.instancesDirectory||preferences.root||''} tab={instanceTab} onTabChange={setInstanceTab} onArchive={()=>archive(selected)} transport={transport}/>
         : <section className="mc-overview"><p className="muted">This profile is managed by another launcher.</p><dl className="mc-facts"><div><dt>Source</dt><dd>{selected.source}</dd></div><div><dt>Minecraft</dt><dd>{selected.minecraftVersion}</dd></div><div><dt>Loader</dt><dd>{selected.loader}{selected.loaderVersion?` · ${selected.loaderVersion}`:''}</dd></div><div><dt>Game directory</dt><dd>{selected.gameDirectory}</dd></div></dl></section>}
     </>:<>
       <div className="mc-toolbar"><label className="search"><Search/><input ref={searchInput} aria-label="Search Minecraft instances" placeholder="Search instances" value={query} onChange={event=>setQuery(event.target.value)}/></label><button className="button icon" data-tooltip="Refresh instances" aria-label="Refresh instances" disabled={loading||deleting!==null} onClick={()=>void refresh()}><Refresh/></button><select className="mod-filter mc-loader-filter" aria-label="Filter by loader" value={loader} onChange={event=>setLoader(event.target.value)}><option value="all">All loaders</option>{[...new Set(instances.map(instance=>instance.loader))].sort().map(name=><option key={name}>{name}</option>)}</select><span className="spacer"/><button className={`button ${folderDetected?'':'primary'}`} disabled={choosing||deleting!==null} onClick={()=>void connect()} data-tooltip="Choose an instances folder">{!folderDetected&&<Plus/>}{choosing?'Choosing…':folderActionLabel}</button></div>

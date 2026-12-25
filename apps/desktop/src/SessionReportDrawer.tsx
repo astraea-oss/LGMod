@@ -1,6 +1,6 @@
 import {useState} from "react";
 import {CloseIcon} from "./icons";
-import type {ReportFramework, SessionReportPresentation, SessionWorker} from "./presentation.mjs";
+import type {ReportFramework, SessionReportPresentation, SessionWorker} from "./session-diagnostics.ts";
 
 function ReportTop({view, onClose}: {view: SessionReportPresentation; onClose: () => void}) {
   const {header, summary, status, redmod} = view;

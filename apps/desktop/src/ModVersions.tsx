@@ -1,6 +1,7 @@
 import {useEffect, useId, useRef, useState} from "react";
 import {createPortal} from "react-dom";
-import {confidenceLabel, fileChangeSummary, mergeTargets, versionTitle, type DuplicateMod, type ModMatch, type ModVersion} from "./mod-versions.mjs";
+import {confidenceLabel, fileChangeSummary, mergeTargets, versionTitle} from "./library.ts";
+import type {DuplicateMod, ModMatch, ModVersion} from "./transport.ts";
 
 function formatDate(seconds: number) {
   return new Intl.DateTimeFormat(undefined, {year: "numeric", month: "short", day: "numeric"}).format(seconds * 1000);
