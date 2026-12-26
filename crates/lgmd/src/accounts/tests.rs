@@ -1,5 +1,7 @@
 //! Sign-in through the daemon RPCs, against recorded shapes of the Microsoft,
 //! Xbox and Minecraft responses.
+// tonic owns this by-value error contract at the RPC boundary.
+#![allow(clippy::result_large_err)]
 use std::{
     fs,
     os::unix::fs::PermissionsExt,

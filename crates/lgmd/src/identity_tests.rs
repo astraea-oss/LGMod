@@ -488,7 +488,7 @@ fn minecraft_workspaces_accept_every_origin_and_keep_existing_prism_records() {
     let old = Connection::open(&path).unwrap();
     crate::identity::register_validator(&old).unwrap();
     old.execute_batch(&format!(
-        "DROP TABLE minecraft_workspaces; DELETE FROM schema_migrations WHERE version>=20; {}
+        "DROP TABLE minecraft_workspaces; DELETE FROM schema_migrations WHERE version=20; {}
          INSERT INTO minecraft_workspaces VALUES('prism:pack','/instances/pack','{{\"mods\":[]}}');",
         include_str!("../migrations/0017_minecraft_workspaces.sql")
     ))
