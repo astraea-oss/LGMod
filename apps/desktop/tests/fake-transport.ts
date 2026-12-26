@@ -27,6 +27,7 @@ export function createFakeTransport(options: FakeTransportOptions = {}) {
   const calls: RecordedCall[] = [];
   const sleeps: number[] = [];
   const store = new Map<string, string>(Object.entries(options.storage ?? {}));
+  const copied: string[] = [];
   const handlers = { ...(options.handlers ?? {}) };
 
   const transport: DesktopTransport = {
@@ -59,7 +60,12 @@ export function createFakeTransport(options: FakeTransportOptions = {}) {
       save: options.dialogs?.save ?? (async () => null),
       confirm: options.dialogs?.confirm ?? (async () => false),
     },
+    clipboard: {
+      async writeText(text) {
+        copied.push(text);
+      },
+    },
   };
 
-  return { transport, calls, sleeps, store };
+  return { transport, calls, sleeps, store, copied };
 }

@@ -22,6 +22,8 @@ use lgm_proto::{
 };
 use serde::Serialize;
 
+mod accounts;
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ConfigurationSummary {
@@ -1906,6 +1908,15 @@ pub fn run() {
             delete_minecraft_instance,
             minecraft_workspace,
             open_minecraft_modrinth_page,
+            accounts::minecraft_accounts,
+            accounts::set_minecraft_client_id,
+            accounts::set_active_minecraft_account,
+            accounts::remove_minecraft_account,
+            accounts::check_minecraft_account,
+            accounts::start_minecraft_sign_in,
+            accounts::minecraft_sign_in,
+            accounts::cancel_minecraft_sign_in,
+            accounts::open_minecraft_sign_in_page,
             game_art,
             add_game,
             discover_games,

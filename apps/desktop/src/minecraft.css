@@ -59,3 +59,14 @@
 .mc-table-menu-popup .danger-text { color: var(--red); border-top: 1px solid var(--line); margin-top: 4px; }
 .mc-table-menu-popup button:disabled { opacity: .5; cursor: default; }
 .mc-deletion-notice { margin: 10px 20px; color: var(--green); font-size: 12.5px; }
+.mc-accounts{width:min(560px,calc(100vw - 48px));outline:none}
+.mc-accounts p{margin:0;overflow-wrap:anywhere}
+.mc-account-list{margin:0;padding:0;list-style:none}
+.mc-account-list li{display:flex;align-items:center;gap:8px;padding:10px 0;border-bottom:1px solid var(--line)}
+.mc-account-list li>span:first-child{flex:1;min-width:0}
+.mc-account-list strong,.mc-account-list small{display:block;overflow-wrap:anywhere}
+.mc-code{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.mc-code code{padding:8px 14px;border:1px solid var(--line-strong);border-radius:8px;font-size:22px;letter-spacing:.12em;user-select:all}
+.mc-client-id summary{cursor:pointer;color:var(--muted)}
+.mc-client-id form{display:flex;align-items:flex-end;gap:10px;padding-top:10px}
+.mc-client-id .field{flex:1}
