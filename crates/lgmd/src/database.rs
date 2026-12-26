@@ -53,6 +53,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (18, include_str!("../migrations/0018_nexus_updates.sql")),
     (19, include_str!("../migrations/0019_mod_versions.sql")),
+    (20, include_str!("../migrations/0020_minecraft_origins.sql")),
 ];
 
 #[derive(Clone, Debug)]

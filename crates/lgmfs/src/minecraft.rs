@@ -1,4 +1,4 @@
-//! Independent multi-root Prism session. The monitor survives daemon restart.
+//! Independent multi-root Minecraft session. The monitor survives daemon restart.
 use crate::{
     manifest::{EntrySource, MANIFEST_VERSION, ProjectionEntry, ProjectionManifest},
     mountinfo::{identity_for, verify_lgm_mount},
@@ -227,21 +227,25 @@ pub fn run(path: &Path, expected_hash: &str) -> Result<()> {
             .write(true)
             .mode(0o600)
             .open(plan.session_dir.join("prism-launch.log"))?;
-        let mut launcher = Command::new(&plan.prism_executable)
-            .arg("--dir")
-            .arg(
-                plan.instance
-                    .instance_directory
-                    .parent()
-                    .and_then(Path::parent)
-                    .context("Invalid native Prism data root")?,
-            )
-            .arg("--launch")
-            .arg(&plan.instance.instance_id)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log.try_clone()?))
-            .stderr(Stdio::from(log))
-            .spawn()?;
+        let mut launcher = Command::new(
+            plan.prism_executable
+                .as_ref()
+                .context("Prism executable is missing from the plan")?,
+        )
+        .arg("--dir")
+        .arg(
+            plan.instance
+                .instance_directory
+                .parent()
+                .and_then(Path::parent)
+                .context("Invalid native Prism data root")?,
+        )
+        .arg("--launch")
+        .arg(&plan.instance.instance_id)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .spawn()?;
         state.launcher = runtime::process(launcher.id()).ok();
         publish(&plan, &mut state)?;
         let started = Instant::now();
@@ -355,8 +359,7 @@ pub fn run(path: &Path, expected_hash: &str) -> Result<()> {
                         Ok(()) => {
                             state.state = "finished".into();
                             state.detail =
-                                "Interrupted Prism session recovered; original files are visible"
-                                    .into();
+                                "Interrupted session recovered; original files are visible".into();
                             publish(&plan, &mut state)?;
                             break;
                         }

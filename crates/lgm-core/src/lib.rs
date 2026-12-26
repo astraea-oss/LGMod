@@ -8,6 +8,7 @@ pub mod game_library;
 pub mod integration;
 pub mod minecraft;
 pub mod minecraft_discovery;
+pub mod minecraft_instance;
 pub mod minecraft_session;
 pub mod output;
 pub mod paths;

@@ -1,5 +1,7 @@
-//! Frozen native Prism session contract shared by daemon and independent worker.
-use crate::{baseline::ObservedBaseline, prism::PrismInstance};
+//! Frozen Minecraft session contract shared by daemon and independent worker.
+use crate::{
+    baseline::ObservedBaseline, integration::LaunchMode, minecraft_instance::MinecraftInstance,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -24,13 +26,22 @@ pub struct RootProjection {
 pub struct Plan {
     pub session_id: String,
     pub token: String,
-    pub instance: PrismInstance,
+    pub instance: MinecraftInstance,
     pub metadata_sha256: String,
     pub roots: Vec<RootProjection>,
     pub store_root: PathBuf,
     pub reservation_dir: PathBuf,
     pub session_dir: PathBuf,
-    pub prism_executable: PathBuf,
+    /// Frozen so a restarted daemon or worker never picks another backend.
+    #[serde(default = "prism_launch")]
+    pub launch_mode: LaunchMode,
+    /// Set only for Prism launches.
+    #[serde(default)]
+    pub prism_executable: Option<PathBuf>,
+}
+/// Plans written before direct launches existed always used Prism.
+fn prism_launch() -> LaunchMode {
+    LaunchMode::Prism
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -133,14 +144,13 @@ pub fn java_processes(game_directory: &Path) -> Result<Vec<Process>> {
     }
     Ok(result)
 }
-pub fn metadata_hash(instance: &PrismInstance) -> Result<String> {
+pub fn metadata_hash(instance: &MinecraftInstance) -> Result<String> {
     // Prism updates playtime/last-launch/runtime bookkeeping in instance.cfg
     // during a normal launch. Freeze integration identity and requested loader
     // metadata, not the unrelated launcher-owned bookkeeping bytes.
-    let current = crate::prism::read_instance(&instance.instance_directory, &instance.instance_id)?;
-    metadata_fingerprint(&current)
+    metadata_fingerprint(&instance.reread()?)
 }
-fn metadata_fingerprint(current: &PrismInstance) -> Result<String> {
+fn metadata_fingerprint(current: &MinecraftInstance) -> Result<String> {
     use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(&(
         &current.game_id,
@@ -156,11 +166,11 @@ fn metadata_fingerprint(current: &PrismInstance) -> Result<String> {
 }
 impl Plan {
     pub fn verify_metadata(&self) -> Result<()> {
-        let current = crate::prism::read_instance(
-            &self.instance.instance_directory,
-            &self.instance.instance_id,
-        )
-        .context("Cannot read Prism instance metadata")?;
+        let owner = self.instance.origin().owner();
+        let current = self
+            .instance
+            .reread()
+            .with_context(|| format!("Cannot read {owner} instance metadata"))?;
         if metadata_fingerprint(&current)? == self.metadata_sha256 {
             return Ok(());
         }
@@ -192,17 +202,22 @@ impl Plan {
         if changes.is_empty() {
             changes.push("frozen metadata fingerprint".to_owned());
         }
-        bail!("Prism instance metadata changed: {}", changes.join(", "));
+        bail!("{owner} instance metadata changed: {}", changes.join(", "));
     }
 
     pub fn validate(&self) -> Result<()> {
-        let id: crate::game_id::GameId = self.instance.game_id.as_str().parse()?;
-        if id.platform() != "prism"
-            || id.local_id() != self.instance.instance_id
+        if self.instance.game_id.local_id() != self.instance.instance_id
             || self.session_id.is_empty()
             || self.token.is_empty()
         {
-            bail!("Invalid Prism session identity");
+            bail!("Invalid Minecraft session identity");
+        }
+        // Direct launch plans are refused until lgmfs can run Java itself.
+        if self.launch_mode != LaunchMode::Prism
+            || !self.instance.capabilities().can_launch_prism
+            || self.prism_executable.is_none()
+        {
+            bail!("This instance has no supported launch backend");
         }
         let game = self
             .instance
@@ -280,9 +295,55 @@ mod tests {
             store_root: temp.path().join("store"),
             reservation_dir: temp.path().join("reservations"),
             session_dir: temp.path().join("session"),
-            prism_executable: "/fixture/prism".into(),
+            launch_mode: LaunchMode::Prism,
+            prism_executable: Some("/fixture/prism".into()),
         };
         (temp, plan)
+    }
+    #[test]
+    fn plans_written_before_launch_modes_still_load_as_prism_sessions() {
+        let (_temp, plan) = fixture();
+        let mut old = serde_json::to_value(&plan).unwrap();
+        old.as_object_mut().unwrap().remove("launch_mode");
+        let old: Plan = serde_json::from_value(old).unwrap();
+        assert_eq!(old.launch_mode, LaunchMode::Prism);
+        assert_eq!(old.prism_executable, plan.prism_executable);
+        old.verify_metadata().unwrap();
+    }
+    #[test]
+    fn curseforge_plans_freeze_metadata_but_cannot_enter_prism() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("pack");
+        fs::create_dir_all(root.join("mods")).unwrap();
+        let metadata = root.join("minecraftinstance.json");
+        fs::write(
+            &metadata,
+            br#"{"gameTypeID":432,"name":"Pack","gameVersion":"1.21.1"}"#,
+        )
+        .unwrap();
+        let (_other, mut plan) = fixture();
+        plan.instance = crate::minecraft_discovery::discover(temp.path())
+            .unwrap()
+            .remove(0);
+        plan.metadata_sha256 = metadata_hash(&plan.instance).unwrap();
+        plan.verify_metadata().unwrap();
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("no supported launch backend")
+        );
+        fs::write(
+            &metadata,
+            br#"{"gameTypeID":432,"name":"Pack","gameVersion":"1.21.2"}"#,
+        )
+        .unwrap();
+        assert!(
+            plan.verify_metadata()
+                .unwrap_err()
+                .to_string()
+                .contains("CurseForge instance metadata changed: Minecraft version")
+        );
     }
     #[test]
     fn automatic_java_selection_and_cached_runtime_updates_keep_the_plan_valid() {

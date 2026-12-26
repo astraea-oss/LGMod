@@ -15,3 +15,6 @@ lgm-proto = { version = "0.1.0", path = "../lgm-proto" }
 lgmfs = { version = "0.1.0", path = "../lgmfs" }
 tokio.workspace = true
 tonic.workspace = true
+
+[dev-dependencies]
+tempfile = "3.14"

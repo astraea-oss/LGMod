@@ -8,8 +8,10 @@ import {
   instanceColumnWidth,
   instanceKey,
   instanceNameColumn,
+  instanceOwner,
   instanceState,
   lastPlayedLabel,
+  launchUnavailableReason,
   loadMinecraftLibrary,
   minecraftLibraryPreferenceKey,
   minecraftModColumns,
@@ -23,7 +25,6 @@ import {
   selectInstances,
   selectMinecraftMods,
   summariseSourceIdentification,
-  type ExternalMinecraftInstallation,
   type MinecraftInstance,
   type MinecraftMod,
   type MinecraftWorkspaceSnapshot,
@@ -33,6 +34,8 @@ import { createFakeTransport } from "./fake-transport.ts";
 
 const pack = (id: string, name: string, extra: Partial<MinecraftInstance> = {}): MinecraftInstance => ({
   gameId: `prism:${id}` as GameId,
+  origin: "prism",
+  capabilities: { canEditMetadata: false, canLaunchDirect: false, canLaunchPrism: true, canAdopt: true },
   instanceId: id,
   name,
   instanceDirectory: `/prism/instances/${id}`,
@@ -47,7 +50,28 @@ const pack = (id: string, name: string, extra: Partial<MinecraftInstance> = {}):
   ...extra,
 });
 
+const curseforge = (id: string, name: string): MinecraftInstance =>
+  pack(id, name, {
+    gameId: `curseforge:${id}`,
+    origin: "curseforge",
+    capabilities: { canEditMetadata: false, canLaunchDirect: false, canLaunchPrism: false, canAdopt: true },
+  });
+
 // --- Instance library preferences & selection ---
+
+test("instances are labelled and gated by origin", () => {
+  const native = pack("a", "Native", {
+    gameId: "minecraft:a",
+    origin: "native",
+    capabilities: { canEditMetadata: true, canLaunchDirect: true, canLaunchPrism: false, canAdopt: false },
+  });
+  const all = [native, pack("b", "Prism"), curseforge("c", "CurseForge")];
+  assert.deepEqual(all.map(instanceOwner), ["LGMod", "Prism", "CurseForge"]);
+  assert.deepEqual(all.map(instanceState), ["Native", "External", "External"]);
+  assert.match(launchUnavailableReason(all[1]), /Prism Launcher is unavailable/);
+  assert.doesNotMatch(launchUnavailableReason(native), /Prism/);
+  assert.doesNotMatch(launchUnavailableReason(all[2]), /Prism/);
+});
 
 test("Prism identities, not display names or bare numeric IDs, scope view state", () => {
   const a = pack("1091500", "Same name");
@@ -108,9 +132,11 @@ test("search, loader, review, pinning, lastPlayed sorting, and external Minecraf
   }
   assert.match(lastPlayedLabel(1792535226), /2026/);
 
-  const { gameId: _unused, ...rest } = pack("existing", "Pack");
-  const external: ExternalMinecraftInstallation = { ...rest, source: "CurseForge" };
+  const external = curseforge("existing", "Pack");
   assert.notEqual(instanceKey(pack("existing", "Pack")), instanceKey(external));
+  // Pins and archive state saved before CurseForge identities still apply.
+  assert.equal(instanceKey(external), '["CurseForge","/prism/instances/existing"]');
+  assert.deepEqual(selectInstances([a, external], prefs, { query: "curseforge" }), [external]);
 
   const migrated = normaliseInstancePreferences({ columns: ["loader"], sort: { column: "name", direction: "desc" } });
   assert.deepEqual(migrated.columns, ["loader", "lastPlayed"]);
@@ -173,7 +199,7 @@ test("one row per file uses primary metadata, preserves ownership, and handles M
     },
     "managed-b": { sha256: "3", sha512: "4", checkedAt: 100, attemptedAt: 100, version: null, error: null },
   };
-  const rows = minecraftModRows(snapshot);
+  const rows = minecraftModRows(snapshot, "Prism");
   assert.equal(rows.length, 3);
   assert.equal(rows[0].source, "Modrinth");
   assert.equal(rows[0].owner, "Prism");

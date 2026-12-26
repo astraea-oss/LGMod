@@ -113,10 +113,10 @@ fn jar(name: &str, mods: Vec<ModMetadata>) -> Jar {
         issues: vec![],
     }
 }
-fn instance() -> crate::prism::PrismInstance {
+fn instance() -> crate::minecraft_instance::MinecraftInstance {
     let mut instance = crate::minecraft::tests::instance();
     instance.minecraft_version = "1.12.2".into();
-    instance.loader = Some(crate::prism::ModLoader {
+    instance.loader = Some(crate::minecraft_instance::ModLoader {
         kind: Loader::Forge,
         version: "14.23.0.2491".into(),
     });

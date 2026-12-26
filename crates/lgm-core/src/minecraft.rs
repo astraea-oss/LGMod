@@ -1,5 +1,5 @@
 //! Bounded, data-only Minecraft mod inspection. Payloads are never executed.
-use crate::prism::{Loader, PrismInstance};
+use crate::minecraft_instance::{Loader, MinecraftInstance};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -406,7 +406,7 @@ fn inspect_zip<R: Read + Seek>(
     Ok(out)
 }
 
-pub fn inventory(instance: &PrismInstance) -> Result<Inventory> {
+pub fn inventory(instance: &MinecraftInstance) -> Result<Inventory> {
     let root = instance
         .game_directory
         .as_ref()
@@ -672,7 +672,7 @@ fn any_ranges(
     }
 }
 
-pub fn check_dependencies(instance: &PrismInstance, jars: &[Jar]) -> Vec<DependencyIssue> {
+pub fn check_dependencies(instance: &MinecraftInstance, jars: &[Jar]) -> Vec<DependencyIssue> {
     check_dependencies_with_versions(instance, jars, &BTreeMap::new())
 }
 /// Mojang's manifest is published newest first. No snapshot/pre-release is
@@ -695,15 +695,17 @@ pub fn version_catalog(bytes: &[u8]) -> Result<BTreeMap<String, usize>> {
     Ok(out)
 }
 pub fn check_dependencies_with_versions(
-    instance: &PrismInstance,
+    instance: &MinecraftInstance,
     jars: &[Jar],
     versions: &BTreeMap<String, usize>,
 ) -> Vec<DependencyIssue> {
+    let owner = instance.origin().owner();
+    let java_unchecked = format!("Java version is managed by {owner} and has not been checked");
     let mut out = Vec::new();
     let mut providers: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
     providers.insert(
         "minecraft".into(),
-        vec![(instance.minecraft_version.clone(), "Prism".into(), false)],
+        vec![(instance.minecraft_version.clone(), owner.into(), false)],
     );
     if let Some(loader) = &instance.loader {
         let id = match loader.kind {
@@ -714,7 +716,7 @@ pub fn check_dependencies_with_versions(
         };
         providers.insert(
             id.into(),
-            vec![(loader.version.clone(), "Prism".into(), false)],
+            vec![(loader.version.clone(), owner.into(), false)],
         );
     }
     if instance
@@ -729,11 +731,11 @@ pub fn check_dependencies_with_versions(
             .is_some_and(|v| v < 13)
     {
         // FML and MCP are supplied by legacy Forge, but their independent
-        // versions are not declared in Prism's loader component.
+        // versions are not declared by the instance's loader component.
         for id in ["fml", "mcp"] {
             providers.insert(
                 id.into(),
-                vec![("unresolved".into(), "Prism / Forge".into(), false)],
+                vec![("unresolved".into(), format!("{owner} / Forge"), false)],
             );
         }
     }
@@ -947,7 +949,7 @@ pub fn check_dependencies_with_versions(
                 (
                     if d.id == "java" { "warning" } else { "blocker" },
                     if d.id == "java" {
-                        "Java version is managed by Prism and has not been checked"
+                        java_unchecked.as_str()
                     } else {
                         "Required dependency is missing or disabled"
                     },
@@ -1017,8 +1019,8 @@ mod tests {
         )
         .unwrap()
     }
-    pub(super) fn instance() -> PrismInstance {
-        PrismInstance {
+    pub(super) fn instance() -> MinecraftInstance {
+        MinecraftInstance {
             game_id: "prism:test".parse().unwrap(),
             instance_id: "test".into(),
             name: "Test".into(),
@@ -1026,7 +1028,7 @@ mod tests {
             instance_directory: "/instances/test".into(),
             game_directory: Some("/instances/test/minecraft".into()),
             minecraft_version: "1.21.1".into(),
-            loader: Some(crate::prism::ModLoader {
+            loader: Some(crate::minecraft_instance::ModLoader {
                 kind: Loader::Fabric,
                 version: "0.16.0".into(),
             }),
@@ -1132,7 +1134,7 @@ mod tests {
     #[test]
     fn connector_requires_enabled_matching_neoforge_components_and_keeps_missing_dependencies() {
         let mut instance = instance();
-        instance.loader = Some(crate::prism::ModLoader {
+        instance.loader = Some(crate::minecraft_instance::ModLoader {
             kind: Loader::NeoForge,
             version: "21.1.231".into(),
         });

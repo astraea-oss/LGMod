@@ -1,24 +1,80 @@
-//! Read-only RPC adapter. Discovery never registers a numeric Steam game or
-//! touches the mod registry, sessions, launcher accounts or game contents.
-use anyhow::Result;
-use lgm_core::prism::{self, Loader};
-use lgm_proto::daemon::{ListPrismInstancesReply, PrismDiscoveryIssue, PrismInstance};
+//! Finds Minecraft instances for RPCs. Discovery never registers a numeric
+//! Steam game or touches the mod registry, sessions, launcher accounts or game
+//! contents.
+use anyhow::{Context, Result, bail};
+use lgm_core::{
+    game_id::GameId,
+    integration::LaunchMode,
+    minecraft_instance::{self, Discovery, MinecraftInstance, Origin},
+    prism,
+};
+use lgm_proto::daemon::{self as proto, ListMinecraftInstancesReply, ListPrismInstancesReply};
 use std::path::PathBuf;
 
-pub fn discover(directory: &str) -> Result<ListPrismInstancesReply> {
-    let directory = if directory.is_empty() {
-        prism::default_instances_directory()?
+/// An empty request selects the default folder.
+fn instances_directory(requested: &str) -> Result<PathBuf> {
+    if requested.is_empty() {
+        prism::default_instances_directory()
     } else {
-        PathBuf::from(directory)
-    };
-    let discovery = prism::discover(&directory)?;
-    Ok(ListPrismInstancesReply {
+        Ok(PathBuf::from(requested))
+    }
+}
+
+fn discover(directory: &str) -> Result<Discovery> {
+    minecraft_instance::discover_external(&instances_directory(directory)?)
+}
+
+/// Finds one instance by identity. Workspace actions reach instances only here.
+pub fn resolve(game_id: &str, directory: &str) -> Result<MinecraftInstance> {
+    let id: GameId = game_id.parse()?;
+    match Origin::of(&id) {
+        None => bail!("Minecraft actions require a Minecraft instance identity"),
+        Some(Origin::Native) => bail!("Native Minecraft instances are not available yet"),
+        Some(Origin::Prism | Origin::CurseForge) => discover(directory)?
+            .instances
+            .into_iter()
+            .find(|instance| instance.game_id == id)
+            .context("Instance is missing or its launcher metadata needs review"),
+    }
+}
+
+/// A launch backend that is usable right now.
+pub enum LaunchBackend {
+    Prism { executable: PathBuf },
+}
+
+pub fn launch_backend(instance: &MinecraftInstance) -> Result<LaunchBackend> {
+    match instance.origin().launch_mode() {
+        LaunchMode::Prism => Ok(LaunchBackend::Prism {
+            executable: prism_executable()?,
+        }),
+        LaunchMode::MinecraftDirect => bail!("Direct Minecraft launch is not available yet"),
+        LaunchMode::Steam | LaunchMode::Unavailable => bail!(
+            "LGMod cannot launch {} instances yet",
+            instance.origin().owner()
+        ),
+    }
+}
+
+fn prism_executable() -> Result<PathBuf> {
+    for directory in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        let path = directory.join("prismlauncher");
+        if path.is_file() {
+            return Ok(path.canonicalize()?);
+        }
+    }
+    bail!("Native prismlauncher is not available on PATH")
+}
+
+pub fn list(directory: &str) -> Result<ListMinecraftInstancesReply> {
+    let discovery = discover(directory)?;
+    Ok(ListMinecraftInstancesReply {
         instances_directory: discovery.instances_directory.display().to_string(),
         instances: discovery.instances.into_iter().map(summary).collect(),
         issues: discovery
             .issues
             .into_iter()
-            .map(|issue| PrismDiscoveryIssue {
+            .map(|issue| proto::MinecraftDiscoveryIssue {
                 instance_id: issue.instance_id,
                 detail: issue.detail,
             })
@@ -26,59 +82,73 @@ pub fn discover(directory: &str) -> Result<ListPrismInstancesReply> {
     })
 }
 
-fn summary(instance: prism::PrismInstance) -> PrismInstance {
+pub fn list_prism(directory: &str) -> Result<ListPrismInstancesReply> {
+    let discovery = prism::discover(&instances_directory(directory)?)?;
+    Ok(ListPrismInstancesReply {
+        instances_directory: discovery.instances_directory.display().to_string(),
+        instances: discovery
+            .instances
+            .into_iter()
+            .map(|instance| {
+                let instance = summary(instance);
+                proto::PrismInstance {
+                    game_id: instance.game_id,
+                    instance_id: instance.instance_id,
+                    name: instance.name,
+                    instance_directory: instance.instance_directory,
+                    game_directory: instance.game_directory,
+                    minecraft_version: instance.minecraft_version,
+                    loader: instance.loader,
+                    loader_version: instance.loader_version,
+                    java_override: instance.java_override,
+                    warnings: instance.warnings,
+                    can_import: instance.can_import,
+                    can_launch: instance.can_launch,
+                    last_played: instance.last_played,
+                }
+            })
+            .collect(),
+        issues: discovery
+            .issues
+            .into_iter()
+            .map(|issue| proto::PrismDiscoveryIssue {
+                instance_id: issue.instance_id,
+                detail: issue.detail,
+            })
+            .collect(),
+    })
+}
+
+fn summary(instance: MinecraftInstance) -> proto::MinecraftInstance {
     let ready = instance.game_directory.is_some() && instance.warnings.is_empty();
-    let unclassified = instance
-        .warnings
-        .iter()
-        .any(|warning| warning.starts_with("Unclassified component"));
-    let (loader, loader_version) = instance
-        .loader
-        .map(|loader| {
-            (
-                match loader.kind {
-                    Loader::Fabric => "Fabric",
-                    Loader::Forge => "Forge",
-                    Loader::NeoForge => "NeoForge",
-                    Loader::Quilt => "Quilt",
-                }
-                .to_owned(),
-                loader.version,
-            )
-        })
-        .unwrap_or_else(|| {
-            (
-                if unclassified {
-                    "Unconfirmed"
-                } else {
-                    "Vanilla"
-                }
-                .into(),
-                String::new(),
-            )
-        });
-    PrismInstance {
+    let capabilities = instance.capabilities();
+    let path = |path: Option<&PathBuf>| path.map(|p| p.display().to_string()).unwrap_or_default();
+    proto::MinecraftInstance {
         game_id: instance.game_id.to_string(),
-        instance_id: instance.instance_id,
-        name: instance.name,
-        instance_directory: instance.instance_directory.display().to_string(),
-        game_directory: instance
-            .game_directory
-            .map(|path| path.display().to_string())
-            .unwrap_or_default(),
-        minecraft_version: instance.minecraft_version,
-        loader,
-        loader_version,
-        java_override: instance
-            .java_override
-            .map(|path| path.display().to_string())
-            .unwrap_or_default(),
-        warnings: instance.warnings,
-        last_played: instance.last_played,
+        origin: instance.origin().as_str().into(),
+        capabilities: Some(proto::MinecraftCapabilities {
+            can_edit_metadata: capabilities.can_edit_metadata,
+            can_launch_direct: capabilities.can_launch_direct,
+            can_launch_prism: capabilities.can_launch_prism,
+            can_adopt: capabilities.can_adopt,
+        }),
         // These refer to the dedicated instance workspace RPC, never Steam's
         // generic import/launch endpoints. Runtime prerequisites are rechecked.
         can_import: ready,
-        can_launch: ready && super::minecraft_workspace::prism_executable().is_ok(),
+        can_launch: ready && launch_backend(&instance).is_ok(),
+        loader: instance.loader_label().into(),
+        instance_directory: path(Some(&instance.instance_directory)),
+        game_directory: path(instance.game_directory.as_ref()),
+        java_override: path(instance.java_override.as_ref()),
+        instance_id: instance.instance_id,
+        name: instance.name,
+        minecraft_version: instance.minecraft_version,
+        loader_version: instance
+            .loader
+            .map(|loader| loader.version)
+            .unwrap_or_default(),
+        warnings: instance.warnings,
+        last_played: instance.last_played,
     }
 }
 
@@ -102,15 +172,38 @@ mod tests {
             )
             .unwrap();
         }
+        let curseforge = root.path().join("cursed");
+        std::fs::create_dir(&curseforge).unwrap();
+        std::fs::write(
+            curseforge.join("minecraftinstance.json"),
+            br#"{"gameTypeID":432,"name":"Pack","gameVersion":"1.21.1"}"#,
+        )
+        .unwrap();
         let malformed = root.path().join("broken");
         std::fs::create_dir(&malformed).unwrap();
-        let result = discover(root.path().to_str().unwrap()).unwrap();
-        assert_eq!(result.instances.len(), 2);
+        let prism = list_prism(root.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            prism
+                .instances
+                .iter()
+                .map(|i| i.game_id.as_str())
+                .collect::<Vec<_>>(),
+            ["prism:1091500", "prism:other"]
+        );
+        let mut result = list(root.path().to_str().unwrap()).unwrap();
+        assert_eq!(result.instances.len(), 3);
+        let external = result.instances.pop().unwrap();
+        assert_eq!(external.game_id, "curseforge:cursed");
+        assert_eq!(external.origin, "curseforge");
+        assert!(external.can_import && !external.can_launch);
+        assert!(external.capabilities.unwrap().can_adopt);
         assert_eq!(result.issues.len(), 1);
         assert_eq!(result.instances[0].game_id, "prism:1091500");
         assert_eq!(result.instances[1].game_id, "prism:other");
         for instance in result.instances {
             assert!(instance.can_import);
+            assert_eq!(instance.origin, "prism");
+            assert!(instance.capabilities.unwrap().can_launch_prism);
             assert_eq!(instance.loader, "Fabric");
             assert_eq!(instance.minecraft_version, "26.3");
             assert_eq!(instance.last_played, 1_792_535_226);
@@ -136,13 +229,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let missing = root.path().join("not-installed");
         assert!(
-            discover(missing.to_str().unwrap())
+            list(missing.to_str().unwrap())
                 .unwrap()
                 .instances
                 .is_empty()
         );
         assert!(!missing.exists());
-        assert!(discover("relative/instances").is_err());
+        assert!(list("relative/instances").is_err());
     }
 
     #[test]
@@ -156,7 +249,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(instance.join("mmc-pack.json"), r#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"26.3"},{"uid":"org.example.custom-loader","version":"1"}]}"#).unwrap();
-        let reply = discover(root.path().to_str().unwrap()).unwrap();
+        let reply = list(root.path().to_str().unwrap()).unwrap();
         assert_eq!(reply.instances[0].loader, "Unconfirmed");
         assert!(!reply.instances[0].warnings.is_empty());
         assert!(!reply.instances[0].can_import && !reply.instances[0].can_launch);

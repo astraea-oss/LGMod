@@ -1,13 +1,15 @@
-//! Native Prism workspace operations. This module never invokes Steam hooks.
+//! Minecraft Workspace operations. This module never invokes Steam hooks.
 use crate::database::Database;
-use crate::modrinth;
+use crate::{minecraft::LaunchBackend, modrinth};
 use anyhow::{Context, Result, bail};
 use lgm_core::{
     baseline::{ObservedBaseline, hash_file},
+    integration::LaunchMode,
     minecraft::{self, Inventory, Jar, ModMetadata},
+    minecraft_instance::{self, MinecraftInstance, Origin},
     minecraft_session::{self as runtime, FileProjection, Plan, RootProjection, Session},
     paths::AppPaths,
-    prism::{self, PrismInstance},
+    prism,
 };
 use lgm_proto::daemon::MinecraftWorkspaceRequest;
 use serde::{Deserialize, Serialize};
@@ -47,7 +49,8 @@ fn delete_instance_with(
     let _lock = WORKSPACE_LOCK
         .lock()
         .map_err(|_| anyhow::anyhow!("Workspace lock poisoned"))?;
-    let id = lgm_core::game_id::GameId::prism(&request.instance_id)?;
+    // Every external launcher shares the same folder-name rules.
+    lgm_core::game_id::GameId::prism(&request.instance_id)?;
     if request.instance_id == ".tmp" {
         bail!("Launcher staging directories cannot be deleted as instances");
     }
@@ -71,22 +74,16 @@ fn delete_instance_with(
             "Instance directory changed or is not a direct folder in this library; refresh the list"
         );
     }
-    let native = prism::discover(&root)?
+    let instance = minecraft_instance::discover_external(&root)?
         .instances
         .into_iter()
-        .find(|i| i.instance_directory == directory);
-    let game_directory = if let Some(instance) = native {
-        instance.game_directory.unwrap_or_else(|| directory.clone())
-    } else {
-        lgm_core::minecraft_discovery::external_profiles(&root)?
-            .into_iter()
-            .find(|i| Path::new(&i.instance_directory) == directory)
-            .map(|i| PathBuf::from(i.game_directory))
-            .context("Instance is no longer recognized; refresh the list")?
-    };
+        .find(|i| i.instance_directory == directory)
+        .context("Instance is no longer recognized; refresh the list")?;
+    let game_directory = instance.game_directory.unwrap_or_else(|| directory.clone());
     // Retain LGMod's stored archives/loadout for restoration from Trash, but
     // never move a folder while a current or interrupted session still owns it.
-    if let Some((registered_directory, document)) = database.minecraft_workspace(id.as_str())?
+    if let Some((registered_directory, document)) =
+        database.minecraft_workspace(instance.game_id.as_str())?
         && Path::new(&registered_directory) == directory
     {
         let workspace: Workspace = serde_json::from_str(&document)?;
@@ -176,7 +173,7 @@ struct Snapshot {
 fn save(
     paths: &AppPaths,
     database: &Database,
-    instance: &PrismInstance,
+    instance: &MinecraftInstance,
     workspace: &Workspace,
 ) -> Result<()> {
     let _ = paths;
@@ -189,11 +186,11 @@ fn save(
         &serde_json::to_string(workspace)?,
     )
 }
-fn load(database: &Database, instance: &PrismInstance) -> Result<Workspace> {
+fn load(database: &Database, instance: &MinecraftInstance) -> Result<Workspace> {
     if let Some((directory, json)) = database.minecraft_workspace(instance.game_id.as_str())? {
         if Path::new(&directory) != instance.instance_directory {
             bail!(
-                "This Prism folder ID is registered at another data root; select its original folder to avoid mixing instance data"
+                "This instance ID is registered at another data root; select its original folder to avoid mixing instance data"
             );
         }
         Ok(serde_json::from_str(&json)?)
@@ -218,7 +215,7 @@ fn jar_targets(inventory: &Inventory, workspace: &Workspace) -> Vec<(String, Pat
         .collect()
 }
 struct Identification {
-    instance: PrismInstance,
+    instance: MinecraftInstance,
     targets: Vec<(String, PathBuf, modrinth::Record)>,
 }
 fn collect_identification(
@@ -382,25 +379,12 @@ async fn identify_with_api(
     inspect.action = "inspect".into();
     tokio::task::spawn_blocking(move || execute(&paths, &database, inspect)).await?
 }
-fn instance(request: &MinecraftWorkspaceRequest) -> Result<PrismInstance> {
-    let id: lgm_core::game_id::GameId = request.game_id.parse()?;
-    if id.platform() != "prism" {
-        bail!("Minecraft actions require a Prism identity");
-    }
-    let root = if request.instances_directory.is_empty() {
-        prism::default_instances_directory()?
-    } else {
-        PathBuf::from(&request.instances_directory)
-    };
-    prism::discover(&root)?
-        .instances
-        .into_iter()
-        .find(|instance| instance.game_id == id)
-        .context("Instance is missing or its launcher metadata needs review")
+fn instance(request: &MinecraftWorkspaceRequest) -> Result<MinecraftInstance> {
+    crate::minecraft::resolve(&request.game_id, &request.instances_directory)
 }
 fn inventory(
     paths: &AppPaths,
-    instance: &PrismInstance,
+    instance: &MinecraftInstance,
     workspace: &Workspace,
 ) -> Result<Inventory> {
     let mut inventory = minecraft::inventory(instance)?;
@@ -448,7 +432,7 @@ fn read_session(paths: &AppPaths, id: &str) -> Result<Session> {
         return Ok(Session {
             id: id.into(),
             state: "starting".into(),
-            detail: "Starting independent Prism session worker".into(),
+            detail: "Starting independent Minecraft session worker".into(),
             ..Default::default()
         });
     }
@@ -470,7 +454,11 @@ fn current_session(paths: &AppPaths, workspace: &Workspace) -> Result<Option<Ses
         .map(|id| read_session(paths, id))
         .transpose()
 }
-fn ensure_idle(paths: &AppPaths, instance: &PrismInstance, workspace: &Workspace) -> Result<()> {
+fn ensure_idle(
+    paths: &AppPaths,
+    instance: &MinecraftInstance,
+    workspace: &Workspace,
+) -> Result<()> {
     if let Some(session) = current_session(paths, workspace)?
         && !matches!(session.state.as_str(), "finished" | "failed")
     {
@@ -494,7 +482,7 @@ fn ensure_idle(paths: &AppPaths, instance: &PrismInstance, workspace: &Workspace
 }
 fn import(
     paths: &AppPaths,
-    instance: &PrismInstance,
+    instance: &MinecraftInstance,
     workspace: &mut Workspace,
     request: &MinecraftWorkspaceRequest,
 ) -> Result<()> {
@@ -626,21 +614,13 @@ fn refresh_versions(paths: &AppPaths) -> Result<()> {
         &value,
     )
 }
-pub(super) fn prism_executable() -> Result<PathBuf> {
-    for directory in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-        let path = directory.join("prismlauncher");
-        if path.is_file() {
-            return Ok(path.canonicalize()?);
-        }
-    }
-    bail!("Native prismlauncher is not available on PATH")
-}
 fn prepare(
     paths: &AppPaths,
-    instance: &PrismInstance,
+    instance: &MinecraftInstance,
     workspace: &mut Workspace,
     override_warnings: bool,
 ) -> Result<()> {
+    let owner = instance.origin().owner();
     let inventory = inventory(paths, instance, workspace)?;
     if inventory.issues.iter().any(|i| i.severity == "blocker") {
         bail!("Resolve missing dependencies, duplicate IDs and invalid metadata before preparing");
@@ -649,13 +629,14 @@ fn prepare(
         bail!("Review compatibility warnings and explicitly allow them before preparing");
     }
     if !instance.warnings.is_empty() {
-        bail!("Resolve Prism discovery warnings before preparing this instance");
+        bail!("Resolve instance discovery warnings before preparing this instance");
     }
-    if instance
-        .instance_directory
-        .parent()
-        .and_then(Path::file_name)
-        .is_none_or(|name| name != "instances")
+    if instance.origin() == Origin::Prism
+        && instance
+            .instance_directory
+            .parent()
+            .and_then(Path::file_name)
+            .is_none_or(|name| name != "instances")
     {
         bail!(
             "Launch requires a native Prism data root with an instances/ directory; this custom folder can still be inspected and imported"
@@ -677,7 +658,7 @@ fn prepare(
         if !root.try_exists()? {
             if imports.iter().any(|m| m.enabled) {
                 bail!(
-                    "{} is absent. Open the instance in Prism and create its {kind} folder before preparing; LGMod will not create it or mount over worlds.",
+                    "{} is absent. Open the instance in {owner} and create its {kind} folder before preparing; LGMod will not create it or mount over worlds.",
                     root.display()
                 );
             }
@@ -752,8 +733,11 @@ fn prepare(
         });
     }
     if roots.is_empty() {
-        bail!("No existing mod/pack roots are available. Initialize the instance in Prism first");
+        bail!("No existing mod/pack roots are available. Initialize the instance in {owner} first");
     }
+    let (launch_mode, prism_executable) = match crate::minecraft::launch_backend(instance)? {
+        LaunchBackend::Prism { executable } => (LaunchMode::Prism, Some(executable)),
+    };
     let session_id = Uuid::new_v4().to_string();
     let session_dir = paths.sessions_dir.join(&session_id);
     fs::create_dir(&session_dir)?;
@@ -767,7 +751,8 @@ fn prepare(
         store_root: paths.store_dir.canonicalize()?,
         reservation_dir: paths.reservations_dir.clone(),
         session_dir: session_dir.clone(),
-        prism_executable: prism_executable()?,
+        launch_mode,
+        prism_executable,
     };
     plan.validate()?;
     let path = session_dir.join("minecraft-plan.json");
@@ -807,7 +792,7 @@ fn dependency_warnings(inventory: &Inventory) -> Result<Vec<String>> {
 
 fn prepared_plan(
     paths: &AppPaths,
-    instance: &PrismInstance,
+    instance: &MinecraftInstance,
     workspace: &Workspace,
     inventory: &Inventory,
 ) -> Result<Plan> {
@@ -848,7 +833,7 @@ fn prepared_plan(
 
 fn begin_session(
     paths: &AppPaths,
-    instance: &PrismInstance,
+    instance: &MinecraftInstance,
     workspace: &mut Workspace,
 ) -> Result<(Plan, Session)> {
     let inventory = inventory(paths, instance, workspace)?;
@@ -932,7 +917,7 @@ pub fn execute(
                 .mods
                 .iter()
                 .position(|m| m.id == request.mod_id)
-                .context("Only LGMod imports can be removed; disable existing Prism mods")?;
+                .context("Only LGMod imports can be removed; disable existing instance mods")?;
             workspace.mods.remove(index);
             workspace.prepared = None;
         }
@@ -1072,7 +1057,7 @@ pub fn execute(
                 Err(error) => {
                     let state = Session {
                         state: "failed".into(),
-                        detail: format!("Start Prism session worker: {error}"),
+                        detail: format!("Start Minecraft session worker: {error}"),
                         ..state
                     };
                     lgm_core::session_report::write_atomic(
@@ -1179,7 +1164,7 @@ pub fn execute(
         prepared,
         projection_roots,
         session,
-        can_launch: prism_executable().is_ok(),
+        can_launch: crate::minecraft::launch_backend(&instance).is_ok(),
         modrinth_sources,
     })?)
 }
@@ -1458,9 +1443,81 @@ mod tests {
         zip.finish().unwrap();
     }
 
+    fn write_curseforge(root: &Path, id: &str) -> PathBuf {
+        let directory = root.join(id);
+        fs::create_dir_all(directory.join("mods")).unwrap();
+        fs::write(directory.join("minecraftinstance.json"), br#"{"gameTypeID":432,"name":"Pack","gameVersion":"1.21.1","baseModLoader":{"name":"fabric-0.16.0-1.21.1","forgeVersion":"0.16.0"}}"#).unwrap();
+        directory
+    }
+
+    #[test]
+    fn curseforge_instances_have_their_own_workspace_and_untouched_metadata() {
+        let (temp, paths, db, root) = setup();
+        let directory = write_curseforge(&root, "pack");
+        let metadata = fs::read(directory.join("minecraftinstance.json")).unwrap();
+        write_jar(&directory.join("mods/original.jar"), "original", json!({}));
+        let imported = temp.path().join("imported.jar");
+        write_jar(&imported, "imported", json!({"minecraft":"1.21.1"}));
+        let on_pack = |action: &str| MinecraftWorkspaceRequest {
+            game_id: "curseforge:pack".into(),
+            ..request(&root, action)
+        };
+        let mut import = on_pack("import");
+        import.path = imported.display().to_string();
+        import.payload_kind = "mods".into();
+        run(&paths, &db, import);
+        let mut disable = on_pack("enable");
+        disable.mod_id = "external:original.jar".into();
+        let snapshot = run(&paths, &db, disable);
+        assert_eq!(snapshot["managedMods"][0]["filename"], "imported.jar");
+        assert_eq!(snapshot["inventory"]["jars"][0]["enabled"], false);
+        assert_eq!(snapshot["inventory"]["issues"], json!([]));
+        assert_eq!(snapshot["canLaunch"], false);
+        let error = execute(&paths, &db, on_pack("prepare")).unwrap_err();
+        assert!(error.to_string().contains("cannot launch CurseForge"));
+        assert_eq!(fs::read_dir(&paths.sessions_dir).unwrap().count(), 0);
+        assert_eq!(
+            fs::read(directory.join("minecraftinstance.json")).unwrap(),
+            metadata
+        );
+        assert!(!directory.join("mods/imported.jar").exists());
+        assert!(db.minecraft_workspace("prism:pack").unwrap().is_none());
+        for (id, reason) in [
+            ("prism:pack", "missing"),
+            ("minecraft:pack", "not available yet"),
+            ("steam:1091500", "Minecraft instance identity"),
+        ] {
+            let mut foreign = on_pack("inspect");
+            foreign.game_id = id.into();
+            let error = execute(&paths, &db, foreign).unwrap_err().to_string();
+            assert!(error.contains(reason), "{id}: {error}");
+        }
+    }
+
+    #[test]
+    fn curseforge_deletion_waits_for_its_own_unresolved_session() {
+        let (_temp, paths, db, root) = setup();
+        let directory = write_curseforge(&root, "pack");
+        let workspace = Workspace {
+            sessions: vec!["interrupted".into()],
+            ..Default::default()
+        };
+        db.save_minecraft_workspace(
+            "curseforge:pack",
+            directory.to_str().unwrap(),
+            &serde_json::to_string(&workspace).unwrap(),
+        )
+        .unwrap();
+        let error = delete_instance_with(&paths, &db, deletion_request(&root, "pack"), |_| {
+            panic!("unresolved session reached Trash")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("finish or recover it"));
+    }
+
     // A frozen loadout fixture uses no installed launcher and never spawns a
     // worker, mounts a directory or starts a game.
-    fn prepared_fixture(paths: &AppPaths, instances: &Path) -> (PrismInstance, Workspace) {
+    fn prepared_fixture(paths: &AppPaths, instances: &Path) -> (MinecraftInstance, Workspace) {
         let instance = instance(&request(instances, "inspect")).unwrap();
         let session_id = Uuid::new_v4().to_string();
         let session_dir = paths.sessions_dir.join(&session_id);
@@ -1479,7 +1536,8 @@ mod tests {
             store_root: paths.store_dir.canonicalize().unwrap(),
             reservation_dir: paths.reservations_dir.clone(),
             session_dir: session_dir.clone(),
-            prism_executable: paths.data_dir.join("unused-prism-fixture"),
+            launch_mode: LaunchMode::Prism,
+            prism_executable: Some(paths.data_dir.join("unused-prism-fixture")),
         };
         let path = session_dir.join("minecraft-plan.json");
         lgm_core::session_report::write_atomic(&path, &plan).unwrap();
@@ -2134,7 +2192,9 @@ mod tests {
         );
         assert_eq!(fs::read(&jar).unwrap(), before);
         // A real native Prism installation is available on the development host.
-        if prism_executable().is_ok() {
+        if crate::minecraft::launch_backend(&instance(&request(&instances, "inspect")).unwrap())
+            .is_ok()
+        {
             let snapshot = run(&paths, &database, request(&instances, "prepare"));
             assert_eq!(snapshot["prepared"], true);
             let (_, json) = database

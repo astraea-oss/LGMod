@@ -1,8 +1,9 @@
 //! Real FUSE/Java-lifetime fixtures under disposable roots, never user instances.
 use lgm_core::{
     baseline::{ObservedBaseline, hash_file},
+    integration::LaunchMode,
+    minecraft_instance::MinecraftInstance,
     minecraft_session::{self as runtime, FileProjection, Plan, RootProjection, Session},
-    prism::PrismInstance,
 };
 use lgmfs::{
     mountinfo::{identity_for, verify_lgm_mount},
@@ -82,7 +83,7 @@ impl Fixture {
         );
         fs::write(&launcher, script).unwrap();
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
-        let instance = PrismInstance {
+        let instance = MinecraftInstance {
             game_id: "prism:fixture".parse().unwrap(),
             instance_id: "fixture".into(),
             name: "Fixture".into(),
@@ -130,7 +131,8 @@ impl Fixture {
             store_root: store,
             reservation_dir: reservations,
             session_dir: session,
-            prism_executable: launcher,
+            launch_mode: LaunchMode::Prism,
+            prism_executable: Some(launcher),
         };
         Self {
             temp,
@@ -265,7 +267,7 @@ fn automatic_java_selection_during_launch_finishes_without_recovery() {
         .instance
         .instance_directory
         .join("instance.cfg");
-    let launcher = fs::read_to_string(&fixture.plan.prism_executable).unwrap();
+    let launcher = fs::read_to_string(fixture.plan.prism_executable.as_ref().unwrap()).unwrap();
     // Match Prism's separate writes: the automatic marker is saved last.
     let setup = format!(
         "printf '[General]\\nname=Fixture\\nOverrideJavaLocation=true\\nJavaPath=/prism/managed/java\\n' > '{}'\nsleep 0.2\nprintf 'AutomaticJava=true\\n' >> '{}'\n",
@@ -273,7 +275,7 @@ fn automatic_java_selection_during_launch_finishes_without_recovery() {
         config.display()
     );
     fs::write(
-        &fixture.plan.prism_executable,
+        fixture.plan.prism_executable.as_ref().unwrap(),
         launcher.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{setup}"), 1),
     )
     .unwrap();
@@ -323,7 +325,11 @@ fn killed_worker_retains_reservation_and_identity_checked_recovery_waits_for_jav
 #[ignore = "requires /dev/fuse, fusermount3 and cc; isolated fixture only"]
 fn launch_failure_keeps_mounts_until_explicit_recovery() {
     let mut fixture = Fixture::new(5);
-    fs::write(&fixture.plan.prism_executable, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::write(
+        fixture.plan.prism_executable.as_ref().unwrap(),
+        "#!/bin/sh\nexit 1\n",
+    )
+    .unwrap();
     fixture.start();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

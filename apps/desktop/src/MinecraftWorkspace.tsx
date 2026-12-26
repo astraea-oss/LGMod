@@ -2,7 +2,7 @@ import {useCallback,useEffect,useRef,useState,type ReactNode} from 'react';
 import {ModTable} from './ModTable';
 import {ModrinthDetails} from './ModrinthDetails';
 import {AnchoredMenu,DeleteModDialog,ModContextMenu,type ModMenuTarget} from './ModActions';
-import {minecraftModColumns,defaultMinecraftModColumns,normaliseMinecraftModColumns,minecraftModRows,selectMinecraftMods,runMinecraftWorkspaceAction,summariseSourceIdentification,openMinecraftModrinthPage,type MinecraftModRow,type MinecraftInstance,type MinecraftWorkspaceSnapshot} from './minecraft.ts';
+import {instanceOwner,launchUnavailableReason,minecraftModColumns,defaultMinecraftModColumns,normaliseMinecraftModColumns,minecraftModRows,selectMinecraftMods,runMinecraftWorkspaceAction,summariseSourceIdentification,openMinecraftModrinthPage,type MinecraftModRow,type MinecraftInstance,type MinecraftWorkspaceSnapshot} from './minecraft.ts';
 import type {ColumnId} from './library.ts';
 import {tauriTransport} from './tauri-adapter.ts';
 import type {DesktopTransport} from './transport.ts';
@@ -15,6 +15,7 @@ const PlayIcon=()=> <ActionIcon><path className="filled" d="M8 5.5v13l10.5-6.5L8
 const PlusIcon=()=> <ActionIcon><path d="M12 5v14M5 12h14"/></ActionIcon>;
 const MoreIcon=()=> <ActionIcon><circle className="filled" cx="5.5" cy="12" r="1.2"/><circle className="filled" cx="12" cy="12" r="1.2"/><circle className="filled" cx="18.5" cy="12" r="1.2"/></ActionIcon>;
 export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:setTab,onArchive,transport=tauriTransport}:{instance:MinecraftInstance;instancesDirectory:string;tab:string;onTabChange:(tab:string)=>void;onArchive:()=>void;transport?:DesktopTransport}) {
+  const owner=instanceOwner(instance),launchSupported=instance.capabilities.canLaunchDirect||instance.capabilities.canLaunchPrism;
   const [snapshot,setSnapshot]=useState<Snapshot|null>(null);
   const [menuOpen,setMenuOpen]=useState(false),[importMenu,setImportMenu]=useState(false);
   const [filter,setFilter]=useState('all'),[configurationsOpen,setConfigurationsOpen]=useState(false);
@@ -51,10 +52,10 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
   const active=!!snapshot?.session&&!finished.has(snapshot.session.state);
   useEffect(()=>{if(!active)return;const timer=window.setInterval(()=>void action('inspect',{},true),2000);return()=>window.clearInterval(timer);},[active,action]);
   const pick=async(payloadKind=kind)=>{try{const path=await transport.dialogs.open({multiple:false,directory:false,filters:[{name:payloadKind==='mods'?'Minecraft mod':'Minecraft pack',extensions:[payloadKind==='mods'?'jar':'zip']}]});if(typeof path==='string'){setKind(payloadKind);setPending(path);setTab('mods');}}catch(failure){setError(String(failure));}};
-  const recover=async()=>{if(await transport.dialogs.confirm('Close this Minecraft instance in Prism before continuing. Recover the interrupted session?',{title:'Recover Minecraft session',kind:'warning'}))void action('recover',{overrideWarnings:true});};
+  const recover=async()=>{if(await transport.dialogs.confirm('Close this Minecraft instance and its launcher before continuing. Recover the interrupted session?',{title:'Recover Minecraft session',kind:'warning'}))void action('recover',{overrideWarnings:true});};
   const issues=snapshot?.inventory.issues||[],blockers=issues.filter(i=>i.severity==='blocker'),warnings=issues.filter(i=>i.severity==='warning');
   const jars=snapshot?.inventory.jars||[];
-  const allRows=minecraftModRows(snapshot);
+  const allRows=minecraftModRows(snapshot,owner);
   const rows=selectMinecraftMods(allRows,columnPrefs.sort,{query,filter});
   const detailRow=allRows.find(row=>row.id===detailsId),menuRow=allRows.find(row=>row.id===modMenu?.modId);
   const locked=busy||active||!snapshot;
@@ -67,10 +68,10 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
     } finally {if(mounted.current)setIdentifying(false);}
   };
   const openSource=async(row:MinecraftModRow,version:boolean)=>{try{await openMinecraftModrinthPage(transport,instance.gameId,instancesDirectory,row.id,version);}catch(failure){setError(String(failure));}};
-  const canPrepare=!locked&&blockers.length===0&&(warnings.length===0||override);
+  const canPrepare=!locked&&launchSupported&&blockers.length===0&&(warnings.length===0||override);
   const enabledCount=allRows.filter(row=>row.enabled).length;
   const playLabel=active?(['starting','preparing','launching'].includes(snapshot?.session?.state||'')?'Starting…':snapshot?.session?.state==='recovery_required'?'Recovery needed':'Session active'):enabledCount===0?'Play unmodded':'Play modded';
-  const launchBlocker=active?'Finish or recover this session before launching again.':!snapshot?'Reading instance…':!snapshot.canLaunch?'Native Prism Launcher is unavailable.':blockers.length?'Resolve dependency issues before preparing.':!snapshot.prepared?'Prepare the current loadout before launching.':undefined;
+  const launchBlocker=active?'Finish or recover this session before launching again.':!snapshot?'Reading instance…':!snapshot.canLaunch?launchUnavailableReason(instance):blockers.length?'Resolve dependency issues before preparing.':!snapshot.prepared?'Prepare the current loadout before launching.':undefined;
   const modCell=(row:MinecraftModRow,column:ColumnId):ReactNode=>{
     if(column==='name')return <div className="mod-name-cell"><button className="mod-name" aria-label={`Inspect ${row.name}`} data-tooltip={[row.filename,row.modId,...row.issues].filter(Boolean).join('\n')} onClick={()=>setDetailsId(row.id)}><strong>{row.name}</strong></button>{!!row.issues.length&&<em className="conflict-badge" data-tooltip={row.issues.join('\n')}>Review</em>}</div>;
     if(column==='state')return <span className={`mod-state ${row.enabled?'on':''}`}>{active?'Frozen for session':row.enabled?'Enabled':'Disabled'}</span>;
@@ -82,7 +83,7 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
   return <>
     <div className="action-bar">
       <button className="button primary large" disabled={locked||!snapshot?.prepared||!snapshot.canLaunch} data-tooltip={launchBlocker} onClick={()=>void action('launch')}><PlayIcon/>{playLabel}</button>
-      {!snapshot?.prepared&&!active&&<button className="button large attention" disabled={!canPrepare} onClick={()=>void action('prepare',{overrideWarnings:override})}>Prepare</button>}
+      {!snapshot?.prepared&&!active&&launchSupported&&<button className="button large attention" disabled={!canPrepare} onClick={()=>void action('prepare',{overrideWarnings:override})}>Prepare</button>}
       {tab==='overview'&&<button className="button large" disabled={locked||!!pending} onClick={()=>void pick('mods')}><PlusIcon/>Add mod</button>}
       <div className="menu-anchor" data-menu>
         <button ref={moreAnchor} className="button icon large" aria-label="More game actions" aria-expanded={menuOpen} onClick={()=>setMenuOpen(value=>!value)}><MoreIcon/></button>
@@ -101,7 +102,7 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
     <nav className="tab-row" aria-label="Minecraft instance sections"><div className="tabs" role="tablist">{['overview','mods','dependencies','output'].map(value=><button key={value} role="tab" aria-selected={tab===value} aria-controls={`mc-${value}`} className={tab===value?'active':''} onClick={()=>setTab(value)}>{value[0].toUpperCase()+value.slice(1)}{value==='dependencies'&&issues.length>0?` (${issues.length})`:''}</button>)}</div>{tab==='mods'&&<><span className="spacer"/><select className="mod-filter" aria-label="Filter mods" value={filter} onChange={event=>setFilter(event.target.value)}><option value="all">All mods</option><option value="enabled">Enabled</option><option value="disabled">Disabled</option><option value="unidentified">Unidentified</option></select>{addControls}</>}</nav>
     {tab==='overview'&&<section className="mc-overview" id="mc-overview" role="tabpanel" aria-label="Instance overview">
       {!!instance.warnings.length&&<div className="mc-warning" role="status">{instance.warnings.map(warning=><p key={warning}>{warning}</p>)}</div>}
-      <dl className="mc-facts"><div><dt>Minecraft</dt><dd>{instance.minecraftVersion}</dd></div><div><dt>Loader</dt><dd>{instance.loader}{instance.loaderVersion?` · ${instance.loaderVersion}`:''}</dd></div><div><dt>Java</dt><dd>{instance.javaOverride||'Managed by Prism'}</dd></div><div><dt>Loadout</dt><dd>{active?'Frozen for this session':snapshot?.prepared?'Prepared':snapshot?'Not prepared':'Reading instance…'}</dd></div><div><dt>Game directory</dt><dd>{instance.gameDirectory||'Not created in Prism yet'}</dd></div><div><dt>Instance directory</dt><dd>{instance.instanceDirectory}</dd></div><div><dt>Identity</dt><dd>{instance.gameId}</dd></div><div><dt>Instance ID</dt><dd>{instance.instanceId}</dd></div></dl>
+      <dl className="mc-facts"><div><dt>Minecraft</dt><dd>{instance.minecraftVersion}</dd></div><div><dt>Loader</dt><dd>{instance.loader}{instance.loaderVersion?` · ${instance.loaderVersion}`:''}</dd></div><div><dt>Java</dt><dd>{instance.javaOverride||`Managed by ${owner}`}</dd></div><div><dt>Loadout</dt><dd>{active?'Frozen for this session':snapshot?.prepared?'Prepared':snapshot?'Not prepared':'Reading instance…'}</dd></div><div><dt>Game directory</dt><dd>{instance.gameDirectory||`Not created in ${owner} yet`}</dd></div><div><dt>Instance directory</dt><dd>{instance.instanceDirectory}</dd></div><div><dt>Identity</dt><dd>{instance.gameId}</dd></div><div><dt>Instance ID</dt><dd>{instance.instanceId}</dd></div></dl>
       {!!snapshot?.projectionRoots.length&&<details className="mc-projection" open><summary>Prepared projection</summary>{snapshot.projectionRoots.map(root=><code key={root}>{root}</code>)}</details>}
     </section>}
     {tab==='mods'&&<section id="mc-mods" role="tabpanel" aria-label="Instance mods" className="mod-table">
@@ -117,7 +118,7 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
       </section>}
       {!snapshot?<div className="empty" role="status"><strong>Reading mod metadata…</strong></div>:allRows.length?<ModTable rows={rows} totalCount={allRows.length} enabledCount={enabledCount} locked={locked} columns={minecraftModColumns} defaultColumns={defaultMinecraftModColumns} columnPrefs={columnPrefs} setColumnPrefs={setColumnPrefs} renderCell={modCell} onToggle={row=>void action('enable',{modId:row.id,enabled:!row.enabled})} onToggleAll={()=>void action('enable_all',{enabled:enabledCount!==allRows.length})} onMenu={(_row,target)=>setModMenu(target)} selectedId={modMenu?.modId||detailsId} menuId={modMenu?.modId}/>:<div className="empty"><strong>No mods yet</strong><span>Add a mod JAR, resource pack or shader pack.</span></div>}
     </section>}
-    {modMenu&&menuRow&&<ModContextMenu mod={menuRow} target={modMenu} locked={locked} onClose={closeModMenu} onInspect={()=>setDetailsId(menuRow.id)} sourceAction={menuRow.kind==='mods'?{label:menuRow.modrinth?'Refresh Modrinth source':'Identify Modrinth source',disabled:locked,onClick:()=>{setDetailsId(menuRow.id);void identifySources(menuRow.id);}}:undefined} onToggle={()=>void action('enable',{modId:menuRow.id,enabled:!menuRow.enabled})} onDelete={menuRow.managed?()=>{setError('');setDeleteTarget(menuRow);}:undefined} deleteHint={menuRow.managed?undefined:'This file belongs to Prism. Disable it in this loadout; remove it through Prism to delete the original.'}/>}
+    {modMenu&&menuRow&&<ModContextMenu mod={menuRow} target={modMenu} locked={locked} onClose={closeModMenu} onInspect={()=>setDetailsId(menuRow.id)} sourceAction={menuRow.kind==='mods'?{label:menuRow.modrinth?'Refresh Modrinth source':'Identify Modrinth source',disabled:locked,onClick:()=>{setDetailsId(menuRow.id);void identifySources(menuRow.id);}}:undefined} onToggle={()=>void action('enable',{modId:menuRow.id,enabled:!menuRow.enabled})} onDelete={menuRow.managed?()=>{setError('');setDeleteTarget(menuRow);}:undefined} deleteHint={menuRow.managed?undefined:`This file belongs to ${owner}. Disable it in this loadout; remove it through ${owner} to delete the original.`}/>}
     {deleteTarget&&<DeleteModDialog name={deleteTarget.name} busy={busy} locked={locked} error={error} onCancel={cancelDelete} onConfirm={async()=>{if(await action('remove',{modId:deleteTarget.id})){setDeleteTarget(null);setDetailsId(null);}}}/>}
     {detailRow&&<aside className="drawer minecraft-mod-drawer" role="dialog" aria-modal="false" aria-labelledby="minecraft-mod-details"><header className="drawer-head"><h2 id="minecraft-mod-details">{detailRow.name}</h2><button className="button icon ghost" aria-label="Close mod details" onClick={()=>setDetailsId(null)}>×</button></header><dl className="mc-facts"><div><dt>Filename</dt><dd>{detailRow.filename}</dd></div><div><dt>Mod ID</dt><dd>{detailRow.modId||'—'}</dd></div><div><dt>Version</dt><dd>{detailRow.version||'—'}</dd></div><div><dt>Type</dt><dd>{detailRow.type}</dd></div><div><dt>Source</dt><dd>{detailRow.source}</dd></div><div><dt>Managed by</dt><dd>{detailRow.owner}</dd></div><div><dt>State</dt><dd>{detailRow.enabled?'Enabled':'Disabled'}</dd></div></dl><ModrinthDetails row={detailRow} locked={locked} identifying={identifying} onIdentify={()=>void identifySources(detailRow.id)} onOpen={version=>void openSource(detailRow,version)}/>{detailRow.issues.map(issue=><p className="warn-text" key={issue}>{issue}</p>)}</aside>}
     {tab==='dependencies'&&<section id="mc-dependencies" role="tabpanel" aria-label="Instance dependencies" className="mc-workspace-panel">

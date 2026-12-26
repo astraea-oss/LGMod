@@ -2,19 +2,23 @@ syntax = "proto3";
 
 package lgmod.daemon.v1;
 
+// API 21 adds origin-aware Minecraft instance discovery and lets workspaces
+// belong to native, Prism and CurseForge instances.
 // API 20 adds validated Minecraft instance deletion to the system Trash.
 // API 19 adds mod versions: importing an archive as a newer version of an
 // installed mod, switching/deleting versions, merging separately imported
 // copies and offline update-target suggestions. API 18 added Nexus update checks.
 // All app_id/game_app_id/game_id ownership fields use canonical
-// steam:<appid> or prism:<instance-folder> values. Bare numeric Steam IDs are
-// not valid request identities. Historical field names retain their wire tags.
+// steam:<appid>, minecraft:<id>, prism:<instance-folder> or
+// curseforge:<instance-folder> values. Bare numeric Steam IDs are not valid request identities. Historical field names retain their wire tags.
 
 service Lgmd {
   rpc Ping(PingRequest) returns (PingReply);
   rpc GetStatus(StatusRequest) returns (StatusReply);
   rpc ListGames(ListGamesRequest) returns (ListGamesReply);
+  // Prism instances only; kept for API 20 callers. Prefer ListMinecraftInstances.
   rpc ListPrismInstances(ListPrismInstancesRequest) returns (ListPrismInstancesReply);
+  rpc ListMinecraftInstances(ListMinecraftInstancesRequest) returns (ListMinecraftInstancesReply);
   rpc DeleteMinecraftInstance(DeleteMinecraftInstanceRequest) returns (DeleteMinecraftInstanceReply);
   rpc MinecraftWorkspace(MinecraftWorkspaceRequest) returns (MinecraftWorkspaceReply);
   rpc ListGameSessions(SessionRequest) returns (GameSessionsReply);
@@ -161,6 +165,42 @@ message PrismInstance {
   uint64 last_played = 13;
 }
 message PrismDiscoveryIssue { string instance_id = 1; string detail = 2; }
+
+// Minecraft instances of every origin. An empty directory selects the default
+// Prism instances folder for external discovery.
+message ListMinecraftInstancesRequest { string instances_directory = 1; }
+message ListMinecraftInstancesReply {
+  string instances_directory = 1;
+  repeated MinecraftInstance instances = 2;
+  repeated MinecraftDiscoveryIssue issues = 3;
+}
+message MinecraftInstance {
+  string game_id = 1;
+  // native, prism or curseforge.
+  string origin = 2;
+  MinecraftCapabilities capabilities = 3;
+  string instance_id = 4;
+  string name = 5;
+  string instance_directory = 6;
+  string game_directory = 7;
+  string minecraft_version = 8;
+  string loader = 9;
+  string loader_version = 10;
+  string java_override = 11;
+  repeated string warnings = 12;
+  // Whether these actions can run now; capabilities state what the origin supports.
+  bool can_import = 13;
+  bool can_launch = 14;
+  // Unix seconds of the last recorded start; zero is unknown.
+  uint64 last_played = 15;
+}
+message MinecraftCapabilities {
+  bool can_edit_metadata = 1;
+  bool can_launch_direct = 2;
+  bool can_launch_prism = 3;
+  bool can_adopt = 4;
+}
+message MinecraftDiscoveryIssue { string instance_id = 1; string detail = 2; }
 
 message Game {
   // Canonical namespaced GameId. The historic field name is retained.

@@ -1,11 +1,10 @@
 import { normaliseModColumns, sortModRows, type ColumnId, type ColumnPreferences, type ModColumn, type ModSort } from "./library.ts";
 import type {
   DesktopTransport,
-  ExternalMinecraftInstallation,
   GameId,
-  MinecraftEntry,
   MinecraftInstance,
   MinecraftMod,
+  MinecraftOrigin,
   MinecraftSnapshot,
   MinecraftWorkspaceSnapshot,
   ModrinthSource,
@@ -14,10 +13,9 @@ import type {
 } from "./transport.ts";
 
 export type {
-  ExternalMinecraftInstallation,
-  MinecraftEntry,
   MinecraftInstance,
   MinecraftMod,
+  MinecraftOrigin,
   MinecraftSnapshot,
   MinecraftWorkspaceSnapshot,
   ModrinthSource,
@@ -63,14 +61,29 @@ export function instanceColumnWidth(id: InstanceResizableColumnId, value: number
   return Number.isFinite(value) ? Math.max(column.min, Math.min(column.max, Math.round(value))) : column.width;
 }
 
-export function instanceKey(instance: MinecraftEntry): string {
-  // Names may repeat; different native data roots may also reuse folder IDs.
-  // Discovery resolves the root before preferences are associated with it.
-  return JSON.stringify(["gameId" in instance ? instance.gameId : instance.source, instance.instanceDirectory]);
+const originLabels: Record<MinecraftOrigin, string> = { native: "LGMod", prism: "Prism", curseforge: "CurseForge" };
+
+/** The application that owns the instance's own files and metadata. */
+export function instanceOwner(instance: Pick<MinecraftInstance, "origin">): string {
+  return originLabels[instance.origin];
 }
 
-export function instanceState(instance: MinecraftEntry): "External" | "Needs review" {
-  return instance.warnings.length || !instance.gameDirectory ? "Needs review" : "External";
+export function launchUnavailableReason({ capabilities }: Pick<MinecraftInstance, "capabilities">): string {
+  return capabilities.canLaunchPrism && !capabilities.canLaunchDirect
+    ? "Native Prism Launcher is unavailable."
+    : "LGMod can’t launch this instance yet.";
+}
+
+export function instanceKey(instance: MinecraftInstance): string {
+  // Names may repeat; different native data roots may also reuse folder IDs.
+  // Discovery resolves the root before preferences are associated with it.
+  // CurseForge keys predate CurseForge identities; saved pins depend on them.
+  return JSON.stringify([instance.origin === "curseforge" ? "CurseForge" : instance.gameId, instance.instanceDirectory]);
+}
+
+export function instanceState(instance: MinecraftInstance): "Native" | "External" | "Needs review" {
+  if (instance.warnings.length || !instance.gameDirectory) return "Needs review";
+  return instance.origin === "native" ? "Native" : "External";
 }
 
 export function normaliseInstancePreferences(raw?: unknown): InstancePreferences {
@@ -124,20 +137,19 @@ export function lastPlayedLabel(value?: number, precise = false): string {
 }
 
 export function selectInstances(
-  instances: MinecraftEntry[],
+  instances: MinecraftInstance[],
   preferences: InstancePreferences,
   { query = "", filter = "all", loader = "all", group = "none" }: { query?: string; filter?: string; loader?: string; group?: string } = {},
-): MinecraftEntry[] {
+): MinecraftInstance[] {
   const text = query.trim().toLocaleLowerCase();
   const pinned = new Set(preferences.pinned);
   const archived = new Set(preferences.archived);
-  const sourceOf = (instance: MinecraftEntry) => ("source" in instance ? instance.source : "Prism");
-  const value = (instance: MinecraftEntry) => {
+  const value = (instance: MinecraftInstance) => {
     if (preferences.sort.column === "state") return instanceState(instance);
-    if (preferences.sort.column === "source") return sourceOf(instance);
+    if (preferences.sort.column === "source") return instanceOwner(instance);
     return instance[preferences.sort.column];
   };
-  const compare = (a: MinecraftEntry, b: MinecraftEntry) => {
+  const compare = (a: MinecraftInstance, b: MinecraftInstance) => {
     if (preferences.sort.column === "lastPlayed") {
       const left = playedTimestamp(a.lastPlayed);
       const right = playedTimestamp(b.lastPlayed);
@@ -155,7 +167,7 @@ export function selectInstances(
     .filter((instance) => filter !== "review" || instanceState(instance) === "Needs review")
     .filter((instance) => loader === "all" || instance.loader === loader)
     .filter((instance) =>
-      [instance.name, instance.instanceId, instance.minecraftVersion, instance.loader, sourceOf(instance)]
+      [instance.name, instance.instanceId, instance.minecraftVersion, instance.loader, instanceOwner(instance)]
         .join(" ")
         .toLocaleLowerCase()
         .includes(text),
@@ -212,7 +224,10 @@ const sourceLabels: Record<string, string> = {
   unchecked: "Not checked",
 };
 
-export function minecraftModRows(snapshot: MinecraftWorkspaceSnapshot | null | undefined): MinecraftModRow[] {
+export function minecraftModRows(
+  snapshot: MinecraftWorkspaceSnapshot | null | undefined,
+  instanceOwnerLabel = "",
+): MinecraftModRow[] {
   const imports = new Map((snapshot?.managedMods || []).map((mod) => [mod.source, mod]));
   const rows = [
     ...(snapshot?.inventory.jars || []).map((jar) => ({
@@ -255,7 +270,7 @@ export function minecraftModRows(snapshot: MinecraftWorkspaceSnapshot | null | u
             ? "Resource pack"
             : "Shader pack",
       source,
-      owner: row.managed ? "LGMod" : "Prism",
+      owner: row.managed ? "LGMod" : instanceOwnerLabel,
       sourceStatus,
       modrinth,
       modId: row.mods
@@ -326,7 +341,7 @@ export function loadMinecraftLibrary(transport: DesktopTransport, root?: string 
 export async function deleteMinecraftInstance(
   transport: DesktopTransport,
   instancesDirectory: string,
-  instance: MinecraftEntry,
+  instance: MinecraftInstance,
   onConfirmed?: () => void,
 ): Promise<boolean> {
   const confirmed = await transport.dialogs.confirm(

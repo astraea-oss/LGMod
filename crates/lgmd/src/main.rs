@@ -94,6 +94,7 @@ fn capabilities_message(integration: &impl GameIntegration) -> lgm_proto::daemon
         launch_mode: match integration.launch_mode() {
             LaunchMode::Steam => "steam",
             LaunchMode::Prism => "prism",
+            LaunchMode::MinecraftDirect => "minecraft_direct",
             LaunchMode::Unavailable => "unavailable",
         }
         .into(),
@@ -204,11 +205,25 @@ impl Lgmd for DaemonService {
         request: Request<lgm_proto::daemon::ListPrismInstancesRequest>,
     ) -> Result<Response<lgm_proto::daemon::ListPrismInstancesReply>, Status> {
         let directory = request.into_inner().instances_directory;
-        let discovered = tokio::task::spawn_blocking(move || minecraft::discover(&directory))
+        let discovered = tokio::task::spawn_blocking(move || minecraft::list_prism(&directory))
             .await
             .map_err(|error| Status::internal(format!("Prism discovery task failed: {error}")))?
             .map_err(|error| {
                 Status::invalid_argument(format!("Prism discovery failed: {error:#}"))
+            })?;
+        Ok(Response::new(discovered))
+    }
+
+    async fn list_minecraft_instances(
+        &self,
+        request: Request<lgm_proto::daemon::ListMinecraftInstancesRequest>,
+    ) -> Result<Response<lgm_proto::daemon::ListMinecraftInstancesReply>, Status> {
+        let directory = request.into_inner().instances_directory;
+        let discovered = tokio::task::spawn_blocking(move || minecraft::list(&directory))
+            .await
+            .map_err(|error| Status::internal(format!("Minecraft discovery task failed: {error}")))?
+            .map_err(|error| {
+                Status::invalid_argument(format!("Minecraft discovery failed: {error:#}"))
             })?;
         Ok(Response::new(discovered))
     }
@@ -3565,8 +3580,27 @@ mod tests {
             .into_inner();
         assert_eq!(reply.instances.len(), 1);
         assert_eq!(reply.instances[0].game_id, "prism:1091500");
+        let listed = service
+            .list_minecraft_instances(Request::new(
+                lgm_proto::daemon::ListMinecraftInstancesRequest {
+                    instances_directory: root.display().to_string(),
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.instances.len(), 1);
+        assert_eq!(listed.instances[0].game_id, "prism:1091500");
+        assert_eq!(listed.instances[0].origin, "prism");
         assert!(reply.instances[0].can_import); // Dedicated workspace RPC; generic Steam actions remain denied below.
-        for id in ["prism:1091500", "prism:other", "steam:1086940", "1091500"] {
+        for id in [
+            "prism:1091500",
+            "prism:other",
+            "minecraft:1091500",
+            "curseforge:1091500",
+            "steam:1086940",
+            "1091500",
+        ] {
             let expected = if id == "1091500" {
                 tonic::Code::InvalidArgument
             } else {

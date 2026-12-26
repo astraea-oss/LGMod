@@ -1,7 +1,8 @@
 //! Game rules and capabilities, separate from the projection worker. Unknown
-//! games and discovered Prism instances never inherit Cyberpunk behaviour.
+//! games and Minecraft instances never inherit Cyberpunk behaviour.
 use crate::{
     game_id::{CYBERPUNK_GAME_ID, GameId},
+    minecraft_instance::Origin,
     policy::WritePolicy,
     projection::ProjectionGeneration,
     steam,
@@ -14,7 +15,10 @@ use std::path::{Path, PathBuf};
 #[serde(rename_all = "snake_case")]
 pub enum LaunchMode {
     Steam,
+    /// External launcher fallback for Prism instances.
     Prism,
+    /// LGMod runs Java itself, without another launcher.
+    MinecraftDirect,
     Unavailable,
 }
 
@@ -55,7 +59,7 @@ pub struct GameRoots {
 }
 
 /// The daemon invokes these hooks only after requiring the relevant capability.
-/// Generic Steam endpoints deliberately deny Prism. Minecraft management and
+/// Generic Steam endpoints deliberately deny Minecraft. Minecraft management and
 /// external-launcher sessions use the isolated instance workspace contract.
 pub trait GameIntegration {
     fn game_id(&self) -> &GameId;
@@ -93,6 +97,9 @@ impl Integration {
     fn is_cyberpunk(&self) -> bool {
         self.id.as_str() == CYBERPUNK_GAME_ID
     }
+    fn origin(&self) -> Option<Origin> {
+        Origin::of(&self.id)
+    }
     fn check_generation(&self, generation: &ProjectionGeneration) -> Result<()> {
         if GameId::from_frozen_manifest(&generation.game_app_id)? != self.id {
             bail!("generation belongs to another game");
@@ -107,7 +114,7 @@ impl GameIntegration for Integration {
     fn family(&self) -> &'static str {
         if self.is_cyberpunk() {
             "cyberpunk2077"
-        } else if self.id.platform() == "prism" {
+        } else if self.origin().is_some() {
             "minecraft"
         } else {
             "unsupported"
@@ -133,10 +140,9 @@ impl GameIntegration for Integration {
     fn launch_mode(&self) -> LaunchMode {
         if self.is_cyberpunk() {
             LaunchMode::Steam
-        } else if self.id.platform() == "prism" {
-            LaunchMode::Prism
         } else {
-            LaunchMode::Unavailable
+            self.origin()
+                .map_or(LaunchMode::Unavailable, Origin::launch_mode)
         }
     }
     fn nexus_domain(&self) -> Option<&'static str> {
@@ -173,7 +179,7 @@ impl GameIntegration for Integration {
                     .into(),
                 game_state: vec![],
             })
-        } else if self.id.platform() == "prism" {
+        } else if self.origin().is_some() {
             Ok(GameRoots {
                 game: game_root.into(),
                 payloads: ["mods", "resourcepacks", "shaderpacks"]
@@ -334,7 +340,20 @@ mod tests {
         );
         assert_eq!(cp.nexus_domain(), Some("cyberpunk2077"));
         assert_eq!(prism.launch_mode(), LaunchMode::Prism);
-        for id in ["prism:1091500", "prism:other", "steam:1086940"] {
+        for (id, mode) in [
+            ("minecraft:pack", LaunchMode::MinecraftDirect),
+            ("curseforge:pack", LaunchMode::Unavailable),
+            ("steam:1086940", LaunchMode::Unavailable),
+        ] {
+            assert_eq!(Integration::parse(id).unwrap().launch_mode(), mode, "{id}");
+        }
+        for id in [
+            "minecraft:1091500",
+            "prism:1091500",
+            "prism:other",
+            "curseforge:1091500",
+            "steam:1086940",
+        ] {
             let integration = Integration::parse(id).unwrap();
             for cap in [
                 Capability::Import,
@@ -358,18 +377,21 @@ mod tests {
     }
     #[test]
     fn minecraft_state_is_not_a_payload_root() {
-        let roots = Integration::parse("prism:pack")
-            .unwrap()
-            .roots(Path::new("/instances/pack/minecraft"))
-            .unwrap();
-        for state in &roots.game_state {
-            assert!(
-                !roots
-                    .payloads
-                    .iter()
-                    .any(|payload| state.starts_with(payload))
-            );
+        for id in ["minecraft:pack", "prism:pack", "curseforge:pack"] {
+            let integration = Integration::parse(id).unwrap();
+            assert_eq!(integration.family(), "minecraft");
+            let roots = integration
+                .roots(Path::new("/instances/pack/minecraft"))
+                .unwrap();
+            for state in &roots.game_state {
+                assert!(
+                    !roots
+                        .payloads
+                        .iter()
+                        .any(|payload| state.starts_with(payload))
+                );
+            }
+            assert!(roots.game_state.contains(&roots.game.join("saves")));
         }
-        assert!(roots.game_state.contains(&roots.game.join("saves")));
     }
 }

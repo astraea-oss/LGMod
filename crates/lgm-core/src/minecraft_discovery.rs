@@ -1,27 +1,14 @@
-//! Read-only discovery of externally managed Minecraft profile metadata.
-//! These records are never Prism identities and cannot enter its launch path.
-use anyhow::{Result, bail};
-use serde::{Deserialize, Serialize};
+//! Read-only discovery of external CurseForge instances. They have their own
+//! identities and never enter Prism's launch path.
+use crate::{
+    game_id::GameId,
+    minecraft_instance::{Loader, MinecraftInstance, ModLoader, unclassified_warning},
+};
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 use std::{fs, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
 
 const PROFILE_LIMIT: u64 = 8 * 1024 * 1024;
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExternalInstallation {
-    pub source: String,
-    pub instance_id: String,
-    pub name: String,
-    pub instance_directory: String,
-    pub game_directory: String,
-    pub minecraft_version: String,
-    pub loader: String,
-    pub loader_version: String,
-    pub java_override: String,
-    pub warnings: Vec<String>,
-    pub can_import: bool,
-    pub can_launch: bool,
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,11 +18,11 @@ struct Profile {
     name: String,
     game_version: String,
     is_valid: Option<bool>,
-    base_mod_loader: Option<ModLoader>,
+    base_mod_loader: Option<DeclaredLoader>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ModLoader {
+struct DeclaredLoader {
     name: String,
     forge_version: Option<String>,
     minecraft_version: Option<String>,
@@ -44,7 +31,94 @@ fn valid_text(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
 }
 
-pub fn external_profiles(root: &Path) -> Result<Vec<ExternalInstallation>> {
+/// Reads one CurseForge instance folder. Prism's own metadata takes precedence
+/// where both exist.
+pub(crate) fn read_instance(directory: &Path, instance_id: &str) -> Result<MinecraftInstance> {
+    let game_id = GameId::curseforge(instance_id)?;
+    if !directory.symlink_metadata()?.is_dir() {
+        bail!("CurseForge instance is not a plain directory");
+    }
+    if directory.join("instance.cfg").exists() {
+        bail!("Folder is managed by Prism");
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(directory.join("minecraftinstance.json"))
+        .context("open minecraftinstance.json")?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > PROFILE_LIMIT {
+        bail!("CurseForge metadata must be a bounded regular file");
+    }
+    let mut bytes = Vec::new();
+    file.take(PROFILE_LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > PROFILE_LIMIT {
+        bail!("CurseForge metadata grew beyond its limit");
+    }
+    let profile: Profile = serde_json::from_slice(&bytes)?;
+    if profile.game_type_id != 432
+        || profile.is_valid == Some(false)
+        || !valid_text(&profile.name)
+        || !valid_text(&profile.game_version)
+    {
+        bail!("Not a valid CurseForge Minecraft instance");
+    }
+    let mut warnings = Vec::new();
+    let mut loader = None;
+    if let Some(declared) = profile.base_mod_loader {
+        if !valid_text(&declared.name)
+            || declared
+                .minecraft_version
+                .as_ref()
+                .is_some_and(|version| version != &profile.game_version)
+            || declared
+                .forge_version
+                .as_ref()
+                .is_some_and(|version| !valid_text(version))
+        {
+            bail!("Invalid CurseForge mod loader");
+        }
+        let recognized = [
+            ("fabric-", Loader::Fabric),
+            ("neoforge-", Loader::NeoForge),
+            ("forge-", Loader::Forge),
+            ("quilt-", Loader::Quilt),
+        ]
+        .into_iter()
+        .find_map(|(prefix, kind)| Some((kind, declared.name.strip_prefix(prefix)?)));
+        match recognized {
+            Some((kind, version)) => {
+                // Names look like fabric-0.16.0-1.21.1 or forge-47.4.0.
+                let version = version
+                    .strip_suffix(&format!("-{}", profile.game_version))
+                    .unwrap_or(version);
+                loader = Some(ModLoader {
+                    kind,
+                    version: declared.forge_version.unwrap_or_else(|| version.into()),
+                })
+            }
+            None => warnings.push(unclassified_warning(&declared.name)),
+        }
+    }
+    let directory = directory.canonicalize()?;
+    Ok(MinecraftInstance {
+        game_id,
+        instance_id: instance_id.into(),
+        name: profile.name,
+        uuid: None,
+        instance_directory: directory.clone(),
+        // CurseForge keeps its metadata beside the game's own files.
+        game_directory: Some(directory),
+        minecraft_version: profile.game_version,
+        loader,
+        java_override: None,
+        last_played: 0,
+        warnings,
+    })
+}
+
+/// Skips every folder that is not a readable CurseForge instance.
+pub fn discover(root: &Path) -> Result<Vec<MinecraftInstance>> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -54,90 +128,13 @@ pub fn external_profiles(root: &Path) -> Result<Vec<ExternalInstallation>> {
     if entries.len() > 4096 {
         bail!("Too many Minecraft profile entries");
     }
-    let mut profiles = Vec::new();
-    for entry in entries {
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let Some(instance_id) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if instance_id == ".tmp" || entry.path().join("instance.cfg").exists() {
-            continue;
-        }
-        let Ok(file) = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(entry.path().join("minecraftinstance.json"))
-        else {
-            continue;
-        };
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() > PROFILE_LIMIT {
-            continue;
-        }
-        let mut bytes = Vec::new();
-        file.take(PROFILE_LIMIT + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > PROFILE_LIMIT {
-            continue;
-        }
-        let Ok(profile) = serde_json::from_slice::<Profile>(&bytes) else {
-            continue;
-        };
-        if profile.game_type_id != 432
-            || profile.is_valid == Some(false)
-            || !valid_text(&profile.name)
-            || !valid_text(&profile.game_version)
-        {
-            continue;
-        }
-        let (loader, loader_version) = match profile.base_mod_loader {
-            None => ("Vanilla", String::new()),
-            Some(loader) => {
-                if !valid_text(&loader.name)
-                    || loader
-                        .minecraft_version
-                        .as_ref()
-                        .is_some_and(|version| version != &profile.game_version)
-                    || loader
-                        .forge_version
-                        .as_ref()
-                        .is_some_and(|version| !valid_text(version))
-                {
-                    continue;
-                }
-                let kind = if loader.name.starts_with("fabric-") {
-                    "Fabric"
-                } else if loader.name.starts_with("neoforge-") {
-                    "NeoForge"
-                } else if loader.name.starts_with("forge-") {
-                    "Forge"
-                } else if loader.name.starts_with("quilt-") {
-                    "Quilt"
-                } else {
-                    "Unconfirmed"
-                };
-                (kind, loader.forge_version.unwrap_or_default())
-            }
-        };
-        let directory = entry.path().canonicalize()?.display().to_string();
-        profiles.push(ExternalInstallation {
-            source: "CurseForge".into(),
-            instance_id,
-            name: profile.name,
-            instance_directory: directory.clone(),
-            game_directory: directory,
-            minecraft_version: profile.game_version,
-            loader: loader.into(),
-            loader_version,
-            java_override: String::new(),
-            warnings: Vec::new(),
-            can_import: false,
-            can_launch: false,
-        });
-    }
-    profiles.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(profiles)
+    let mut instances = entries
+        .iter()
+        .filter(|entry| entry.file_name() != ".tmp")
+        .filter_map(|entry| read_instance(&entry.path(), entry.file_name().to_str()?).ok())
+        .collect::<Vec<_>>();
+    instances.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(instances)
 }
 
 #[cfg(test)]
@@ -162,24 +159,50 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let directory = fixture(temp.path(), "Existing pack");
         let before = fs::read(directory.join("minecraftinstance.json")).unwrap();
-        let found = external_profiles(temp.path()).unwrap();
+        let found = discover(temp.path()).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "Existing pack");
-        assert_eq!(found[0].source, "CurseForge");
+        assert_eq!(found[0].game_id.as_str(), "curseforge:Existing pack");
         assert_eq!(found[0].minecraft_version, "1.21.1");
-        assert_eq!(found[0].loader, "NeoForge");
-        assert_eq!(Path::new(&found[0].game_directory), directory);
-        assert!(!found[0].can_launch && !found[0].can_import);
-        assert!(
-            serde_json::to_value(&found[0])
-                .unwrap()
-                .get("gameId")
-                .is_none()
+        assert_eq!(
+            found[0].loader,
+            Some(ModLoader {
+                kind: Loader::NeoForge,
+                version: "21.1.231".into()
+            })
         );
+        assert_eq!(found[0].game_directory.as_ref(), Some(&directory));
+        assert!(found[0].warnings.is_empty());
         assert!(!directory.join("instance.cfg").exists());
         assert_eq!(
             fs::read(directory.join("minecraftinstance.json")).unwrap(),
             before
+        );
+    }
+
+    #[test]
+    fn loaders_are_read_from_their_name_and_unknown_ones_need_review() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = fixture(temp.path(), "Custom");
+        fs::write(
+            directory.join("minecraftinstance.json"),
+            br#"{"gameTypeID":432,"name":"Pack","gameVersion":"1.21.1","baseModLoader":{"name":"other-1"}}"#,
+        )
+        .unwrap();
+        let found = discover(temp.path()).unwrap();
+        assert_eq!(found[0].loader_label(), "Unconfirmed");
+        assert_eq!(found[0].warnings.len(), 1);
+        fs::write(
+            directory.join("minecraftinstance.json"),
+            br#"{"gameTypeID":432,"name":"Pack","gameVersion":"1.21.1","baseModLoader":{"name":"fabric-0.16.0-1.21.1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            discover(temp.path()).unwrap()[0].loader,
+            Some(ModLoader {
+                kind: Loader::Fabric,
+                version: "0.16.0".into()
+            })
         );
     }
 
@@ -211,11 +234,7 @@ mod tests {
             .unwrap()
             .set_len(PROFILE_LIMIT + 1)
             .unwrap();
-        assert!(external_profiles(temp.path()).unwrap().is_empty());
-        assert!(
-            external_profiles(&temp.path().join("absent"))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(discover(temp.path()).unwrap().is_empty());
+        assert!(discover(&temp.path().join("absent")).unwrap().is_empty());
     }
 }

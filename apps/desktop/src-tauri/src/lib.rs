@@ -173,13 +173,14 @@ struct MinecraftLibrary {
     instances_directory: String,
     instances: Vec<MinecraftInstance>,
     issues: Vec<MinecraftDiscoveryIssue>,
-    external_installations: Vec<lgm_core::minecraft_discovery::ExternalInstallation>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MinecraftInstance {
     game_id: String,
+    origin: String,
+    capabilities: MinecraftCapabilities,
     instance_id: String,
     name: String,
     instance_directory: String,
@@ -192,6 +193,15 @@ struct MinecraftInstance {
     can_import: bool,
     can_launch: bool,
     last_played: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MinecraftCapabilities {
+    can_edit_metadata: bool,
+    can_launch_direct: bool,
+    can_launch_prism: bool,
+    can_adopt: bool,
 }
 
 #[derive(Serialize)]
@@ -222,19 +232,12 @@ async fn minecraft_library(
         ));
     }
     let result = client
-        .list_prism_instances(lgm_proto::daemon::ListPrismInstancesRequest {
+        .list_minecraft_instances(lgm_proto::daemon::ListMinecraftInstancesRequest {
             instances_directory: instances_directory.unwrap_or_default(),
         })
         .await
         .map_err(|error| error.message().to_owned())?
         .into_inner();
-    let profile_root = std::path::PathBuf::from(&result.instances_directory);
-    let external_installations = tokio::task::spawn_blocking(move || {
-        lgm_core::minecraft_discovery::external_profiles(&profile_root)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())?;
     Ok(MinecraftLibrary {
         instances_directory: result.instances_directory,
         instances: result
@@ -242,6 +245,8 @@ async fn minecraft_library(
             .into_iter()
             .map(|instance| MinecraftInstance {
                 game_id: instance.game_id,
+                origin: instance.origin,
+                capabilities: capabilities(instance.capabilities.unwrap_or_default()),
                 instance_id: instance.instance_id,
                 name: instance.name,
                 instance_directory: instance.instance_directory,
@@ -259,18 +264,21 @@ async fn minecraft_library(
         issues: result
             .issues
             .into_iter()
-            .filter(|issue| {
-                !external_installations
-                    .iter()
-                    .any(|profile| profile.instance_id == issue.instance_id)
-            })
             .map(|issue| MinecraftDiscoveryIssue {
                 instance_id: issue.instance_id,
                 detail: issue.detail,
             })
             .collect(),
-        external_installations,
     })
+}
+
+fn capabilities(value: lgm_proto::daemon::MinecraftCapabilities) -> MinecraftCapabilities {
+    MinecraftCapabilities {
+        can_edit_metadata: value.can_edit_metadata,
+        can_launch_direct: value.can_launch_direct,
+        can_launch_prism: value.can_launch_prism,
+        can_adopt: value.can_adopt,
+    }
 }
 
 #[tauri::command]

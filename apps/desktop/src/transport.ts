@@ -1,6 +1,6 @@
 import type { NexusUpdate } from "./NexusUpdateDetails.tsx";
 
-export type GameId = `steam:${string}` | `prism:${string}`;
+export type GameId = `steam:${string}` | `minecraft:${string}` | `prism:${string}` | `curseforge:${string}`;
 
 export type DaemonStatus = {
   connected: boolean;
@@ -222,8 +222,21 @@ export type DesktopPreferences = {
   effectiveBackend: string;
 };
 
+export type MinecraftOrigin = "native" | "prism" | "curseforge";
+
+// What LGMod supports for the instance's origin; canImport and canLaunch say
+// whether those actions can run right now.
+export type MinecraftCapabilities = {
+  canEditMetadata: boolean;
+  canLaunchDirect: boolean;
+  canLaunchPrism: boolean;
+  canAdopt: boolean;
+};
+
 export type MinecraftInstance = {
   gameId: GameId;
+  origin: MinecraftOrigin;
+  capabilities: MinecraftCapabilities;
   instanceId: string;
   name: string;
   instanceDirectory: string;
@@ -238,13 +251,9 @@ export type MinecraftInstance = {
   lastPlayed?: number;
 };
 
-export type ExternalMinecraftInstallation = Omit<MinecraftInstance, "gameId"> & { source: string };
-export type MinecraftEntry = MinecraftInstance | ExternalMinecraftInstallation;
-
 export type MinecraftSnapshot = {
   instancesDirectory: string;
   instances: MinecraftInstance[];
-  externalInstallations?: ExternalMinecraftInstallation[];
   issues: { instanceId: string; detail: string }[];
 };
 

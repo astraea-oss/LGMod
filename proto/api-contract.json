@@ -1,5 +1,5 @@
 {
-  "version": 20,
+  "version": 21,
   "package": "lgmod.daemon.v1",
   "services": [
     "Lgmd"
@@ -432,6 +432,141 @@
       }
     },
     "PrismDiscoveryIssue": {
+      "1": {
+        "name": "instance_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "detail",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "ListMinecraftInstancesRequest": {
+      "1": {
+        "name": "instances_directory",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "ListMinecraftInstancesReply": {
+      "1": {
+        "name": "instances_directory",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "instances",
+        "type": "MinecraftInstance",
+        "repeated": true
+      },
+      "3": {
+        "name": "issues",
+        "type": "MinecraftDiscoveryIssue",
+        "repeated": true
+      }
+    },
+    "MinecraftInstance": {
+      "1": {
+        "name": "game_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "origin",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "capabilities",
+        "type": "MinecraftCapabilities",
+        "repeated": false
+      },
+      "4": {
+        "name": "instance_id",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "name",
+        "type": "string",
+        "repeated": false
+      },
+      "6": {
+        "name": "instance_directory",
+        "type": "string",
+        "repeated": false
+      },
+      "7": {
+        "name": "game_directory",
+        "type": "string",
+        "repeated": false
+      },
+      "8": {
+        "name": "minecraft_version",
+        "type": "string",
+        "repeated": false
+      },
+      "9": {
+        "name": "loader",
+        "type": "string",
+        "repeated": false
+      },
+      "10": {
+        "name": "loader_version",
+        "type": "string",
+        "repeated": false
+      },
+      "11": {
+        "name": "java_override",
+        "type": "string",
+        "repeated": false
+      },
+      "12": {
+        "name": "warnings",
+        "type": "string",
+        "repeated": true
+      },
+      "13": {
+        "name": "can_import",
+        "type": "bool",
+        "repeated": false
+      },
+      "14": {
+        "name": "can_launch",
+        "type": "bool",
+        "repeated": false
+      },
+      "15": {
+        "name": "last_played",
+        "type": "uint64",
+        "repeated": false
+      }
+    },
+    "MinecraftCapabilities": {
+      "1": {
+        "name": "can_edit_metadata",
+        "type": "bool",
+        "repeated": false
+      },
+      "2": {
+        "name": "can_launch_direct",
+        "type": "bool",
+        "repeated": false
+      },
+      "3": {
+        "name": "can_launch_prism",
+        "type": "bool",
+        "repeated": false
+      },
+      "4": {
+        "name": "can_adopt",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "MinecraftDiscoveryIssue": {
       "1": {
         "name": "instance_id",
         "type": "string",
@@ -1658,6 +1793,12 @@
     "ListPrismInstances": {
       "input": "ListPrismInstancesRequest",
       "output": "ListPrismInstancesReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "ListMinecraftInstances": {
+      "input": "ListMinecraftInstancesRequest",
+      "output": "ListMinecraftInstancesReply",
       "clientStream": false,
       "serverStream": false
     },

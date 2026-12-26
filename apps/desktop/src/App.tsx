@@ -387,7 +387,7 @@ function App({ transport = tauriTransport }: { transport?: DesktopTransport } = 
       const snapshot = await loadMinecraftLibrary(transport, root);
       if (request !== minecraftRequest.current) return null;
       setMinecraftSnapshot(snapshot);
-      if (!snapshot.instances.length && !snapshot.externalInstallations?.length) setSelectedGameId(current => current === "family:minecraft" ? null : current);
+      if (!snapshot.instances.length) setSelectedGameId(current => current === "family:minecraft" ? null : current);
       return snapshot;
     } catch (error) {
       if (request === minecraftRequest.current) {setMinecraftSnapshot(null); setMinecraftError(String(error));}

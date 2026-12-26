@@ -1,6 +1,6 @@
 import {useEffect,useId,useRef,useState,type ReactNode} from 'react';
 import {MinecraftCover,MinecraftLandscape} from './MinecraftArt';
-import {deleteMinecraftInstance,instanceColumns,instanceNameColumn,instanceColumnWidth,instanceKey,instanceState,lastPlayedLabel,normaliseInstancePreferences,readInstancePreferences,saveInstancePreferences,selectInstances,type MinecraftEntry,type MinecraftSnapshot,type InstancePreferences,type InstanceColumn,type InstanceResizableColumnId} from './minecraft.ts';
+import {deleteMinecraftInstance,instanceColumns,instanceNameColumn,instanceColumnWidth,instanceKey,instanceOwner,instanceState,lastPlayedLabel,normaliseInstancePreferences,readInstancePreferences,saveInstancePreferences,selectInstances,type MinecraftInstance,type MinecraftSnapshot,type InstancePreferences,type InstanceColumn,type InstanceResizableColumnId} from './minecraft.ts';
 import {tauriTransport} from './tauri-adapter.ts';
 import type {DesktopTransport} from './transport.ts';
 import './minecraft.css';
@@ -62,7 +62,7 @@ export function MinecraftLibrary({snapshot,loading,error,onRefresh,transport=tau
     } catch(failure){setFolderError(String(failure));}
     finally{setChoosing(false);}
   };
-  const instances:MinecraftEntry[]=[...(snapshot?.instances??[]),...(snapshot?.externalInstallations??[])].filter(instance=>!deletedKeys.includes(instanceKey(instance)));
+  const instances:MinecraftInstance[]=(snapshot?.instances??[]).filter(instance=>!deletedKeys.includes(instanceKey(instance)));
   const folderDetected=instances.length>0||(snapshot?.issues.length??0)>0;
   const folderActionLabel=folderDetected?'Change folder':'Find instances';
   const selected=instances.find(instance=>instanceKey(instance)===selectedKey);
@@ -70,17 +70,17 @@ export function MinecraftLibrary({snapshot,loading,error,onRefresh,transport=tau
   const columns=instanceColumns.filter(column=>preferences.columns.includes(column.id));
   const tableWidth=81+preferences.widths.name+columns.reduce((total,column)=>total+preferences.widths[column.id],0);
   const resizeColumn=(id:InstanceResizableColumnId,width:number)=>setPreferences(current=>({...current,fixedName:id==='name'||current.fixedName,widths:{...current.widths,[id]:instanceColumnWidth(id,width)}}));
-  const togglePreference=(key:'pinned'|'archived',instance:MinecraftEntry)=>{
+  const togglePreference=(key:'pinned'|'archived',instance:MinecraftInstance)=>{
     const identity=instanceKey(instance);
     setPreferences(current=>({...current,[key]:current[key].includes(identity)?current[key].filter(value=>value!==identity):[...current[key],identity]}));
   };
-  const archive=(instance:MinecraftEntry)=>{
+  const archive=(instance:MinecraftInstance)=>{
     const archived=preferences.archived.includes(instanceKey(instance));
     if(!archived&&!window.confirm(`Hide ${instance.name} from this list? Its files, worlds and settings will not be deleted. You can restore it from Archived.`))return;
     togglePreference('archived',instance);
     if(!archived)setSelectedKey(null);
   };
-  const deleteInstance=async(instance:MinecraftEntry)=>{
+  const deleteInstance=async(instance:MinecraftInstance)=>{
     if(deletionInFlight.current||!snapshot)return;
     const key=instanceKey(instance),root=snapshot.instancesDirectory;
     deletionInFlight.current=true;setDeleting(key);
@@ -103,7 +103,7 @@ export function MinecraftLibrary({snapshot,loading,error,onRefresh,transport=tau
     onPointerCancel={()=>{resizing.current=null;}} onLostPointerCapture={()=>{resizing.current=null;}}
     onClick={event=>event.stopPropagation()} onDoubleClick={()=>resizeColumn(column.id,column.width)}
     onKeyDown={event=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;event.preventDefault();const width=event.currentTarget.parentElement!.getBoundingClientRect().width;resizeColumn(column.id,event.key==='Home'?column.min:event.key==='End'?column.max:width+(event.key==='ArrowLeft'?-1:1)*(event.shiftKey?50:10));}}/></th>;
-  const cell=(instance:MinecraftEntry,column:typeof columns[number]['id'])=>column==='lastPlayed'?lastPlayedLabel(instance.lastPlayed):column==='state'?<span className={`mc-status ${instanceState(instance)==='Needs review'?'warning':''}`}>{instanceState(instance)}</span>:column==='javaOverride'?(instance.javaOverride||'Managed externally'):column==='source'?('source' in instance?instance.source:'Prism'):instance[column];
+  const cell=(instance:MinecraftInstance,column:typeof columns[number]['id'])=>column==='lastPlayed'?lastPlayedLabel(instance.lastPlayed):column==='state'?<span className={`mc-status ${instanceState(instance)==='Needs review'?'warning':''}`}>{instanceState(instance)}</span>:column==='javaOverride'?(instance.javaOverride||'Managed externally'):column==='source'?instanceOwner(instance):instance[column];
   const missingSelection=selectedKey!==null&&!selected&&snapshot!==null&&!loading;
   let previousGroup='';
   return <div className="minecraft-library" aria-busy={loading}>
@@ -112,9 +112,7 @@ export function MinecraftLibrary({snapshot,loading,error,onRefresh,transport=tau
     {deletionNotice&&<p className="mc-deletion-notice" role="status">{deletionNotice}</p>}
     {missingSelection&&<div className="mc-error" role="status"><span>This instance is no longer available in the selected folder.</span><button className="button small" onClick={()=>setSelectedKey(null)}>All instances</button></div>}
     {selected?<>
-      {'gameId' in selected
-        ? <MinecraftWorkspace key={instanceKey(selected)} instance={selected} instancesDirectory={snapshot?.instancesDirectory||preferences.root||''} tab={instanceTab} onTabChange={setInstanceTab} onArchive={()=>archive(selected)} transport={transport}/>
-        : <section className="mc-overview"><p className="muted">This profile is managed by another launcher.</p><dl className="mc-facts"><div><dt>Source</dt><dd>{selected.source}</dd></div><div><dt>Minecraft</dt><dd>{selected.minecraftVersion}</dd></div><div><dt>Loader</dt><dd>{selected.loader}{selected.loaderVersion?` · ${selected.loaderVersion}`:''}</dd></div><div><dt>Game directory</dt><dd>{selected.gameDirectory}</dd></div></dl></section>}
+      <MinecraftWorkspace key={instanceKey(selected)} instance={selected} instancesDirectory={snapshot?.instancesDirectory||preferences.root||''} tab={instanceTab} onTabChange={setInstanceTab} onArchive={()=>archive(selected)} transport={transport}/>
     </>:<>
       <div className="mc-toolbar"><label className="search"><Search/><input ref={searchInput} aria-label="Search Minecraft instances" placeholder="Search instances" value={query} onChange={event=>setQuery(event.target.value)}/></label><button className="button icon" data-tooltip="Refresh instances" aria-label="Refresh instances" disabled={loading||deleting!==null} onClick={()=>void refresh()}><Refresh/></button><select className="mod-filter mc-loader-filter" aria-label="Filter by loader" value={loader} onChange={event=>setLoader(event.target.value)}><option value="all">All loaders</option>{[...new Set(instances.map(instance=>instance.loader))].sort().map(name=><option key={name}>{name}</option>)}</select><span className="spacer"/><button className={`button ${folderDetected?'':'primary'}`} disabled={choosing||deleting!==null} onClick={()=>void connect()} data-tooltip="Choose an instances folder">{!folderDetected&&<Plus/>}{choosing?'Choosing…':folderActionLabel}</button></div>
       <nav className="mc-filters" aria-label="Instance filters">{[['all','All instances'],['pinned','Pinned'],['review','Needs review'],['archived','Archived']].map(([value,label])=><button key={value} className={filter===value?'active':''} aria-pressed={filter===value} onClick={()=>setFilter(value)}>{label}</button>)}<span className="spacer"/><select className="mc-group" aria-label="Group instances" value={group} onChange={event=>setGroup(event.target.value)}><option value="none">No grouping</option><option value="loader">By loader</option></select></nav>
@@ -133,14 +131,14 @@ export function MinecraftLibrary({snapshot,loading,error,onRefresh,transport=tau
   </div>;
 }
 
-type InstanceRowProps={instance:MinecraftEntry;heading:string|null;columns:typeof instanceColumns;pinned:boolean;archived:boolean;onPin:()=>void;onOpen:()=>void;onArchive:()=>void;onDelete:()=>void;deleting:boolean;deleteDisabled:boolean;cell:(instance:MinecraftEntry,column:typeof instanceColumns[number]['id'])=>ReactNode};
+type InstanceRowProps={instance:MinecraftInstance;heading:string|null;columns:typeof instanceColumns;pinned:boolean;archived:boolean;onPin:()=>void;onOpen:()=>void;onArchive:()=>void;onDelete:()=>void;deleting:boolean;deleteDisabled:boolean;cell:(instance:MinecraftInstance,column:typeof instanceColumns[number]['id'])=>ReactNode};
 function InstanceRows({instance,heading,columns,pinned,archived,onPin,onOpen,onArchive,onDelete,deleting,deleteDisabled,cell}:InstanceRowProps) {
   const menuButton=useRef<HTMLButtonElement>(null);
   const openContextMenu=()=>{if(menuButton.current?.getAttribute('aria-expanded')!=='true')menuButton.current?.click();};
-  return <>{heading&&<tr className="mc-group-heading"><td colSpan={columns.length+3}>{heading}</td></tr>}<tr data-minecraft-id={'gameId' in instance?instance.gameId:instance.instanceDirectory} onContextMenu={event=>{event.preventDefault();openContextMenu();}} onKeyDown={event=>{if(event.key==='ContextMenu'||(event.shiftKey&&event.key==='F10')){event.preventDefault();openContextMenu();}}}>
+  return <>{heading&&<tr className="mc-group-heading"><td colSpan={columns.length+3}>{heading}</td></tr>}<tr data-minecraft-id={instance.gameId} onContextMenu={event=>{event.preventDefault();openContextMenu();}} onKeyDown={event=>{if(event.key==='ContextMenu'||(event.shiftKey&&event.key==='F10')){event.preventDefault();openContextMenu();}}}>
     <td><button className={`button icon ghost mc-pin ${pinned?'pinned':''}`} aria-label={`${pinned?'Unpin':'Pin'} ${instance.name}`} aria-pressed={pinned} onClick={onPin}><Star/></button></td>
     <td><button className="mc-instance" onClick={onOpen}><MinecraftCover/><span><strong data-tooltip={instance.name}>{instance.name}</strong><small data-tooltip={instance.instanceId}>{instance.instanceId}</small></span></button></td>
-    {columns.map(column=><td key={column.id} data-tooltip={column.id==='lastPlayed'?lastPlayedLabel(instance.lastPlayed,true):column.id==='state'?instanceState(instance):column.id==='javaOverride'?(instance.javaOverride||'Managed externally'):column.id==='source'?('source' in instance?instance.source:'Prism'):instance[column.id]}>{cell(instance,column.id)}</td>)}
-    <td><InstanceTableMenu label={`Actions for ${instance.name}`} icon="···" buttonRef={menuButton}><button onClick={onOpen}>Open instance</button><button onClick={onPin}>{pinned?'Unpin':'Pin'}</button>{'gameId' in instance&&<button onClick={onOpen}>Manage loadout</button>}<button onClick={onArchive}>{archived?'Restore to list':'Archive from list'}</button><button className="danger-text" disabled={deleteDisabled} onClick={onDelete}>{deleting?'Moving to Trash…':'Delete instance…'}</button></InstanceTableMenu></td>
+    {columns.map(column=><td key={column.id} data-tooltip={column.id==='lastPlayed'?lastPlayedLabel(instance.lastPlayed,true):column.id==='state'?instanceState(instance):column.id==='javaOverride'?(instance.javaOverride||'Managed externally'):column.id==='source'?instanceOwner(instance):instance[column.id]}>{cell(instance,column.id)}</td>)}
+    <td><InstanceTableMenu label={`Actions for ${instance.name}`} icon="···" buttonRef={menuButton}><button onClick={onOpen}>Open instance</button><button onClick={onPin}>{pinned?'Unpin':'Pin'}</button><button onClick={onOpen}>Manage loadout</button><button onClick={onArchive}>{archived?'Restore to list':'Archive from list'}</button><button className="danger-text" disabled={deleteDisabled} onClick={onDelete}>{deleting?'Moving to Trash…':'Delete instance…'}</button></InstanceTableMenu></td>
   </tr></>;
 }

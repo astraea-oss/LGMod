@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use lgm_core::paths::AppPaths;
+use lgm_core::{game_id::GameId, paths::AppPaths};
 use lgm_proto::{
     API_VERSION,
     daemon::{
@@ -36,13 +36,14 @@ enum Command {
     Status,
     /// Refresh Steam discovery and list registered games.
     Games,
-    /// Read native Prism and external Minecraft profile metadata without changes or launches.
+    /// Read Prism and CurseForge instance metadata without changes or launches.
     PrismInstances {
         #[arg(long)]
         instances_dir: Option<PathBuf>,
     },
-    /// Inspect/manage one native Prism instance; prints the shared workspace JSON.
+    /// Inspect/manage one Minecraft instance; prints the shared workspace JSON.
     Minecraft {
+        /// Instance ID such as prism:<folder> or curseforge:<folder>. A bare folder name means Prism.
         instance: String,
         #[arg(default_value="inspect",value_parser=["inspect","identify_sources","refresh_sources","refresh_versions","import","enable","enable_all","remove","save_configuration","apply_configuration","delete_configuration","prepare","launch","recover"])]
         action: String,
@@ -58,7 +59,7 @@ enum Command {
         name: Option<String>,
         #[arg(long,default_value="mods",value_parser=["mods","resourcepacks","shaderpacks"])]
         kind: String,
-        /// Explicitly allow reviewed version warnings (or acknowledge closed Prism for recovery).
+        /// Explicitly allow reviewed version warnings (or acknowledge a closed game for recovery).
         #[arg(long)]
         override_warnings: bool,
     },
@@ -153,6 +154,15 @@ enum Command {
     },
 }
 
+/// Folder names cannot contain a colon, so a namespace is never ambiguous.
+fn minecraft_id(value: &str) -> Result<GameId> {
+    if value.contains(':') {
+        value.parse()
+    } else {
+        GameId::prism(value)
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let arguments = Arguments::parse();
@@ -163,72 +173,41 @@ async fn main() -> Result<()> {
             .clone()
             .map(Ok)
             .unwrap_or_else(lgm_core::prism::default_instances_directory)?;
-        let discovery = lgm_core::prism::discover(&directory)?;
-        let external = lgm_core::minecraft_discovery::external_profiles(&directory)?;
+        let discovery = lgm_core::minecraft_instance::discover_external(&directory)?;
         println!(
-            "Native Prism instances: {}",
+            "Minecraft instances: {}",
             discovery.instances_directory.display()
         );
         for instance in &discovery.instances {
-            let loader = instance
+            let owner = instance.origin().owner();
+            let version = instance
                 .loader
                 .as_ref()
-                .map(|loader| format!("{:?} {}", loader.kind, loader.version))
-                .unwrap_or_else(|| {
-                    if instance
-                        .warnings
-                        .iter()
-                        .any(|warning| warning.starts_with("Unclassified component"))
-                    {
-                        "Loader unconfirmed (custom components)".into()
-                    } else {
-                        "Vanilla".into()
-                    }
-                });
+                .map(|loader| format!(" {}", loader.version))
+                .unwrap_or_default();
             println!(
-                "{} — {}\n  Minecraft {} · {}\n  game: {}",
+                "{} — {} ({owner})\n  Minecraft {} · {}{version}\n  game: {}",
                 instance.game_id,
                 instance.name,
                 instance.minecraft_version,
-                loader,
+                instance.loader_label(),
                 instance
                     .game_directory
                     .as_ref()
                     .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| "not created by Prism yet".into())
+                    .unwrap_or_else(|| format!("not created by {owner} yet"))
             );
             for warning in &instance.warnings {
                 println!("  review: {warning}");
             }
         }
-        for profile in &external {
-            println!(
-                "External profile: {} — {}\n  Minecraft {} · {} {}\n  game: {}\n  Read-only discovery; not a native Prism instance.",
-                profile.name,
-                profile.source,
-                profile.minecraft_version,
-                profile.loader,
-                profile.loader_version,
-                profile.game_directory
-            );
-        }
-        let issues: Vec<_> = discovery
-            .issues
-            .iter()
-            .filter(|issue| {
-                !external
-                    .iter()
-                    .any(|profile| profile.instance_id == issue.instance_id)
-            })
-            .collect();
-        for issue in &issues {
+        for issue in &discovery.issues {
             println!("Needs review: {} — {}", issue.instance_id, issue.detail);
         }
         println!(
-            "{} native instance(s), {} external profile(s), {} issue(s). Use lgm minecraft <folder-id> to inspect a native instance loadout.",
+            "{} instance(s), {} issue(s). Use lgm minecraft <instance-id> to inspect an instance loadout.",
             discovery.instances.len(),
-            external.len(),
-            issues.len()
+            discovery.issues.len()
         );
         return Ok(());
     }
@@ -260,7 +239,7 @@ async fn main() -> Result<()> {
             kind,
             override_warnings,
         } => {
-            let id = lgm_core::game_id::GameId::prism(&instance)?;
+            let id = minecraft_id(&instance)?;
             let result = client
                 .minecraft_workspace(lgm_proto::daemon::MinecraftWorkspaceRequest {
                     game_id: id.to_string(),
