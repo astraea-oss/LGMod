@@ -24,6 +24,19 @@ impl Loader {
         }
     }
 }
+impl std::str::FromStr for Loader {
+    type Err = anyhow::Error;
+    /// Accepts the label in any case.
+    fn from_str(value: &str) -> Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "fabric" => Ok(Self::Fabric),
+            "forge" => Ok(Self::Forge),
+            "neoforge" => Ok(Self::NeoForge),
+            "quilt" => Ok(Self::Quilt),
+            _ => bail!("Unknown mod loader {value}"),
+        }
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ModLoader {
     pub kind: Loader,
@@ -163,7 +176,9 @@ impl MinecraftInstance {
                 &self.instance_directory,
                 &self.instance_id,
             ),
-            Origin::Native => bail!("Native instance storage is not available yet"),
+            Origin::Native => {
+                crate::minecraft_native::read_instance(&self.instance_directory, &self.instance_id)
+            }
         }
     }
 }
