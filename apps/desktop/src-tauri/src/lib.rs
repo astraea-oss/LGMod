@@ -22,6 +22,8 @@ use lgm_proto::{
 };
 use serde::Serialize;
 
+mod java;
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ConfigurationSummary {
@@ -1906,6 +1908,9 @@ pub fn run() {
             delete_minecraft_instance,
             minecraft_workspace,
             open_minecraft_modrinth_page,
+            java::java_runtimes,
+            java::resolve_java_runtime,
+            java::download_java_runtime,
             game_art,
             add_game,
             discover_games,

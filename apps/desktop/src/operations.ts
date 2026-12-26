@@ -23,7 +23,8 @@ export function hasPendingOperation(storage: DesktopTransport["storage"]): boole
   return Boolean(storage.getItem(pendingOperationKey));
 }
 
-async function pollUntilTerminal(
+/** Polls until the operation ends; null when the caller stopped first. */
+export async function watchOperation(
   transport: DesktopTransport,
   initial: OperationSummary,
   { onUpdate, isStopped = () => false, pollIntervalMs = defaultPollIntervalMs }: OperationCallbacks = {},
@@ -38,9 +39,17 @@ async function pollUntilTerminal(
     if (isStopped()) return null;
     onUpdate?.(current);
   }
-  if (isStopped()) return null;
-  transport.storage.removeItem(pendingOperationKey);
-  return current;
+  return isStopped() ? null : current;
+}
+
+async function pollUntilTerminal(
+  transport: DesktopTransport,
+  initial: OperationSummary,
+  callbacks: OperationCallbacks = {},
+): Promise<OperationSummary | null> {
+  const final = await watchOperation(transport, initial, callbacks);
+  if (final) transport.storage.removeItem(pendingOperationKey);
+  return final;
 }
 
 export async function runOperation<K extends OperationStartCommand>(

@@ -13,7 +13,7 @@ The set of installed mods, versions, configurations, conflict choices, and sourc
 _Avoid_: Mod list, mod registry (in UI prose)
 
 **Operation**:
-A long-running, cancellable daemon task (such as archive import, batch import, source identification, or Nexus update check) that progresses through queued, running, and terminal states.
+A long-running, cancellable daemon task (such as archive import, batch import, source identification, Nexus update check, or Java download), owned by a **Game**, a **Minecraft Instance** or LGMod itself, that progresses through queued, running, and terminal states.
 _Avoid_: Job, background task, worker run
 
 **Session**:
@@ -43,3 +43,7 @@ _Avoid_: Managed instance, native Prism instance
 **External Instance**:
 A **Minecraft Instance** owned by Prism or CurseForge. LGMod uses it in place and never changes its launcher metadata.
 _Avoid_: Unmanaged instance, external profile
+
+**Java Runtime**:
+An installed Java that can run Minecraft. It is either managed (downloaded and owned by LGMod) or a system runtime, which LGMod only reads.
+_Avoid_: JVM, JDK, JRE (in UI prose)
