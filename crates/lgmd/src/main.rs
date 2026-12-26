@@ -47,7 +47,9 @@ use tonic::{Request, Response, Status, transport::Server};
 mod accounts;
 mod cleanup;
 mod database;
+mod download;
 mod identity;
+mod java_runtimes;
 mod logging;
 mod minecraft;
 mod minecraft_workspace;
@@ -55,6 +57,7 @@ mod mod_matching;
 mod modrinth;
 mod nexus;
 mod nexus_updates;
+mod operations;
 mod source_operation;
 
 use accounts::Accounts;
@@ -346,6 +349,43 @@ impl Lgmd for DaemonService {
         Ok(Response::new(
             self.accounts.check(request.into_inner()).await?,
         ))
+    }
+
+    async fn list_java_runtimes(
+        &self,
+        _request: Request<lgm_proto::daemon::ListJavaRuntimesRequest>,
+    ) -> Result<Response<lgm_proto::daemon::ListJavaRuntimesReply>, Status> {
+        java_runtimes::list(self.paths.clone(), self.database.clone())
+            .await
+            .map(Response::new)
+            .map_err(|error| Status::internal(format!("{error:#}")))
+    }
+
+    async fn resolve_java_runtime(
+        &self,
+        request: Request<lgm_proto::daemon::ResolveJavaRuntimeRequest>,
+    ) -> Result<Response<lgm_proto::daemon::ResolveJavaRuntimeReply>, Status> {
+        java_runtimes::resolve(self.paths.clone(), request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(|error| Status::failed_precondition(format!("{error:#}")))
+    }
+
+    async fn start_java_download(
+        &self,
+        request: Request<lgm_proto::daemon::StartJavaDownloadRequest>,
+    ) -> Result<Response<Operation>, Status> {
+        java_runtimes::Adoptium::new()
+            .and_then(|source| {
+                java_runtimes::start_download(
+                    self.paths.clone(),
+                    self.database.clone(),
+                    source,
+                    request.into_inner().major,
+                )
+            })
+            .map(|operation| Response::new(stored_operation_message(operation)))
+            .map_err(|error| Status::failed_precondition(format!("{error:#}")))
     }
 
     async fn list_game_sessions(
@@ -3413,6 +3453,9 @@ async fn main() -> Result<()> {
     // Reconcile durable state before accepting activation/launch requests.
     if let Err(error) = reconcile_gameplay(&paths, &database) {
         tracing::warn!(%error, "startup recovery needs attention");
+    }
+    if let Err(error) = java_runtimes::sweep(&paths) {
+        tracing::warn!(%error, "interrupted Java downloads were not removed");
     }
     let listener = UnixListener::bind(&paths.socket)
         .with_context(|| format!("bind {}", paths.socket.display()))?;

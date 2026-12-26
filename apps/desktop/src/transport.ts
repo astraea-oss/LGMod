@@ -338,6 +338,29 @@ export type MinecraftSignIn = {
   detail: string;
 };
 
+export type JavaRuntime = {
+  source: "managed" | "system";
+  executable: string;
+  major: number;
+  version: string;
+  vendor: string;
+  architecture: string;
+  headless: boolean;
+};
+
+export type JavaSnapshot = {
+  runtimes: JavaRuntime[];
+  downloads: OperationSummary[];
+  architecture: string;
+};
+
+export type JavaResolution = {
+  requiredMajor: number;
+  selection: "override" | "managed" | "system" | "download";
+  runtime: JavaRuntime | null;
+  warnings: string[];
+};
+
 export type DesktopCommandMap = {
   library_snapshot: { args: undefined; result: LibrarySnapshot };
   minecraft_library: { args: { instancesDirectory: string | null }; result: MinecraftSnapshot };
@@ -356,6 +379,9 @@ export type DesktopCommandMap = {
   minecraft_sign_in: { args: { signInId: string }; result: MinecraftSignIn };
   cancel_minecraft_sign_in: { args: { signInId: string }; result: MinecraftSignIn };
   open_minecraft_sign_in_page: { args: { signInId: string }; result: void };
+  java_runtimes: { args: undefined; result: JavaSnapshot };
+  resolve_java_runtime: { args: { minecraftVersion: string; javaOverride: string }; result: JavaResolution };
+  download_java_runtime: { args: { major: number }; result: OperationSummary };
   discover_games: { args: undefined; result: GameSummary[] };
   add_game: { args: { path: string }; result: GameSummary };
   game_art: { args: { gameId: string; kind: string }; result: ArrayBuffer };

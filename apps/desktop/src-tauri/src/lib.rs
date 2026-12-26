@@ -23,6 +23,7 @@ use lgm_proto::{
 use serde::Serialize;
 
 mod accounts;
+mod java;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1917,6 +1918,9 @@ pub fn run() {
             accounts::minecraft_sign_in,
             accounts::cancel_minecraft_sign_in,
             accounts::open_minecraft_sign_in_page,
+            java::java_runtimes,
+            java::resolve_java_runtime,
+            java::download_java_runtime,
             game_art,
             add_game,
             discover_games,

@@ -3,7 +3,8 @@ syntax = "proto3";
 package lgmod.daemon.v1;
 
 // API 21 adds origin-aware Minecraft instance discovery and lets workspaces
-// belong to native, Prism and CurseForge instances.
+// belong to native, Prism and CurseForge instances. It also adds Java runtimes;
+// operations may now belong to lgmod:<name>, work shared by every instance.
 // API 20 adds validated Minecraft instance deletion to the system Trash.
 // API 19 adds mod versions: importing an archive as a newer version of an
 // installed mod, switching/deleting versions, merging separately imported
@@ -21,6 +22,10 @@ service Lgmd {
   rpc ListMinecraftInstances(ListMinecraftInstancesRequest) returns (ListMinecraftInstancesReply);
   rpc DeleteMinecraftInstance(DeleteMinecraftInstanceRequest) returns (DeleteMinecraftInstanceReply);
   rpc MinecraftWorkspace(MinecraftWorkspaceRequest) returns (MinecraftWorkspaceReply);
+  rpc ListJavaRuntimes(ListJavaRuntimesRequest) returns (ListJavaRuntimesReply);
+  rpc ResolveJavaRuntime(ResolveJavaRuntimeRequest) returns (ResolveJavaRuntimeReply);
+  // Downloads a managed runtime; the operation's result_id is its folder name.
+  rpc StartJavaDownload(StartJavaDownloadRequest) returns (Operation);
   rpc ListGameSessions(SessionRequest) returns (GameSessionsReply);
   rpc PreviewArchive(PreviewArchiveRequest) returns (ArchivePreviewReply);
   rpc ImportArchive(ImportArchiveRequest) returns (ImportArchiveReply);
@@ -252,6 +257,45 @@ message MinecraftCapabilities {
   bool can_adopt = 4;
 }
 message MinecraftDiscoveryIssue { string instance_id = 1; string detail = 2; }
+
+message JavaRuntime {
+  // managed (downloaded by LGMod) or system.
+  string source = 1;
+  string executable = 2;
+  uint32 major = 3;
+  string version = 4;
+  // Empty when the runtime does not say.
+  string vendor = 5;
+  string architecture = 6;
+  // Lacks the window libraries that Minecraft 1.12.2 and older need.
+  bool headless = 7;
+}
+message ListJavaRuntimesRequest {}
+message ListJavaRuntimesReply {
+  repeated JavaRuntime runtimes = 1;
+  // Downloads that are queued or running.
+  repeated Operation downloads = 2;
+  string architecture = 3;
+}
+// The Java an instance would run on. The override is an argument, so it can be
+// checked before it is saved.
+message ResolveJavaRuntimeRequest {
+  string minecraft_version = 1;
+  // javaVersion.majorVersion from Mojang's metadata; zero when not known, in
+  // which case the usual Java for minecraft_version is used.
+  uint32 declared_major = 2;
+  // Absolute path of a Java home or executable; empty selects automatically.
+  string java_override = 3;
+}
+message ResolveJavaRuntimeReply {
+  uint32 required_major = 1;
+  // override, managed, system, or download when nothing suitable is installed.
+  string selection = 2;
+  // Absent for download.
+  JavaRuntime runtime = 3;
+  repeated string warnings = 4;
+}
+message StartJavaDownloadRequest { uint32 major = 1; }
 
 message Game {
   // Canonical namespaced GameId. The historic field name is retained.

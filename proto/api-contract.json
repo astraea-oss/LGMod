@@ -727,6 +727,107 @@
         "repeated": false
       }
     },
+    "JavaRuntime": {
+      "1": {
+        "name": "source",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "executable",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "major",
+        "type": "uint32",
+        "repeated": false
+      },
+      "4": {
+        "name": "version",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "vendor",
+        "type": "string",
+        "repeated": false
+      },
+      "6": {
+        "name": "architecture",
+        "type": "string",
+        "repeated": false
+      },
+      "7": {
+        "name": "headless",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "ListJavaRuntimesRequest": {},
+    "ListJavaRuntimesReply": {
+      "1": {
+        "name": "runtimes",
+        "type": "JavaRuntime",
+        "repeated": true
+      },
+      "2": {
+        "name": "downloads",
+        "type": "Operation",
+        "repeated": true
+      },
+      "3": {
+        "name": "architecture",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "ResolveJavaRuntimeRequest": {
+      "1": {
+        "name": "minecraft_version",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "declared_major",
+        "type": "uint32",
+        "repeated": false
+      },
+      "3": {
+        "name": "java_override",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "ResolveJavaRuntimeReply": {
+      "1": {
+        "name": "required_major",
+        "type": "uint32",
+        "repeated": false
+      },
+      "2": {
+        "name": "selection",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "runtime",
+        "type": "JavaRuntime",
+        "repeated": false
+      },
+      "4": {
+        "name": "warnings",
+        "type": "string",
+        "repeated": true
+      }
+    },
+    "StartJavaDownloadRequest": {
+      "1": {
+        "name": "major",
+        "type": "uint32",
+        "repeated": false
+      }
+    },
     "Game": {
       "1": {
         "name": "app_id",
@@ -1960,6 +2061,24 @@
     "MinecraftWorkspace": {
       "input": "MinecraftWorkspaceRequest",
       "output": "MinecraftWorkspaceReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "ListJavaRuntimes": {
+      "input": "ListJavaRuntimesRequest",
+      "output": "ListJavaRuntimesReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "ResolveJavaRuntime": {
+      "input": "ResolveJavaRuntimeRequest",
+      "output": "ResolveJavaRuntimeReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "StartJavaDownload": {
+      "input": "StartJavaDownloadRequest",
+      "output": "Operation",
       "clientStream": false,
       "serverStream": false
     },

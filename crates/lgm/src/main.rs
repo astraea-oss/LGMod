@@ -22,6 +22,7 @@ use lgm_proto::{
 };
 
 mod account;
+mod java;
 
 #[derive(Parser)]
 #[command(name = "lgm", about = "LGMod command-line client")]
@@ -69,6 +70,11 @@ enum Command {
     Account {
         #[command(subcommand)]
         command: account::AccountCommand,
+    },
+    /// List, download and check Java runtimes for Minecraft.
+    Java {
+        #[command(subcommand)]
+        command: java::JavaCommand,
     },
     /// Check whether the REDmod DLC tool is installed; never run deployment.
     RedmodStatus,
@@ -266,6 +272,7 @@ async fn main() -> Result<()> {
             println!("{}", result.workspace_json);
         }
         Command::Account { command } => account::run(&mut client, command).await?,
+        Command::Java { command } => java::run(&mut client, command).await?,
         Command::PrismInstances { .. } => unreachable!("handled before daemon connection"),
         Command::Ping => {
             let reply = client
