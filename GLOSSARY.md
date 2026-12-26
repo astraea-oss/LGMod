@@ -43,3 +43,7 @@ _Avoid_: Managed instance, native Prism instance
 **External Instance**:
 A **Minecraft Instance** owned by Prism or CurseForge. LGMod uses it in place and never changes its launcher metadata.
 _Avoid_: Unmanaged instance, external profile
+
+**Minecraft Account**:
+A Microsoft account signed in to LGMod whose ownership of Minecraft: Java Edition was verified online. One is active; launches use it unless told otherwise.
+_Avoid_: User, login, profile (Mojang's word for the player's name and UUID)
