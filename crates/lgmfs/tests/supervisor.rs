@@ -117,11 +117,28 @@ impl Fixture {
 fn record(path: &Path) -> Record {
     worker::read_json(&path.join("status.json")).unwrap()
 }
+/// The mount can become visible before the supervisor publishes the worker it
+/// just spawned.
+fn wait_registered(path: &Path) -> Record {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let record = record(path);
+        if record.worker.is_some() {
+            return record;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+/// The exit is published first as `exited_pending_logs`, then as `exited` once
+/// both logs are synced, which is slow on a disk-backed TMPDIR. Only the latter
+/// is the final evidence.
 fn wait_exit(path: &Path) -> Record {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let record = record(path);
-        if record.exit.is_some() {
+        if record.state == "exited" {
+            assert!(record.exit.is_some());
             return record;
         }
         assert!(Instant::now() < deadline);
@@ -206,7 +223,7 @@ fn supervisor_survives_launching_parent_death_and_records_later_worker_exit() {
         .spawn()
         .unwrap();
     fixture.ready();
-    let registered = record(&directory);
+    let registered = wait_registered(&directory);
     let supervisor = registered.supervisor.as_ref().unwrap();
     let worker = registered.worker.as_ref().unwrap();
     assert_ne!(supervisor.pid, parent.id());
