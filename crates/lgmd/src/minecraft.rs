@@ -1,11 +1,14 @@
 //! Finds Minecraft instances for RPCs. Discovery never registers a numeric
 //! Steam game or touches the mod registry, sessions, launcher accounts or game
 //! contents.
+use crate::{database::Database, minecraft_workspace};
 use anyhow::{Context, Result, bail};
 use lgm_core::{
     game_id::GameId,
     integration::LaunchMode,
     minecraft_instance::{self, Discovery, MinecraftInstance, Origin},
+    minecraft_native,
+    paths::AppPaths,
     prism,
 };
 use lgm_proto::daemon::{self as proto, ListMinecraftInstancesReply, ListPrismInstancesReply};
@@ -20,22 +23,28 @@ fn instances_directory(requested: &str) -> Result<PathBuf> {
     }
 }
 
+fn discover_native(paths: &AppPaths) -> Result<Discovery> {
+    minecraft_native::discover(&minecraft_native::instances_directory(&paths.data_dir))
+}
+
 fn discover(directory: &str) -> Result<Discovery> {
     minecraft_instance::discover_external(&instances_directory(directory)?)
 }
 
 /// Finds one instance by identity. Workspace actions reach instances only here.
-pub fn resolve(game_id: &str, directory: &str) -> Result<MinecraftInstance> {
+/// `directory` only matters for external instances.
+pub fn resolve(paths: &AppPaths, game_id: &str, directory: &str) -> Result<MinecraftInstance> {
     let id: GameId = game_id.parse()?;
-    match Origin::of(&id) {
+    let discovery = match Origin::of(&id) {
         None => bail!("Minecraft actions require a Minecraft instance identity"),
-        Some(Origin::Native) => bail!("Native Minecraft instances are not available yet"),
-        Some(Origin::Prism | Origin::CurseForge) => discover(directory)?
-            .instances
-            .into_iter()
-            .find(|instance| instance.game_id == id)
-            .context("Instance is missing or its launcher metadata needs review"),
-    }
+        Some(Origin::Native) => discover_native(paths)?,
+        Some(Origin::Prism | Origin::CurseForge) => discover(directory)?,
+    };
+    discovery
+        .instances
+        .into_iter()
+        .find(|instance| instance.game_id == id)
+        .context("Instance is missing or its metadata needs review")
 }
 
 /// A launch backend that is usable right now.
@@ -66,14 +75,26 @@ fn prism_executable() -> Result<PathBuf> {
     bail!("Native prismlauncher is not available on PATH")
 }
 
-pub fn list(directory: &str) -> Result<ListMinecraftInstancesReply> {
+/// Native instances first, then the external ones in one folder.
+pub fn list(
+    paths: &AppPaths,
+    database: &Database,
+    directory: &str,
+) -> Result<ListMinecraftInstancesReply> {
     let discovery = discover(directory)?;
+    let native = discover_native(paths)?;
     Ok(ListMinecraftInstancesReply {
         instances_directory: discovery.instances_directory.display().to_string(),
-        instances: discovery.instances.into_iter().map(summary).collect(),
-        issues: discovery
+        instances: native
+            .instances
+            .into_iter()
+            .chain(discovery.instances)
+            .map(|instance| describe(database, instance))
+            .collect(),
+        issues: native
             .issues
             .into_iter()
+            .chain(discovery.issues)
             .map(|issue| proto::MinecraftDiscoveryIssue {
                 instance_id: issue.instance_id,
                 detail: issue.detail,
@@ -119,6 +140,19 @@ pub fn list_prism(directory: &str) -> Result<ListPrismInstancesReply> {
     })
 }
 
+/// Includes LGMod's own Java override, which wins over the launcher's.
+pub fn describe(database: &Database, instance: MinecraftInstance) -> proto::MinecraftInstance {
+    // An unreadable workspace is reported when it is opened, not by listing.
+    let java = minecraft_workspace::runtime_settings(database, &instance)
+        .ok()
+        .and_then(|settings| settings.java_path);
+    let mut summary = summary(instance);
+    if let Some(java) = java {
+        summary.java_override = java.display().to_string();
+    }
+    summary
+}
+
 fn summary(instance: MinecraftInstance) -> proto::MinecraftInstance {
     let ready = instance.game_directory.is_some() && instance.warnings.is_empty();
     let capabilities = instance.capabilities();
@@ -155,9 +189,11 @@ fn summary(instance: MinecraftInstance) -> proto::MinecraftInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::minecraft_workspace::tests::setup;
 
     #[test]
     fn rpc_discovery_preserves_instance_identity_and_does_not_change_content() {
+        let (_temp, paths, database, _) = setup();
         let root = tempfile::tempdir().unwrap();
         let before_cfg = b"[General]\nname=Identical display name\nInstanceType=OneSix\nlastLaunchTime=1792535226572\n";
         let before_pack = br#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"26.3"},{"uid":"net.fabricmc.fabric-loader","version":"0.19.5"}]}"#;
@@ -190,7 +226,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["prism:1091500", "prism:other"]
         );
-        let mut result = list(root.path().to_str().unwrap()).unwrap();
+        let mut result = list(&paths, &database, root.path().to_str().unwrap()).unwrap();
         assert_eq!(result.instances.len(), 3);
         let external = result.instances.pop().unwrap();
         assert_eq!(external.game_id, "curseforge:cursed");
@@ -226,20 +262,22 @@ mod tests {
 
     #[test]
     fn missing_root_is_empty_and_relative_root_is_rejected() {
+        let (_temp, paths, database, _) = setup();
         let root = tempfile::tempdir().unwrap();
         let missing = root.path().join("not-installed");
         assert!(
-            list(missing.to_str().unwrap())
+            list(&paths, &database, missing.to_str().unwrap())
                 .unwrap()
                 .instances
                 .is_empty()
         );
         assert!(!missing.exists());
-        assert!(list("relative/instances").is_err());
+        assert!(list(&paths, &database, "relative/instances").is_err());
     }
 
     #[test]
     fn custom_components_are_not_mislabeled_as_vanilla() {
+        let (_temp, paths, database, _) = setup();
         let root = tempfile::tempdir().unwrap();
         let instance = root.path().join("custom");
         std::fs::create_dir_all(instance.join("minecraft")).unwrap();
@@ -249,7 +287,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(instance.join("mmc-pack.json"), r#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"26.3"},{"uid":"org.example.custom-loader","version":"1"}]}"#).unwrap();
-        let reply = list(root.path().to_str().unwrap()).unwrap();
+        let reply = list(&paths, &database, root.path().to_str().unwrap()).unwrap();
         assert_eq!(reply.instances[0].loader, "Unconfirmed");
         assert!(!reply.instances[0].warnings.is_empty());
         assert!(!reply.instances[0].can_import && !reply.instances[0].can_launch);

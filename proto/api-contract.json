@@ -344,6 +344,11 @@
         "name": "instance_directory",
         "type": "string",
         "repeated": false
+      },
+      "4": {
+        "name": "game_id",
+        "type": "string",
+        "repeated": false
       }
     },
     "DeleteMinecraftInstanceReply": {},
@@ -575,6 +580,193 @@
       "2": {
         "name": "detail",
         "type": "string",
+        "repeated": false
+      }
+    },
+    "CreateMinecraftInstanceRequest": {
+      "1": {
+        "name": "name",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "minecraft_version",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "loader",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "loader_version",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "UpdateMinecraftInstanceRequest": {
+      "1": {
+        "name": "game_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "name",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "minecraft_version",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "loader",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "loader_version",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "MinecraftRuntimeSettings": {
+      "1": {
+        "name": "java_path",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "min_memory_mb",
+        "type": "uint32",
+        "repeated": false
+      },
+      "3": {
+        "name": "max_memory_mb",
+        "type": "uint32",
+        "repeated": false
+      },
+      "4": {
+        "name": "jvm_arguments",
+        "type": "string",
+        "repeated": true
+      },
+      "5": {
+        "name": "window_width",
+        "type": "uint32",
+        "repeated": false
+      },
+      "6": {
+        "name": "window_height",
+        "type": "uint32",
+        "repeated": false
+      }
+    },
+    "GetMinecraftRuntimeSettingsRequest": {
+      "1": {
+        "name": "game_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "instances_directory",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "SetMinecraftRuntimeSettingsRequest": {
+      "1": {
+        "name": "game_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "instances_directory",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "settings",
+        "type": "MinecraftRuntimeSettings",
+        "repeated": false
+      }
+    },
+    "ListMinecraftVersionsRequest": {
+      "1": {
+        "name": "refresh",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "ListMinecraftVersionsReply": {
+      "1": {
+        "name": "versions",
+        "type": "MinecraftVersion",
+        "repeated": true
+      },
+      "2": {
+        "name": "checked_at",
+        "type": "uint64",
+        "repeated": false
+      },
+      "3": {
+        "name": "refresh_error",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "MinecraftVersion": {
+      "1": {
+        "name": "id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "kind",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "release_time",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "ListMinecraftLoaderVersionsRequest": {
+      "1": {
+        "name": "loader",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "minecraft_version",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "ListMinecraftLoaderVersionsReply": {
+      "1": {
+        "name": "available",
+        "type": "bool",
+        "repeated": false
+      },
+      "2": {
+        "name": "versions",
+        "type": "MinecraftLoaderVersion",
+        "repeated": true
+      }
+    },
+    "MinecraftLoaderVersion": {
+      "1": {
+        "name": "version",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "stable",
+        "type": "bool",
         "repeated": false
       }
     },
@@ -1805,6 +1997,42 @@
     "DeleteMinecraftInstance": {
       "input": "DeleteMinecraftInstanceRequest",
       "output": "DeleteMinecraftInstanceReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "CreateMinecraftInstance": {
+      "input": "CreateMinecraftInstanceRequest",
+      "output": "MinecraftInstance",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "UpdateMinecraftInstance": {
+      "input": "UpdateMinecraftInstanceRequest",
+      "output": "MinecraftInstance",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "GetMinecraftRuntimeSettings": {
+      "input": "GetMinecraftRuntimeSettingsRequest",
+      "output": "MinecraftRuntimeSettings",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "SetMinecraftRuntimeSettings": {
+      "input": "SetMinecraftRuntimeSettingsRequest",
+      "output": "MinecraftRuntimeSettings",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "ListMinecraftVersions": {
+      "input": "ListMinecraftVersionsRequest",
+      "output": "ListMinecraftVersionsReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "ListMinecraftLoaderVersions": {
+      "input": "ListMinecraftLoaderVersionsRequest",
+      "output": "ListMinecraftLoaderVersionsReply",
       "clientStream": false,
       "serverStream": false
     },

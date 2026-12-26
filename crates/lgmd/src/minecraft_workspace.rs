@@ -4,9 +4,12 @@ use crate::{minecraft::LaunchBackend, modrinth};
 use anyhow::{Context, Result, bail};
 use lgm_core::{
     baseline::{ObservedBaseline, hash_file},
+    game_id::GameId,
     integration::LaunchMode,
     minecraft::{self, Inventory, Jar, ModMetadata},
     minecraft_instance::{self, MinecraftInstance, Origin},
+    minecraft_native,
+    minecraft_runtime::{self, RuntimeSettings},
     minecraft_session::{self as runtime, FileProjection, Plan, RootProjection, Session},
     paths::AppPaths,
     prism,
@@ -23,12 +26,19 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 use uuid::Uuid;
 
 static WORKSPACE_LOCK: Mutex<()> = Mutex::new(());
+/// Serializes every change to workspaces and native instances. Never hold it
+/// during network work.
+pub(crate) fn lock() -> Result<MutexGuard<'static, ()>> {
+    WORKSPACE_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Workspace lock poisoned"))
+}
 
 pub fn delete_instance(
     paths: &AppPaths,
@@ -46,15 +56,19 @@ fn delete_instance_with(
     request: lgm_proto::daemon::DeleteMinecraftInstanceRequest,
     move_to_trash: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
-    let _lock = WORKSPACE_LOCK
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Workspace lock poisoned"))?;
-    // Every external launcher shares the same folder-name rules.
-    lgm_core::game_id::GameId::prism(&request.instance_id)?;
+    let _lock = lock()?;
+    // Every origin shares the same folder-name rules.
+    GameId::prism(&request.instance_id)?;
+    let game_id = (!request.game_id.is_empty())
+        .then(|| request.game_id.parse::<GameId>())
+        .transpose()?;
+    let native = game_id.as_ref().and_then(Origin::of) == Some(Origin::Native);
     if request.instance_id == ".tmp" {
         bail!("Launcher staging directories cannot be deleted as instances");
     }
-    let root = if request.instances_directory.is_empty() {
+    let root = if native {
+        minecraft_native::instances_directory(&paths.data_dir)
+    } else if request.instances_directory.is_empty() {
         prism::default_instances_directory()?
     } else {
         PathBuf::from(&request.instances_directory)
@@ -74,10 +88,17 @@ fn delete_instance_with(
             "Instance directory changed or is not a direct folder in this library; refresh the list"
         );
     }
-    let instance = minecraft_instance::discover_external(&root)?
+    let discovery = if native {
+        minecraft_native::discover(&root)?
+    } else {
+        minecraft_instance::discover_external(&root)?
+    };
+    let instance = discovery
         .instances
         .into_iter()
-        .find(|i| i.instance_directory == directory)
+        .find(|i| {
+            i.instance_directory == directory && game_id.as_ref().is_none_or(|id| *id == i.game_id)
+        })
         .context("Instance is no longer recognized; refresh the list")?;
     let game_directory = instance.game_directory.unwrap_or_else(|| directory.clone());
     // Retain LGMod's stored archives/loadout for restoration from Trash, but
@@ -137,7 +158,7 @@ struct Configuration {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Workspace {
+pub(crate) struct Workspace {
     mods: Vec<ManagedMod>,
     external: BTreeMap<String, bool>,
     configurations: Vec<Configuration>,
@@ -147,6 +168,10 @@ struct Workspace {
     frozen_inventory: Option<Inventory>,
     #[serde(default)]
     modrinth: BTreeMap<String, modrinth::Record>,
+    /// External instances only; native ones keep theirs in instance.json. Read
+    /// with [`runtime_settings`].
+    #[serde(default)]
+    pub(crate) runtime: RuntimeSettings,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -168,15 +193,15 @@ struct Snapshot {
     session: Option<Session>,
     can_launch: bool,
     modrinth_sources: BTreeMap<String, modrinth::Source>,
+    runtime_settings: RuntimeSettings,
+    system_memory_mb: Option<u64>,
 }
 
-fn save(
-    paths: &AppPaths,
+pub(crate) fn save(
     database: &Database,
     instance: &MinecraftInstance,
     workspace: &Workspace,
 ) -> Result<()> {
-    let _ = paths;
     database.save_minecraft_workspace(
         instance.game_id.as_str(),
         instance
@@ -186,7 +211,7 @@ fn save(
         &serde_json::to_string(workspace)?,
     )
 }
-fn load(database: &Database, instance: &MinecraftInstance) -> Result<Workspace> {
+pub(crate) fn load(database: &Database, instance: &MinecraftInstance) -> Result<Workspace> {
     if let Some((directory, json)) = database.minecraft_workspace(instance.game_id.as_str())? {
         if Path::new(&directory) != instance.instance_directory {
             bail!(
@@ -197,6 +222,22 @@ fn load(database: &Database, instance: &MinecraftInstance) -> Result<Workspace> 
     } else {
         Ok(Workspace::default())
     }
+}
+
+/// LGMod's own overrides, wherever this origin stores them. Read again for every
+/// launch: changing them never invalidates a prepared loadout.
+pub(crate) fn runtime_settings(
+    database: &Database,
+    instance: &MinecraftInstance,
+) -> Result<RuntimeSettings> {
+    if instance.origin() == Origin::Native {
+        return Ok(minecraft_native::read_manifest(
+            &instance.instance_directory,
+            &instance.instance_id,
+        )?
+        .runtime);
+    }
+    Ok(load(database, instance)?.runtime)
 }
 
 fn jar_targets(inventory: &Inventory, workspace: &Workspace) -> Vec<(String, PathBuf)> {
@@ -223,10 +264,8 @@ fn collect_identification(
     database: &Database,
     request: &MinecraftWorkspaceRequest,
 ) -> Result<Identification> {
-    let _lock = WORKSPACE_LOCK
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Workspace lock poisoned"))?;
-    let instance = instance(request)?;
+    let _lock = lock()?;
+    let instance = instance(paths, request)?;
     let workspace = load(database, &instance)?;
     ensure_idle(paths, &instance, &workspace)?;
     let inventory = inventory(paths, &instance, &workspace)?;
@@ -305,9 +344,7 @@ fn publish_identification(
     database: &Database,
     identification: Identification,
 ) -> Result<()> {
-    let _lock = WORKSPACE_LOCK
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Workspace lock poisoned"))?;
+    let _lock = lock()?;
     let mut workspace = load(database, &identification.instance)?;
     // A concurrent launch/edit may have happened while HTTP was in flight.
     // Never overwrite that workspace or inspect its live projection.
@@ -320,7 +357,7 @@ fn publish_identification(
             workspace.modrinth.insert(id, record);
         }
     }
-    save(paths, database, &identification.instance, &workspace)
+    save(database, &identification.instance, &workspace)
 }
 pub async fn identify(
     paths: Arc<AppPaths>,
@@ -379,8 +416,8 @@ async fn identify_with_api(
     inspect.action = "inspect".into();
     tokio::task::spawn_blocking(move || execute(&paths, &database, inspect)).await?
 }
-fn instance(request: &MinecraftWorkspaceRequest) -> Result<MinecraftInstance> {
-    crate::minecraft::resolve(&request.game_id, &request.instances_directory)
+fn instance(paths: &AppPaths, request: &MinecraftWorkspaceRequest) -> Result<MinecraftInstance> {
+    crate::minecraft::resolve(paths, &request.game_id, &request.instances_directory)
 }
 fn inventory(
     paths: &AppPaths,
@@ -417,7 +454,7 @@ fn inventory(
             issues,
         });
     }
-    let versions = fs::read(paths.data_dir.join("minecraft-version-catalog.json"))
+    let versions = fs::read(crate::minecraft_versions::catalog_file(paths))
         .ok()
         .filter(|b| b.len() <= 4 * 1024 * 1024)
         .and_then(|bytes| minecraft::version_catalog(&bytes).ok())
@@ -454,7 +491,7 @@ fn current_session(paths: &AppPaths, workspace: &Workspace) -> Result<Option<Ses
         .map(|id| read_session(paths, id))
         .transpose()
 }
-fn ensure_idle(
+pub(crate) fn ensure_idle(
     paths: &AppPaths,
     instance: &MinecraftInstance,
     workspace: &Workspace,
@@ -585,35 +622,6 @@ fn import(
     }
     result
 }
-fn refresh_versions(paths: &AppPaths) -> Result<()> {
-    let bytes = tokio::runtime::Handle::try_current()
-        .context("Version refresh requires the daemon runtime")?
-        .block_on(async {
-            let client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(15))
-                .build()?;
-            let mut response = client
-                .get("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")
-                .send()
-                .await?
-                .error_for_status()?;
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await? {
-                if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
-                    bail!("Mojang version catalog exceeds its size limit");
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            Ok::<_, anyhow::Error>(bytes)
-        })?;
-    minecraft::version_catalog(&bytes)?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-    lgm_core::session_report::write_atomic(
-        &paths.data_dir.join("minecraft-version-catalog.json"),
-        &value,
-    )
-}
 fn prepare(
     paths: &AppPaths,
     instance: &MinecraftInstance,
@@ -647,6 +655,9 @@ fn prepare(
         .as_ref()
         .context("Game directory is missing")?
         .canonicalize()?;
+    if instance.origin() == Origin::Native {
+        minecraft_native::ensure_payload_folders(&game)?;
+    }
     let mut roots = Vec::new();
     for kind in ["mods", "resourcepacks", "shaderpacks"] {
         let root = game.join(kind);
@@ -870,17 +881,14 @@ pub fn execute(
     database: &Database,
     request: MinecraftWorkspaceRequest,
 ) -> Result<String> {
-    let _lock = WORKSPACE_LOCK
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Workspace lock poisoned"))?;
-    let instance = instance(&request)?;
+    let _lock = lock()?;
+    let instance = instance(paths, &request)?;
     let mut workspace = load(database, &instance)?;
     if request.action != "inspect" && request.action != "recover" {
         ensure_idle(paths, &instance, &workspace)?;
     }
     match request.action.as_str() {
         "inspect" => {}
-        "refresh_versions" => refresh_versions(paths)?,
         "import" => import(paths, &instance, &mut workspace, &request)?,
         "enable" => {
             if let Some(m) = workspace.mods.iter_mut().find(|m| m.id == request.mod_id) {
@@ -1025,7 +1033,7 @@ pub fn execute(
         "launch" => {
             let (plan, state) = begin_session(paths, &instance, &mut workspace)?;
             // Persist intent before spawning, so daemon death cannot lose a launch.
-            save(paths, database, &instance, &workspace)?;
+            save(database, &instance, &workspace)?;
             let worker = crate::worker_executable()?;
             let log = fs::OpenOptions::new()
                 .create_new(true)
@@ -1117,7 +1125,7 @@ pub fn execute(
         _ => bail!("Unknown Minecraft workspace action"),
     }
     if request.action != "inspect" {
-        save(paths, database, &instance, &workspace)?;
+        save(database, &instance, &workspace)?;
     }
     let session = current_session(paths, &workspace)?;
     // Avoid reading a disconnected FUSE mount when the monitor has failed.
@@ -1166,14 +1174,16 @@ pub fn execute(
         session,
         can_launch: crate::minecraft::launch_backend(&instance).is_ok(),
         modrinth_sources,
+        runtime_settings: runtime_settings(database, &instance)?,
+        system_memory_mb: minecraft_runtime::system_memory_mb(),
     })?)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{Value, json};
-    fn setup() -> (tempfile::TempDir, AppPaths, Database, PathBuf) {
+    pub(crate) fn setup() -> (tempfile::TempDir, AppPaths, Database, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let paths = AppPaths {
@@ -1232,7 +1242,68 @@ mod tests {
             instances_directory: root.display().to_string(),
             instance_id: id.into(),
             instance_directory: root.join(id).display().to_string(),
+            game_id: String::new(),
         }
+    }
+
+    #[test]
+    fn native_deletion_uses_its_own_root_and_every_existing_guard() {
+        let (temp, paths, db, external) = setup();
+        let create = |name: &str| {
+            minecraft_native::create(
+                &minecraft_native::instances_directory(&paths.data_dir),
+                &minecraft_native::NewInstance {
+                    name: name.into(),
+                    minecraft_version: "1.21.1".into(),
+                    loader: None,
+                },
+                |_| Ok(true),
+            )
+            .unwrap()
+        };
+        let (doomed, kept) = (create("Doomed"), create("Kept"));
+        let request =
+            |instance: &MinecraftInstance| lgm_proto::daemon::DeleteMinecraftInstanceRequest {
+                instances_directory: external.display().to_string(),
+                instance_id: instance.instance_id.clone(),
+                instance_directory: instance.instance_directory.display().to_string(),
+                game_id: instance.game_id.to_string(),
+            };
+        let mut mismatched = request(&doomed);
+        mismatched.game_id = kept.game_id.to_string();
+        let mut stale = request(&doomed);
+        stale.instance_directory = kept.instance_directory.display().to_string();
+        let mut external_identity = deletion_request(&external, "other");
+        external_identity.game_id = "curseforge:other".into();
+        for invalid in [mismatched, stale, external_identity] {
+            assert!(
+                delete_instance_with(&paths, &db, invalid, |_| panic!(
+                    "invalid target reached Trash"
+                ))
+                .is_err()
+            );
+        }
+        let reservations =
+            lgmfs::reservation::ReservationStore::open(&paths.reservations_dir).unwrap();
+        let mods = doomed.game_directory.as_ref().unwrap().join("mods");
+        reservations.acquire("held", "token", &[mods]).unwrap();
+        assert!(
+            delete_instance_with(&paths, &db, request(&doomed), |_| panic!(
+                "reserved folder reached Trash"
+            ))
+            .is_err()
+        );
+        reservations.release("held", "token").unwrap();
+        let trashed = temp.path().join("trashed");
+        delete_instance_with(&paths, &db, request(&doomed), |directory| {
+            assert_eq!(directory, doomed.instance_directory);
+            fs::rename(directory, &trashed)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(trashed.join("instance.json").is_file());
+        assert!(kept.instance_directory.is_dir());
+        assert!(external.join("other").is_dir());
     }
 
     #[test]
@@ -1429,7 +1500,7 @@ mod tests {
     fn run(paths: &AppPaths, db: &Database, r: MinecraftWorkspaceRequest) -> Value {
         serde_json::from_str(&execute(paths, db, r).unwrap()).unwrap()
     }
-    fn write_jar(path: &Path, id: &str, dependencies: Value) {
+    pub(crate) fn write_jar(path: &Path, id: &str, dependencies: Value) {
         let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
         zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
             .unwrap();
@@ -1443,7 +1514,7 @@ mod tests {
         zip.finish().unwrap();
     }
 
-    fn write_curseforge(root: &Path, id: &str) -> PathBuf {
+    pub(crate) fn write_curseforge(root: &Path, id: &str) -> PathBuf {
         let directory = root.join(id);
         fs::create_dir_all(directory.join("mods")).unwrap();
         fs::write(directory.join("minecraftinstance.json"), br#"{"gameTypeID":432,"name":"Pack","gameVersion":"1.21.1","baseModLoader":{"name":"fabric-0.16.0-1.21.1","forgeVersion":"0.16.0"}}"#).unwrap();
@@ -1484,7 +1555,7 @@ mod tests {
         assert!(db.minecraft_workspace("prism:pack").unwrap().is_none());
         for (id, reason) in [
             ("prism:pack", "missing"),
-            ("minecraft:pack", "not available yet"),
+            ("minecraft:pack", "missing"),
             ("steam:1091500", "Minecraft instance identity"),
         ] {
             let mut foreign = on_pack("inspect");
@@ -1518,7 +1589,7 @@ mod tests {
     // A frozen loadout fixture uses no installed launcher and never spawns a
     // worker, mounts a directory or starts a game.
     fn prepared_fixture(paths: &AppPaths, instances: &Path) -> (MinecraftInstance, Workspace) {
-        let instance = instance(&request(instances, "inspect")).unwrap();
+        let instance = instance(paths, &request(instances, "inspect")).unwrap();
         let session_id = Uuid::new_v4().to_string();
         let session_dir = paths.sessions_dir.join(&session_id);
         fs::create_dir(&session_dir).unwrap();
@@ -1627,7 +1698,7 @@ mod tests {
         .unwrap();
         write_jar(&root.join("unknown.jar"), "unknown", json!({}));
         let (instance, workspace) = prepared_fixture(&paths, &instances);
-        save(&paths, &database, &instance, &workspace).unwrap();
+        save(&database, &instance, &workspace).unwrap();
         let before = serde_json::to_value(&workspace).unwrap();
         let file_hashes: BTreeMap<_, _> = fs::read_dir(&root)
             .unwrap()
@@ -1727,7 +1798,7 @@ mod tests {
         let old = workspace.modrinth.get_mut("external:renamed.jar").unwrap();
         old.source.checked_at = 1;
         old.source.attempted_at = 1;
-        save(&paths, &database, &instance, &workspace).unwrap();
+        save(&database, &instance, &workspace).unwrap();
         let (endpoint, server) = modrinth::tests::server(vec![(503, String::new(), "{}".into())]);
         let mut refresh = super::tests::request(&instances, "refresh_sources");
         refresh.mod_id = "external:renamed.jar".into();
@@ -1771,7 +1842,7 @@ mod tests {
         let jar = instances.join("1091500/minecraft/mods/original.jar");
         write_jar(&jar, "original", json!({}));
         let (instance, workspace) = prepared_fixture(&paths, &instances);
-        save(&paths, &database, &instance, &workspace).unwrap();
+        save(&database, &instance, &workspace).unwrap();
         let identification =
             collect_identification(&paths, &database, &request(&instances, "identify_sources"))
                 .unwrap();
@@ -1833,7 +1904,7 @@ mod tests {
         foreign.game_id = "prism:other".into();
         foreign.mod_id = id.into();
         assert!(collect_identification(&paths, &database, &foreign).is_err());
-        let instance = instance(&request(&instances, "inspect")).unwrap();
+        let instance = instance(&paths, &request(&instances, "inspect")).unwrap();
         let mut workspace = load(&database, &instance).unwrap();
         let session_id = Uuid::new_v4().to_string();
         let directory = paths.sessions_dir.join(&session_id);
@@ -1849,7 +1920,7 @@ mod tests {
         )
         .unwrap();
         workspace.sessions.push(session_id);
-        save(&paths, &database, &instance, &workspace).unwrap();
+        save(&database, &instance, &workspace).unwrap();
         assert!(
             collect_identification(&paths, &database, &request(&instances, "identify_sources"))
                 .is_err()
@@ -1865,7 +1936,7 @@ mod tests {
         let (instance, mut workspace) = prepared_fixture(&paths, &instances);
         let template = frozen_plan(&paths, workspace.prepared.as_ref().unwrap()).unwrap();
         let template_json = serde_json::to_value(&workspace.prepared).unwrap();
-        save(&paths, &database, &instance, &workspace).unwrap();
+        save(&database, &instance, &workspace).unwrap();
         let mut previous = template.clone();
         let mut database = database;
         for _ in 0..2 {
@@ -1886,7 +1957,7 @@ mod tests {
                 state.plan_sha256,
                 workspace.prepared.as_ref().unwrap().sha256
             );
-            save(&paths, &database, &instance, &workspace).unwrap();
+            save(&database, &instance, &workspace).unwrap();
             assert!(ensure_idle(&paths, &instance, &workspace).is_err());
             // Simulate a mounted view differing from the original. Inspect must
             // use frozen inventory and avoid revalidating the reusable baseline.
@@ -1938,7 +2009,7 @@ mod tests {
         write_jar(&jar, "original", json!({}));
         let original = fs::read(&jar).unwrap();
         let (instance, workspace) = prepared_fixture(&paths, &instances);
-        save(&paths, &database, &instance, &workspace).unwrap();
+        save(&database, &instance, &workspace).unwrap();
         let inspect = || run(&paths, &database, request(&instances, "inspect"))["prepared"].clone();
         let sessions = || fs::read_dir(&paths.sessions_dir).unwrap().count();
         assert_eq!(inspect(), true);
@@ -1991,7 +2062,7 @@ mod tests {
         assert!(prepared_plan(&paths, &instance, &workspace, &inventory).is_ok());
         workspace.prepared.as_mut().unwrap().reviewed_warnings = None;
         // Legacy records cannot extend an unscoped warning override forever.
-        save(&paths, &database, &instance, &workspace).unwrap();
+        save(&database, &instance, &workspace).unwrap();
         assert_eq!(
             run(&paths, &database, request(&instances, "inspect"))["prepared"],
             false
@@ -2138,7 +2209,7 @@ mod tests {
             "original",
             json!({}),
         );
-        let instance = instance(&request(&instances, "inspect")).unwrap();
+        let instance = instance(&paths, &request(&instances, "inspect")).unwrap();
         let session_id = Uuid::new_v4().to_string();
         let directory = paths.sessions_dir.join(&session_id);
         fs::create_dir(&directory).unwrap();
@@ -2155,7 +2226,7 @@ mod tests {
             sessions: vec![session_id],
             ..Default::default()
         };
-        save(&paths, &database, &instance, &workspace).unwrap();
+        save(&database, &instance, &workspace).unwrap();
         let before = database.minecraft_workspace("prism:1091500").unwrap();
         let mut toggle = request(&instances, "enable_all");
         toggle.enabled = false;
@@ -2192,8 +2263,10 @@ mod tests {
         );
         assert_eq!(fs::read(&jar).unwrap(), before);
         // A real native Prism installation is available on the development host.
-        if crate::minecraft::launch_backend(&instance(&request(&instances, "inspect")).unwrap())
-            .is_ok()
+        if crate::minecraft::launch_backend(
+            &instance(&paths, &request(&instances, "inspect")).unwrap(),
+        )
+        .is_ok()
         {
             let snapshot = run(&paths, &database, request(&instances, "prepare"));
             assert_eq!(snapshot["prepared"], true);

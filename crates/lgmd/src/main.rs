@@ -47,6 +47,9 @@ mod cleanup;
 mod database;
 mod identity;
 mod minecraft;
+mod minecraft_instances;
+mod minecraft_loaders;
+mod minecraft_versions;
 mod minecraft_workspace;
 mod mod_matching;
 mod modrinth;
@@ -55,6 +58,7 @@ mod nexus_updates;
 mod source_operation;
 
 use database::Database;
+use lgm_proto::daemon as proto;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -62,6 +66,10 @@ struct DaemonService {
     paths: Arc<AppPaths>,
     database: Arc<Database>,
     started_unix_seconds: u64,
+}
+
+fn precondition(error: anyhow::Error) -> Status {
+    Status::failed_precondition(format!("{error:#}"))
 }
 
 // tonic owns this by-value error contract at the RPC boundary.
@@ -118,7 +126,18 @@ impl Lgmd for DaemonService {
     ) -> Result<Response<lgm_proto::daemon::MinecraftWorkspaceReply>, Status> {
         let paths = self.paths.clone();
         let database = self.database.clone();
-        let request = request.into_inner();
+        let mut request = request.into_inner();
+        if request.action == "refresh_versions" {
+            // Network work stays outside the workspace lock.
+            let api = minecraft_versions::Api::new().map_err(precondition)?;
+            let catalog = minecraft_versions::catalog(&paths, &api, true)
+                .await
+                .map_err(precondition)?;
+            if let Some(error) = catalog.refresh_error {
+                return Err(Status::unavailable(error));
+            }
+            request.action = "inspect".into();
+        }
         let workspace_json = if matches!(
             request.action.as_str(),
             "identify_sources" | "refresh_sources"
@@ -219,12 +238,16 @@ impl Lgmd for DaemonService {
         request: Request<lgm_proto::daemon::ListMinecraftInstancesRequest>,
     ) -> Result<Response<lgm_proto::daemon::ListMinecraftInstancesReply>, Status> {
         let directory = request.into_inner().instances_directory;
-        let discovered = tokio::task::spawn_blocking(move || minecraft::list(&directory))
-            .await
-            .map_err(|error| Status::internal(format!("Minecraft discovery task failed: {error}")))?
-            .map_err(|error| {
-                Status::invalid_argument(format!("Minecraft discovery failed: {error:#}"))
-            })?;
+        let (paths, database) = (self.paths.clone(), self.database.clone());
+        let discovered =
+            tokio::task::spawn_blocking(move || minecraft::list(&paths, &database, &directory))
+                .await
+                .map_err(|error| {
+                    Status::internal(format!("Minecraft discovery task failed: {error}"))
+                })?
+                .map_err(|error| {
+                    Status::invalid_argument(format!("Minecraft discovery failed: {error:#}"))
+                })?;
         Ok(Response::new(discovered))
     }
 
@@ -243,6 +266,87 @@ impl Lgmd for DaemonService {
         Ok(Response::new(
             lgm_proto::daemon::DeleteMinecraftInstanceReply {},
         ))
+    }
+
+    async fn create_minecraft_instance(
+        &self,
+        request: Request<proto::CreateMinecraftInstanceRequest>,
+    ) -> Result<Response<proto::MinecraftInstance>, Status> {
+        let api = minecraft_versions::Api::new().map_err(precondition)?;
+        minecraft_instances::create(
+            self.paths.clone(),
+            self.database.clone(),
+            request.into_inner(),
+            &api,
+        )
+        .await
+        .map(Response::new)
+        .map_err(precondition)
+    }
+
+    async fn update_minecraft_instance(
+        &self,
+        request: Request<proto::UpdateMinecraftInstanceRequest>,
+    ) -> Result<Response<proto::MinecraftInstance>, Status> {
+        let api = minecraft_versions::Api::new().map_err(precondition)?;
+        minecraft_instances::update(
+            self.paths.clone(),
+            self.database.clone(),
+            request.into_inner(),
+            &api,
+        )
+        .await
+        .map(Response::new)
+        .map_err(precondition)
+    }
+
+    async fn get_minecraft_runtime_settings(
+        &self,
+        request: Request<proto::GetMinecraftRuntimeSettingsRequest>,
+    ) -> Result<Response<proto::MinecraftRuntimeSettings>, Status> {
+        let (paths, database) = (self.paths.clone(), self.database.clone());
+        tokio::task::spawn_blocking(move || {
+            minecraft_instances::runtime_settings(&paths, &database, request.get_ref())
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+        .map(Response::new)
+        .map_err(precondition)
+    }
+
+    async fn set_minecraft_runtime_settings(
+        &self,
+        request: Request<proto::SetMinecraftRuntimeSettingsRequest>,
+    ) -> Result<Response<proto::MinecraftRuntimeSettings>, Status> {
+        let (paths, database) = (self.paths.clone(), self.database.clone());
+        tokio::task::spawn_blocking(move || {
+            minecraft_instances::set_runtime_settings(&paths, &database, request.into_inner())
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+        .map(Response::new)
+        .map_err(precondition)
+    }
+
+    async fn list_minecraft_versions(
+        &self,
+        request: Request<proto::ListMinecraftVersionsRequest>,
+    ) -> Result<Response<proto::ListMinecraftVersionsReply>, Status> {
+        let api = minecraft_versions::Api::new().map_err(precondition)?;
+        minecraft_instances::list_versions(&self.paths, &api, request.into_inner().refresh)
+            .await
+            .map(Response::new)
+            .map_err(precondition)
+    }
+
+    async fn list_minecraft_loader_versions(
+        &self,
+        request: Request<proto::ListMinecraftLoaderVersionsRequest>,
+    ) -> Result<Response<proto::ListMinecraftLoaderVersionsReply>, Status> {
+        minecraft_instances::list_loader_versions(&self.paths, request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(precondition)
     }
 
     async fn list_game_sessions(

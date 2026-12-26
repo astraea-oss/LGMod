@@ -3,7 +3,8 @@ syntax = "proto3";
 package lgmod.daemon.v1;
 
 // API 21 adds origin-aware Minecraft instance discovery and lets workspaces
-// belong to native, Prism and CurseForge instances.
+// belong to native, Prism and CurseForge instances. It also creates and edits
+// native instances and stores runtime settings for instances of every origin.
 // API 20 adds validated Minecraft instance deletion to the system Trash.
 // API 19 adds mod versions: importing an archive as a newer version of an
 // installed mod, switching/deleting versions, merging separately imported
@@ -20,6 +21,12 @@ service Lgmd {
   rpc ListPrismInstances(ListPrismInstancesRequest) returns (ListPrismInstancesReply);
   rpc ListMinecraftInstances(ListMinecraftInstancesRequest) returns (ListMinecraftInstancesReply);
   rpc DeleteMinecraftInstance(DeleteMinecraftInstanceRequest) returns (DeleteMinecraftInstanceReply);
+  rpc CreateMinecraftInstance(CreateMinecraftInstanceRequest) returns (MinecraftInstance);
+  rpc UpdateMinecraftInstance(UpdateMinecraftInstanceRequest) returns (MinecraftInstance);
+  rpc GetMinecraftRuntimeSettings(GetMinecraftRuntimeSettingsRequest) returns (MinecraftRuntimeSettings);
+  rpc SetMinecraftRuntimeSettings(SetMinecraftRuntimeSettingsRequest) returns (MinecraftRuntimeSettings);
+  rpc ListMinecraftVersions(ListMinecraftVersionsRequest) returns (ListMinecraftVersionsReply);
+  rpc ListMinecraftLoaderVersions(ListMinecraftLoaderVersionsRequest) returns (ListMinecraftLoaderVersionsReply);
   rpc MinecraftWorkspace(MinecraftWorkspaceRequest) returns (MinecraftWorkspaceReply);
   rpc ListGameSessions(SessionRequest) returns (GameSessionsReply);
   rpc PreviewArchive(PreviewArchiveRequest) returns (ArchivePreviewReply);
@@ -141,6 +148,8 @@ message DeleteMinecraftInstanceRequest {
   string instances_directory = 1;
   string instance_id = 2;
   string instance_directory = 3;
+  // Required for native instances, which live outside instances_directory.
+  string game_id = 4;
 }
 message DeleteMinecraftInstanceReply {}
 message ListPrismInstancesReply {
@@ -167,7 +176,8 @@ message PrismInstance {
 message PrismDiscoveryIssue { string instance_id = 1; string detail = 2; }
 
 // Minecraft instances of every origin. An empty directory selects the default
-// Prism instances folder for external discovery.
+// Prism instances folder for external discovery. Native instances are always
+// included.
 message ListMinecraftInstancesRequest { string instances_directory = 1; }
 message ListMinecraftInstancesReply {
   string instances_directory = 1;
@@ -186,6 +196,7 @@ message MinecraftInstance {
   string minecraft_version = 8;
   string loader = 9;
   string loader_version = 10;
+  // LGMod's own override when set, otherwise the one recorded by the launcher.
   string java_override = 11;
   repeated string warnings = 12;
   // Whether these actions can run now; capabilities state what the origin supports.
@@ -201,6 +212,63 @@ message MinecraftCapabilities {
   bool can_adopt = 4;
 }
 message MinecraftDiscoveryIssue { string instance_id = 1; string detail = 2; }
+
+// loader is vanilla, fabric, quilt, forge or neoforge; empty means vanilla.
+message CreateMinecraftInstanceRequest {
+  string name = 1;
+  string minecraft_version = 2;
+  string loader = 3;
+  string loader_version = 4;
+}
+// Native instances only. Empty fields keep their current value; "vanilla"
+// removes the loader.
+message UpdateMinecraftInstanceRequest {
+  string game_id = 1;
+  string name = 2;
+  string minecraft_version = 3;
+  string loader = 4;
+  string loader_version = 5;
+}
+// Empty or zero fields are chosen automatically. The window needs both sizes.
+message MinecraftRuntimeSettings {
+  string java_path = 1;
+  uint32 min_memory_mb = 2;
+  uint32 max_memory_mb = 3;
+  // One entry per process argument.
+  repeated string jvm_arguments = 4;
+  uint32 window_width = 5;
+  uint32 window_height = 6;
+}
+message GetMinecraftRuntimeSettingsRequest { string game_id = 1; string instances_directory = 2; }
+// Replaces every setting. External launcher files are never changed.
+message SetMinecraftRuntimeSettingsRequest {
+  string game_id = 1;
+  string instances_directory = 2;
+  MinecraftRuntimeSettings settings = 3;
+}
+// Mojang's version list, cached by the daemon. refresh ignores the cache's age.
+message ListMinecraftVersionsRequest { bool refresh = 1; }
+message ListMinecraftVersionsReply {
+  // Newest first.
+  repeated MinecraftVersion versions = 1;
+  uint64 checked_at = 2;
+  // Why an older cached list is shown, when Mojang could not be reached.
+  string refresh_error = 3;
+}
+message MinecraftVersion {
+  string id = 1;
+  // release, snapshot, old_beta or old_alpha.
+  string kind = 2;
+  string release_time = 3;
+}
+message ListMinecraftLoaderVersionsRequest { string loader = 1; string minecraft_version = 2; }
+message ListMinecraftLoaderVersionsReply {
+  // False when LGMod has no live list for this loader; enter the version by hand.
+  bool available = 1;
+  // Newest first.
+  repeated MinecraftLoaderVersion versions = 2;
+}
+message MinecraftLoaderVersion { string version = 1; bool stable = 2; }
 
 message Game {
   // Canonical namespaced GameId. The historic field name is retained.
