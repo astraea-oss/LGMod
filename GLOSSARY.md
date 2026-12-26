@@ -1,6 +1,6 @@
 # LGMod
 
-LGMod manages Linux game mods, staged game sessions, and Minecraft Prism instances behind a local daemon and desktop app.
+LGMod manages Linux game mods, staged game sessions, and Minecraft instances behind a local daemon and desktop app.
 
 ## Language
 
@@ -25,9 +25,21 @@ The structured summary of problems, alerts, policy version alignment, and seen-s
 _Avoid_: Session log view, diagnostics drawer state
 
 **Minecraft Workspace**:
-The managed mod, configuration, dependency, and launch state for a single Prism Launcher **Minecraft Instance**.
+The managed mod, configuration, dependency, and launch state for a single **Minecraft Instance**, whichever origin it has.
 _Avoid_: Prism view, instance panel
 
 **Minecraft Instance**:
-An individual Prism Launcher installation discovered by LGMod, either managed or external.
+An individual Minecraft installation with its own version, loader and game directory, identified by a canonical game ID whose namespace states its **Origin**.
 _Avoid_: Profile, pack
+
+**Origin**:
+Who owns a **Minecraft Instance**'s files and metadata: native (`minecraft:`), Prism (`prism:`) or CurseForge (`curseforge:`). It determines what LGMod may do with the instance.
+_Avoid_: Source (that is where a mod came from), platform
+
+**Native Instance**:
+A **Minecraft Instance** created and stored by LGMod, which may edit its metadata.
+_Avoid_: Managed instance, native Prism instance
+
+**External Instance**:
+A **Minecraft Instance** owned by Prism or CurseForge. LGMod uses it in place and never changes its launcher metadata.
+_Avoid_: Unmanaged instance, external profile

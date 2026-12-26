@@ -23,17 +23,18 @@ selection dropdown or a separate right-aligned Play in Prism toolbar.
 
 ## First slice: read-only discovery (implemented)
 
-- Core `GameId` uses explicit `steam:<appid>` / `prism:<instance folder>` strings.
+- Core `GameId` uses explicit `steam:<appid>`, `minecraft:<id>`,
+  `prism:<instance folder>` and `curseforge:<instance folder>` strings.
   Legacy numeric Steam IDs require an explicit conversion. The registry/API
   migration is now implemented separately below.
-- `lgm prism-instances` reads native Prism's instance directory, with an optional
+- `lgm prism-instances` reads the Prism and CurseForge instances in one folder, with an optional
   `--instances-dir /absolute/path` override. It runs before daemon startup, does
   not create LGMod state, and does not register games or change the Steam library.
 - Reads `instance.cfg` and `mmc-pack.json` for native Prism instances, and bounded
-  `minecraftinstance.json` metadata for external CurseForge-format profiles in the
-  same root. External profiles retain their real names, versions, loaders and
-  actual directories; they receive no fabricated Prism identity or launch path.
-  They are visible in the Minecraft library with read-only details. No
+  `minecraftinstance.json` metadata for CurseForge instances in the same root.
+  CurseForge instances retain their real names, versions, loaders and directories
+  under their own `curseforge:<folder>` identity, never a Prism identity or launch
+  path. No
   account/token file, jar, world, Java executable, launcher command or game is
   opened/executed by discovery. No network request or game integrity scan occurs.
 - Reports the folder identity separately from display name/optional UUID,
@@ -63,7 +64,8 @@ target/debug/lgm prism-instances --instances-dir /absolute/PrismLauncher/instanc
 ```
 
 This CLI is a standalone discovery probe; desktop discovery is described below.
-Instance management uses the separate `lgm minecraft <folder-id>` command below.
+Instance management uses the separate `lgm minecraft <instance-id>` command below.
+A bare folder name means a Prism instance.
 Existing mod configurations still snapshot only the current registry, not Java,
 graphics settings or launcher-owned instance metadata.
 
@@ -71,8 +73,8 @@ graphics settings or launcher-owned instance metadata.
 
 - The desktop uses one alphabetically sorted game library, without Modded or
   Available groups. Minecraft appears once only after discovery returns a readable
-  native Prism instance or recognized external Minecraft profile. Its hub shares that discovery result with the sidebar,
-  through the daemon's `ListPrismInstances` RPC and desktop bridge (API 17).
+  Prism or CurseForge instance. Its hub shares that discovery result with the sidebar,
+  through the daemon's `ListMinecraftInstances` RPC and desktop bridge (API 21).
 - Minecraft's grass-block icon and title-screen landscape are original game
   assets bundled locally, with provenance in `src/assets/minecraft/README.md`.
 - Search/Ctrl+F, sortable optional columns, loader filtering/grouping, pinning,
@@ -165,11 +167,26 @@ a numeric-named Prism instance. Unsupported instance controls stayed disabled;
 the completed interaction run recorded no browser errors. Temporary fixtures
 were removed afterwards.
 
+## Instance origins (implemented)
+
+- One `MinecraftInstance` describes native, Prism and CurseForge instances. Its
+  origin is derived from its identity, so existing `prism:` workspaces and frozen
+  session plans load unchanged. Each origin states whether LGMod can edit
+  metadata, launch directly, launch through Prism, or adopt the instance.
+- CurseForge instances have a full workspace: mods can be inspected, imported,
+  toggled and saved in configurations. They cannot be prepared or launched yet,
+  because only the Prism backend exists. `minecraftinstance.json` is never written.
+- `minecraft:<id>` identities are reserved for native instances. Storage for them
+  and direct launch are not implemented yet.
+- Schema 20 widens `minecraft_workspaces` to all three namespaces and copies
+  existing records unchanged. API 21 adds `ListMinecraftInstances`;
+  `ListPrismInstances` still returns Prism instances only.
+
 ## Mod inventory and management (implemented)
 
 - API/schema 17 adds a dedicated `MinecraftWorkspace` RPC and a SQLite
   `minecraft_workspaces` table. Existing Steam tables and their ownership stay
-  unchanged. Each document belongs to one canonical Prism identity and instance
+  unchanged. Each document belongs to one canonical Minecraft identity and instance
   directory; another data root cannot silently reuse that folder ID's loadout.
 - Mods and Dependencies read Fabric, Quilt, Forge and NeoForge descriptors,
   Forge manifest version substitutions and declared bundled jars. Inspection is
