@@ -12,6 +12,8 @@ use lgm_core::{archive::ExtractedArchive, steam::GameInstallation};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+#[path = "accounts/records.rs"]
+mod accounts;
 #[path = "configurations.rs"]
 mod configurations;
 #[cfg(test)]
@@ -19,6 +21,7 @@ mod configurations;
 mod identity_tests;
 #[path = "versions.rs"]
 mod versions;
+pub use accounts::{AccountRecord, Storage};
 pub use configurations::StoredConfiguration;
 pub use versions::StoredVersion;
 
@@ -54,6 +57,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (18, include_str!("../migrations/0018_nexus_updates.sql")),
     (19, include_str!("../migrations/0019_mod_versions.sql")),
     (20, include_str!("../migrations/0020_minecraft_origins.sql")),
+    (
+        23,
+        include_str!("../migrations/0023_minecraft_accounts.sql"),
+    ),
 ];
 
 #[derive(Clone, Debug)]
@@ -1828,7 +1835,7 @@ mod tests {
             }
         }
         // Existing version-12 installations have no explicit override column.
-        db.lock().unwrap().execute_batch("DELETE FROM import_sources WHERE version_id IN ('v-legacy','v-late'); DROP TRIGGER mod_versions_first_active; DROP INDEX mod_versions_mod_idx; ALTER TABLE mods DROP COLUMN active_version_id; ALTER TABLE mods DROP COLUMN display_name_override; DROP TABLE mod_configurations; DROP TABLE minecraft_workspaces; DROP TABLE nexus_updates; DELETE FROM schema_migrations WHERE version>=13;").unwrap();
+        db.lock().unwrap().execute_batch("DELETE FROM import_sources WHERE version_id IN ('v-legacy','v-late'); DROP TRIGGER mod_versions_first_active; DROP INDEX mod_versions_mod_idx; ALTER TABLE mods DROP COLUMN active_version_id; ALTER TABLE mods DROP COLUMN display_name_override; DROP TABLE mod_configurations; DROP TABLE minecraft_workspaces; DROP TABLE nexus_updates; DROP TABLE minecraft_accounts; DROP TABLE minecraft_auth_settings; DELETE FROM schema_migrations WHERE version>=13;").unwrap();
         drop(db);
         let db = Database::open(&path).unwrap();
         let names: Vec<_> = db

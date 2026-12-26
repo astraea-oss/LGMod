@@ -1170,7 +1170,7 @@ pub fn execute(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{Value, json};
     fn setup() -> (tempfile::TempDir, AppPaths, Database, PathBuf) {
@@ -1551,6 +1551,22 @@ mod tests {
             ),
         });
         (instance, workspace)
+    }
+
+    /// Freezes and starts a session below `root`; returns its directory.
+    pub fn started_session(paths: &AppPaths, root: &Path) -> PathBuf {
+        let instances = root.join("instances");
+        let folder = instances.join("1091500");
+        fs::create_dir_all(folder.join("minecraft/mods")).unwrap();
+        fs::write(folder.join("instance.cfg"), b"[General]\nname=Fixture\n").unwrap();
+        fs::write(
+            folder.join("mmc-pack.json"),
+            br#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.21.1"}]}"#,
+        )
+        .unwrap();
+        let (instance, mut workspace) = prepared_fixture(paths, &instances);
+        let (plan, _) = begin_session(paths, &instance, &mut workspace).unwrap();
+        plan.session_dir
     }
 
     #[test]

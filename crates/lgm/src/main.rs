@@ -21,6 +21,8 @@ use lgm_proto::{
     },
 };
 
+mod account;
+
 #[derive(Parser)]
 #[command(name = "lgm", about = "LGMod command-line client")]
 struct Arguments {
@@ -62,6 +64,11 @@ enum Command {
         /// Explicitly allow reviewed version warnings (or acknowledge a closed game for recovery).
         #[arg(long)]
         override_warnings: bool,
+    },
+    /// Manage the Microsoft accounts Minecraft starts with.
+    Account {
+        #[command(subcommand)]
+        command: account::AccountCommand,
     },
     /// Check whether the REDmod DLC tool is installed; never run deployment.
     RedmodStatus,
@@ -258,6 +265,7 @@ async fn main() -> Result<()> {
                 .into_inner();
             println!("{}", result.workspace_json);
         }
+        Command::Account { command } => account::run(&mut client, command).await?,
         Command::PrismInstances { .. } => unreachable!("handled before daemon connection"),
         Command::Ping => {
             let reply = client

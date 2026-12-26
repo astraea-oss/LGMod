@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use fs2::FileExt;
 use lgm_core::paths::AppPaths;
 use lgm_core::{
+    credentials::Redactor,
     game_id::GameId,
     integration::{Capability, GameIntegration, Integration, LaunchMode},
 };
@@ -43,9 +44,11 @@ use tokio_stream::Stream;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status, transport::Server};
 
+mod accounts;
 mod cleanup;
 mod database;
 mod identity;
+mod logging;
 mod minecraft;
 mod minecraft_workspace;
 mod mod_matching;
@@ -54,6 +57,7 @@ mod nexus;
 mod nexus_updates;
 mod source_operation;
 
+use accounts::Accounts;
 use database::Database;
 use uuid::Uuid;
 
@@ -61,7 +65,30 @@ use uuid::Uuid;
 struct DaemonService {
     paths: Arc<AppPaths>,
     database: Arc<Database>,
+    accounts: Arc<Accounts>,
     started_unix_seconds: u64,
+}
+
+impl DaemonService {
+    fn new(paths: Arc<AppPaths>, database: Arc<Database>, accounts: Accounts) -> Self {
+        Self {
+            paths,
+            database,
+            accounts: Arc::new(accounts),
+            started_unix_seconds: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        }
+    }
+
+    #[cfg(test)]
+    fn fixture(paths: AppPaths, database: Database) -> Self {
+        let database = Arc::new(database);
+        let accounts =
+            Accounts::new(database.clone(), &paths.data_dir, Redactor::default()).unwrap();
+        Self::new(Arc::new(paths), database, accounts)
+    }
 }
 
 // tonic owns this by-value error contract at the RPC boundary.
@@ -242,6 +269,82 @@ impl Lgmd for DaemonService {
         .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
         Ok(Response::new(
             lgm_proto::daemon::DeleteMinecraftInstanceReply {},
+        ))
+    }
+
+    async fn list_minecraft_accounts(
+        &self,
+        _request: Request<lgm_proto::daemon::ListMinecraftAccountsRequest>,
+    ) -> Result<Response<lgm_proto::daemon::MinecraftAccounts>, Status> {
+        Ok(Response::new(self.accounts.list()?))
+    }
+
+    async fn set_minecraft_client_id(
+        &self,
+        request: Request<lgm_proto::daemon::SetMinecraftClientIdRequest>,
+    ) -> Result<Response<lgm_proto::daemon::MinecraftAccounts>, Status> {
+        Ok(Response::new(
+            self.accounts
+                .set_client_id(&request.into_inner().client_id)?,
+        ))
+    }
+
+    async fn start_minecraft_sign_in(
+        &self,
+        request: Request<lgm_proto::daemon::StartMinecraftSignInRequest>,
+    ) -> Result<Response<lgm_proto::daemon::MinecraftSignIn>, Status> {
+        Ok(Response::new(
+            self.accounts
+                .start_sign_in(request.into_inner().allow_file_storage)
+                .await?,
+        ))
+    }
+
+    async fn get_minecraft_sign_in(
+        &self,
+        request: Request<lgm_proto::daemon::MinecraftSignInRequest>,
+    ) -> Result<Response<lgm_proto::daemon::MinecraftSignIn>, Status> {
+        Ok(Response::new(
+            self.accounts.sign_in(&request.into_inner().sign_in_id)?,
+        ))
+    }
+
+    async fn cancel_minecraft_sign_in(
+        &self,
+        request: Request<lgm_proto::daemon::MinecraftSignInRequest>,
+    ) -> Result<Response<lgm_proto::daemon::MinecraftSignIn>, Status> {
+        Ok(Response::new(
+            self.accounts
+                .cancel_sign_in(&request.into_inner().sign_in_id)?,
+        ))
+    }
+
+    async fn set_active_minecraft_account(
+        &self,
+        request: Request<lgm_proto::daemon::MinecraftAccountRequest>,
+    ) -> Result<Response<lgm_proto::daemon::MinecraftAccounts>, Status> {
+        Ok(Response::new(
+            self.accounts.set_active(&request.into_inner().account_id)?,
+        ))
+    }
+
+    async fn remove_minecraft_account(
+        &self,
+        request: Request<lgm_proto::daemon::MinecraftAccountRequest>,
+    ) -> Result<Response<lgm_proto::daemon::MinecraftAccounts>, Status> {
+        Ok(Response::new(
+            self.accounts
+                .remove(&request.into_inner().account_id)
+                .await?,
+        ))
+    }
+
+    async fn check_minecraft_account(
+        &self,
+        request: Request<lgm_proto::daemon::CheckMinecraftAccountRequest>,
+    ) -> Result<Response<lgm_proto::daemon::MinecraftAccountCheck>, Status> {
+        Ok(Response::new(
+            self.accounts.check(request.into_inner()).await?,
         ))
     }
 
@@ -3283,7 +3386,12 @@ fn recover_absent_projection(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let redactor = Redactor::default();
     tracing_subscriber::fmt()
+        .with_writer(logging::RedactingWriter::new(
+            redactor.clone(),
+            std::io::stdout,
+        ))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "lgmd=info".into()),
@@ -3309,11 +3417,8 @@ async fn main() -> Result<()> {
     let listener = UnixListener::bind(&paths.socket)
         .with_context(|| format!("bind {}", paths.socket.display()))?;
     fs::set_permissions(&paths.socket, fs::Permissions::from_mode(0o600))?;
-    let service = DaemonService {
-        paths: paths.clone(),
-        database: database.clone(),
-        started_unix_seconds: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-    };
+    let accounts = Accounts::new(database.clone(), &paths.data_dir, redactor)?;
+    let service = DaemonService::new(paths.clone(), database.clone(), accounts);
     let monitoring_paths = paths.clone();
     tokio::spawn(async move {
         loop {
@@ -3566,11 +3671,7 @@ mod tests {
         let games_before = database.list_games().unwrap().len();
         let mods_before = database.list_mods("steam:1091500").unwrap().len();
         let original = fs::read(game.join("original.bin")).unwrap();
-        let service = DaemonService {
-            paths: Arc::new(paths),
-            database: Arc::new(database),
-            started_unix_seconds: 0,
-        };
+        let service = DaemonService::fixture(paths, database);
         let reply = service
             .list_prism_instances(Request::new(lgm_proto::daemon::ListPrismInstancesRequest {
                 instances_directory: root.display().to_string(),
@@ -4183,11 +4284,7 @@ mod tests {
         database
             .request_launch("empty-loadout", "fixture-launch-token")
             .unwrap();
-        let service = DaemonService {
-            paths: Arc::new(paths),
-            database: Arc::new(database),
-            started_unix_seconds: 0,
-        };
+        let service = DaemonService::fixture(paths, database);
         let ticket = service
             .claim_launch(Request::new(ClaimLaunchRequest {
                 game_app_id: "steam:1091500".into(),
@@ -4238,11 +4335,7 @@ mod tests {
         zip.write_all(b"mapped payload").unwrap();
         zip.finish().unwrap();
         let preview = lgm_core::archive::preview_archive(&archive).unwrap();
-        let service = DaemonService {
-            paths: Arc::new(paths),
-            database: Arc::new(database),
-            started_unix_seconds: 0,
-        };
+        let service = DaemonService::fixture(paths, database);
         let imported = service
             .import_archive(Request::new(ImportArchiveRequest {
                 path: archive.display().to_string(),
@@ -4368,11 +4461,7 @@ mod tests {
                 .join(format!("{}.zip", imported.archive_hash)),
         )
         .unwrap();
-        let service = DaemonService {
-            paths: Arc::new(paths),
-            database: Arc::new(database),
-            started_unix_seconds: 0,
-        };
+        let service = DaemonService::fixture(paths, database);
         let operation = service
             .start_import(Request::new(ImportArchiveRequest {
                 path: archive.display().to_string(),
@@ -4431,11 +4520,7 @@ mod tests {
         };
         let first = write_archive("Suit-500-1-0-1600000000.zip", b"version one");
         let second = write_archive("Suit-500-2-0-1700000000.zip", b"version two");
-        let service = DaemonService {
-            paths: Arc::new(paths),
-            database: Arc::new(database),
-            started_unix_seconds: 0,
-        };
+        let service = DaemonService::fixture(paths, database);
         let import = |archive: &Path, update: &str| {
             let preview = lgm_core::archive::preview_archive(archive).unwrap();
             service.import_archive(Request::new(ImportArchiveRequest {

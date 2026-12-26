@@ -59,6 +59,155 @@
         "repeated": false
       }
     },
+    "ListMinecraftAccountsRequest": {},
+    "MinecraftAccount": {
+      "1": {
+        "name": "id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "profile_id",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "username",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "active",
+        "type": "bool",
+        "repeated": false
+      },
+      "5": {
+        "name": "ownership_verified_at",
+        "type": "uint64",
+        "repeated": false
+      },
+      "6": {
+        "name": "storage",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "MinecraftAccounts": {
+      "1": {
+        "name": "accounts",
+        "type": "MinecraftAccount",
+        "repeated": true
+      },
+      "2": {
+        "name": "client_id",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "client_id_source",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "client_id_problem",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "SetMinecraftClientIdRequest": {
+      "1": {
+        "name": "client_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "StartMinecraftSignInRequest": {
+      "1": {
+        "name": "allow_file_storage",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "MinecraftSignInRequest": {
+      "1": {
+        "name": "sign_in_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "MinecraftSignIn": {
+      "1": {
+        "name": "id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "state",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "user_code",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "verification_uri",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "expires_at",
+        "type": "uint64",
+        "repeated": false
+      },
+      "6": {
+        "name": "detail",
+        "type": "string",
+        "repeated": false
+      },
+      "7": {
+        "name": "account_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "MinecraftAccountRequest": {
+      "1": {
+        "name": "account_id",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "CheckMinecraftAccountRequest": {
+      "1": {
+        "name": "account_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "offline",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "MinecraftAccountCheck": {
+      "1": {
+        "name": "username",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "profile_id",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "offline",
+        "type": "bool",
+        "repeated": false
+      }
+    },
     "ResetSettingsRequest": {
       "1": {
         "name": "game_app_id",
@@ -2051,6 +2200,54 @@
     "FindDuplicateMods": {
       "input": "ListModsRequest",
       "output": "DuplicateMods",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "ListMinecraftAccounts": {
+      "input": "ListMinecraftAccountsRequest",
+      "output": "MinecraftAccounts",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "SetMinecraftClientId": {
+      "input": "SetMinecraftClientIdRequest",
+      "output": "MinecraftAccounts",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "StartMinecraftSignIn": {
+      "input": "StartMinecraftSignInRequest",
+      "output": "MinecraftSignIn",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "GetMinecraftSignIn": {
+      "input": "MinecraftSignInRequest",
+      "output": "MinecraftSignIn",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "CancelMinecraftSignIn": {
+      "input": "MinecraftSignInRequest",
+      "output": "MinecraftSignIn",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "SetActiveMinecraftAccount": {
+      "input": "MinecraftAccountRequest",
+      "output": "MinecraftAccounts",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "RemoveMinecraftAccount": {
+      "input": "MinecraftAccountRequest",
+      "output": "MinecraftAccounts",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "CheckMinecraftAccount": {
+      "input": "CheckMinecraftAccountRequest",
+      "output": "MinecraftAccountCheck",
       "clientStream": false,
       "serverStream": false
     }
