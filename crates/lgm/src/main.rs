@@ -21,6 +21,8 @@ use lgm_proto::{
     },
 };
 
+mod instances;
+
 #[derive(Parser)]
 #[command(name = "lgm", about = "LGMod command-line client")]
 struct Arguments {
@@ -41,9 +43,14 @@ enum Command {
         #[arg(long)]
         instances_dir: Option<PathBuf>,
     },
+    /// Create, configure or delete Minecraft instances.
+    Instances {
+        #[command(subcommand)]
+        command: instances::InstanceCommand,
+    },
     /// Inspect/manage one Minecraft instance; prints the shared workspace JSON.
     Minecraft {
-        /// Instance ID such as prism:<folder> or curseforge:<folder>. A bare folder name means Prism.
+        /// Instance ID such as minecraft:<id>, prism:<folder> or curseforge:<folder>. A bare folder name means Prism.
         instance: String,
         #[arg(default_value="inspect",value_parser=["inspect","identify_sources","refresh_sources","refresh_versions","import","enable","enable_all","remove","save_configuration","apply_configuration","delete_configuration","prepare","launch","recover"])]
         action: String,
@@ -228,6 +235,7 @@ async fn main() -> Result<()> {
         );
     }
     match arguments.command {
+        Command::Instances { command } => instances::run(&mut client, command).await?,
         Command::Minecraft {
             instance,
             action,

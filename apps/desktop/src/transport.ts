@@ -251,6 +251,19 @@ export type MinecraftInstance = {
   lastPlayed?: number;
 };
 
+// Null and empty values are chosen automatically.
+export type MinecraftRuntimeSettings = {
+  javaPath: string | null;
+  minMemoryMb: number | null;
+  maxMemoryMb: number | null;
+  jvmArguments: string[];
+  window: { width: number; height: number } | null;
+};
+
+export type MinecraftVersion = { id: string; kind: string };
+export type MinecraftLoaderVersion = { version: string; stable: boolean };
+type InstanceMetadata = { name: string; minecraftVersion: string; loader: string; loaderVersion: string };
+
 export type MinecraftSnapshot = {
   instancesDirectory: string;
   instances: MinecraftInstance[];
@@ -291,6 +304,9 @@ export type ModrinthSource = {
 };
 
 export type MinecraftWorkspaceSnapshot = {
+  // Missing only from services older than runtime settings.
+  runtimeSettings?: MinecraftRuntimeSettings;
+  systemMemoryMb?: number | null;
   inventory: {
     jars: { path: string; filename: string; enabled: boolean; mods: MinecraftMod[]; issues: string[] }[];
     issues: { owner: string; dependency: string; requirement: string; installed: string; severity: string; detail: string }[];
@@ -314,7 +330,18 @@ export type MinecraftWorkspaceSnapshot = {
 export type DesktopCommandMap = {
   library_snapshot: { args: undefined; result: LibrarySnapshot };
   minecraft_library: { args: { instancesDirectory: string | null }; result: MinecraftSnapshot };
-  delete_minecraft_instance: { args: { instancesDirectory: string; instanceId: string; instanceDirectory: string }; result: void };
+  delete_minecraft_instance: { args: { instancesDirectory: string; instanceId: string; instanceDirectory: string; gameId: GameId }; result: void };
+  create_minecraft_instance: { args: InstanceMetadata; result: MinecraftInstance };
+  update_minecraft_instance: { args: { gameId: GameId } & InstanceMetadata; result: MinecraftInstance };
+  set_minecraft_runtime_settings: {
+    args: { gameId: GameId; instancesDirectory: string; settings: MinecraftRuntimeSettings };
+    result: void;
+  };
+  minecraft_versions: { args: { refresh: boolean }; result: { versions: MinecraftVersion[]; refreshError: string } };
+  minecraft_loader_versions: {
+    args: { loader: string; minecraftVersion: string };
+    result: { available: boolean; versions: MinecraftLoaderVersion[] };
+  };
   minecraft_workspace: {
     args: { gameId: GameId; instancesDirectory: string; action: string } & Record<string, unknown>;
     result: MinecraftWorkspaceSnapshot;

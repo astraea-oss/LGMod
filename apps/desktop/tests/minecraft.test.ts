@@ -302,9 +302,19 @@ test("deleteMinecraftInstance requires confirmation and forwards full instance c
         instancesDirectory: "/prism/instances",
         instanceId: "p1",
         instanceDirectory: "/prism/instances/p1",
+        gameId: "prism:p1",
       },
     },
   ]);
+});
+
+test("deleting a native instance does not mention another launcher", async () => {
+  const messages: string[] = [];
+  const { transport } = createFakeTransport({ dialogs: { confirm: async (message) => { messages.push(message); return false; } } });
+  await deleteMinecraftInstance(transport, "/p", pack("p1", "Pack 1"));
+  await deleteMinecraftInstance(transport, "/p", pack("n1", "Mine", { gameId: "minecraft:n1", origin: "native" }));
+  assert.match(messages[0], /disappear from Prism/);
+  assert.doesNotMatch(messages[1], /disappear|launcher/);
 });
 
 test("workspace actions and Modrinth page links route through DesktopTransport", async () => {

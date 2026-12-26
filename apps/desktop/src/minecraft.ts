@@ -344,8 +344,9 @@ export async function deleteMinecraftInstance(
   instance: MinecraftInstance,
   onConfirmed?: () => void,
 ): Promise<boolean> {
+  const elsewhere = instance.origin === "native" ? "" : ` It will also disappear from ${instanceOwner(instance)}.`;
   const confirmed = await transport.dialogs.confirm(
-    `Move “${instance.name}” to Trash?\n\nIts entire folder, including worlds, mods and settings, will be moved to the system Trash. It will also disappear from its launcher. You can restore the folder from Trash.\n\n${instance.instanceDirectory}`,
+    `Move “${instance.name}” to Trash?\n\nIts entire folder, including worlds, mods and settings, will be moved to the system Trash.${elsewhere} You can restore the folder from Trash.\n\n${instance.instanceDirectory}`,
     { title: "Delete Minecraft instance", kind: "warning", okLabel: "Move to Trash", cancelLabel: "Cancel" },
   );
   if (!confirmed) return false;
@@ -354,6 +355,7 @@ export async function deleteMinecraftInstance(
     instancesDirectory,
     instanceId: instance.instanceId,
     instanceDirectory: instance.instanceDirectory,
+    gameId: instance.gameId,
   });
   return true;
 }

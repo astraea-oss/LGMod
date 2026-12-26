@@ -69,18 +69,14 @@ test("UI accepts canonical namespaces and never aliases numeric Prism folders to
   }
 });
 
-test("the game library contains no Minecraft before discovery or after an empty/failed scan", () => {
+test("Minecraft is offered once instances were scanned, even when none exist yet", () => {
   const game = { gameId: "steam:1091500" as GameId, name: "Cyberpunk 2077" };
-  for (const scan of [
-    null,
-    { instancesDirectory: "/p", instances: [], issues: [] },
-    { instancesDirectory: "/p", instances: [], issues: [{ instanceId: "unknown", detail: "Invalid metadata" }] },
-  ]) {
-    assert.deepEqual(
-      gameLibraryEntries([game], scan).map((entry) => entry.id),
-      [game.gameId],
-    );
-    assert.deepEqual(gameLibraryEntries([], scan), []);
+  assert.deepEqual(gameLibraryEntries([game], null).map((entry) => entry.id), [game.gameId]);
+  // The first native instance is created from this entry.
+  for (const issues of [[], [{ instanceId: "unknown", detail: "Invalid metadata" }]]) {
+    const scan = { instancesDirectory: "/p", instances: [], issues };
+    assert.deepEqual(gameLibraryEntries([game], scan).map((entry) => entry.id), [game.gameId, "family:minecraft"]);
+    assert.deepEqual(gameLibraryEntries([], scan).map((entry) => entry.id), ["family:minecraft"]);
   }
 });
 

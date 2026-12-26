@@ -35,8 +35,8 @@ export type GameLibraryEntry<T extends { gameId: GameId; name: string } = GameSu
   | { kind: "game"; id: GameId; name: string; game: T }
   | { kind: "minecraft"; id: "family:minecraft"; name: "Minecraft" };
 
-// A family entry exists only when discovery returned a readable installation.
-// Failed/unfinished scans and arbitrary folders with errors are not games.
+// Minecraft is offered after any completed scan, because its first instance can
+// be created here. A failed or unfinished scan shows its own state instead.
 export function gameLibraryEntries<T extends { gameId: GameId; name: string }>(
   games: T[],
   minecraft: MinecraftSnapshot | null | undefined,
@@ -47,7 +47,7 @@ export function gameLibraryEntries<T extends { gameId: GameId; name: string }>(
     name: game.name,
     game,
   }));
-  if (minecraft?.instances.length) {
+  if (minecraft) {
     entries.push({ kind: "minecraft", id: "family:minecraft", name: "Minecraft" });
   }
   return entries.sort(

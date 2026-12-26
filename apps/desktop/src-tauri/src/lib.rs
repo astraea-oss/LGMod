@@ -1,3 +1,5 @@
+mod minecraft_instances;
+
 use std::{path::Path, process::Stdio, time::Duration};
 
 use lgm_core::{
@@ -243,23 +245,7 @@ async fn minecraft_library(
         instances: result
             .instances
             .into_iter()
-            .map(|instance| MinecraftInstance {
-                game_id: instance.game_id,
-                origin: instance.origin,
-                capabilities: capabilities(instance.capabilities.unwrap_or_default()),
-                instance_id: instance.instance_id,
-                name: instance.name,
-                instance_directory: instance.instance_directory,
-                game_directory: instance.game_directory,
-                minecraft_version: instance.minecraft_version,
-                loader: instance.loader,
-                loader_version: instance.loader_version,
-                java_override: instance.java_override,
-                warnings: instance.warnings,
-                can_import: instance.can_import,
-                can_launch: instance.can_launch,
-                last_played: instance.last_played,
-            })
+            .map(MinecraftInstance::from)
             .collect(),
         issues: result
             .issues
@@ -270,6 +256,28 @@ async fn minecraft_library(
             })
             .collect(),
     })
+}
+
+impl From<lgm_proto::daemon::MinecraftInstance> for MinecraftInstance {
+    fn from(instance: lgm_proto::daemon::MinecraftInstance) -> Self {
+        Self {
+            game_id: instance.game_id,
+            origin: instance.origin,
+            capabilities: capabilities(instance.capabilities.unwrap_or_default()),
+            instance_id: instance.instance_id,
+            name: instance.name,
+            instance_directory: instance.instance_directory,
+            game_directory: instance.game_directory,
+            minecraft_version: instance.minecraft_version,
+            loader: instance.loader,
+            loader_version: instance.loader_version,
+            java_override: instance.java_override,
+            warnings: instance.warnings,
+            can_import: instance.can_import,
+            can_launch: instance.can_launch,
+            last_played: instance.last_played,
+        }
+    }
 }
 
 fn capabilities(value: lgm_proto::daemon::MinecraftCapabilities) -> MinecraftCapabilities {
@@ -286,6 +294,7 @@ async fn delete_minecraft_instance(
     instances_directory: String,
     instance_id: String,
     instance_directory: String,
+    game_id: GameId,
 ) -> Result<(), String> {
     let paths = AppPaths::discover().map_err(|error| error.to_string())?;
     let mut client = connect_or_start(&paths).await?;
@@ -307,6 +316,7 @@ async fn delete_minecraft_instance(
             instances_directory,
             instance_id,
             instance_directory,
+            game_id: game_id.to_string(),
         })
         .await
         .map_err(|error| error.message().to_owned())?;
@@ -1904,6 +1914,11 @@ pub fn run() {
             library_snapshot,
             minecraft_library,
             delete_minecraft_instance,
+            minecraft_instances::create_minecraft_instance,
+            minecraft_instances::update_minecraft_instance,
+            minecraft_instances::set_minecraft_runtime_settings,
+            minecraft_instances::minecraft_versions,
+            minecraft_instances::minecraft_loader_versions,
             minecraft_workspace,
             open_minecraft_modrinth_page,
             game_art,
