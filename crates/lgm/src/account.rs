@@ -1,14 +1,14 @@
 //! `lgm account`: Microsoft accounts for Minecraft.
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use clap::Subcommand;
 use lgm_proto::daemon::{
     CheckMinecraftAccountRequest, ListMinecraftAccountsRequest, MinecraftAccountRequest,
     MinecraftAccounts, MinecraftSignInRequest, SetMinecraftClientIdRequest,
     StartMinecraftSignInRequest, lgmd_client::LgmdClient,
 };
-use tonic::transport::Channel;
+use tonic::{Status, transport::Channel};
 
 #[derive(Subcommand)]
 pub enum AccountCommand {
@@ -48,6 +48,16 @@ pub enum AccountCommand {
 }
 
 pub async fn run(client: &mut LgmdClient<Channel>, command: AccountCommand) -> Result<()> {
+    // The daemon writes these messages for the user; drop the gRPC details.
+    execute(client, command)
+        .await
+        .map_err(|error| match error.downcast::<Status>() {
+            Ok(status) => anyhow!("{}", status.message()),
+            Err(error) => error,
+        })
+}
+
+async fn execute(client: &mut LgmdClient<Channel>, command: AccountCommand) -> Result<()> {
     match command {
         AccountCommand::List => print_accounts(&list(client).await?),
         AccountCommand::Login { store_in_file } => login(client, store_in_file).await?,

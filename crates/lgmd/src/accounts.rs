@@ -135,7 +135,7 @@ impl Accounts {
             Some(id) => id.clone(),
             None => self.database.minecraft_client_id()?.ok_or_else(|| {
                 AuthError::refused(format!(
-                    "Signing in is not available yet: LGMod's own Microsoft client ID is still waiting for approval. To use your own app registration, save its client ID here or start lgmd with {CLIENT_ID_VARIABLE}."
+                    "Signing in is not available yet: LGMod's own Microsoft client ID is still waiting for approval. To use your own app registration, save its client ID in LGMod or start lgmd with {CLIENT_ID_VARIABLE}."
                 ))
             })?,
         };

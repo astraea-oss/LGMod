@@ -70,9 +70,12 @@ async fn unlocked(call: impl Future<Output = Result<(), Error>>) -> Result<(), K
 async fn connect() -> Result<SecretService<'static>, KeyringError> {
     match tokio::time::timeout(REPLY_TIMEOUT, SecretService::connect(EncryptionType::Dh)).await {
         Ok(Ok(service)) => Ok(service),
-        Ok(Err(error)) => Err(KeyringError::Unavailable(format!(
-            "No desktop keyring is running ({error})."
-        ))),
+        Ok(Err(error)) => {
+            tracing::info!(%error, "no Secret Service is available");
+            Err(KeyringError::Unavailable(
+                "No desktop keyring is running.".into(),
+            ))
+        }
         Err(_) => Err(KeyringError::Unavailable(
             "The desktop keyring service did not start in time.".into(),
         )),
