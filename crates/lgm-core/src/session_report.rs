@@ -592,7 +592,8 @@ impl SessionReport {
 }
 
 pub fn redact_text(text: &str, session_token: &str) -> String {
-    text.lines()
+    crate::credentials::redact_credentials(text)
+        .lines()
         .map(|line| {
             let lower = line.to_ascii_lowercase();
             if [
@@ -1128,6 +1129,19 @@ mod tests {
         assert!(!output.contains("secret"));
         assert!(!output.contains("known-session-id"));
         assert!(output.contains("normal"));
+    }
+
+    #[test]
+    fn reports_redact_minecraft_launch_credentials() {
+        let output = redact_text(
+            "Launching --username Steve --accessToken mc-private --version 1.21\n--session token:legacy-private:uuid\njwt eyJh.eyJz.c2ln done",
+            "",
+        );
+        for token in ["mc-private", "legacy-private", "eyJ"] {
+            assert!(!output.contains(token), "{output}");
+        }
+        assert!(output.contains("--username Steve"));
+        assert!(output.contains("--version 1.21"));
     }
 
     #[test]
