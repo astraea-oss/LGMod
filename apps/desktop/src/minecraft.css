@@ -77,3 +77,15 @@
 .mc-settings-form .row{display:flex;gap:8px}
 .mc-memory{display:grid;grid-template-columns:minmax(0,1fr) 90px;align-items:end;gap:4px 14px}.mc-memory .mc-check{grid-column:1/-1;order:3}.mc-memory output{font-size:12px;padding-bottom:9px}
 .mc-memory .field input[type="range"]{padding:0;border:0;background:none;accent-color:var(--green)}
+
+.mc-accounts{width:min(560px,calc(100vw - 48px));outline:none}
+.mc-accounts p{margin:0;overflow-wrap:anywhere}
+.mc-account-list{margin:0;padding:0;list-style:none}
+.mc-account-list li{display:flex;align-items:center;gap:8px;padding:10px 0;border-bottom:1px solid var(--line)}
+.mc-account-list li>span:first-child{flex:1;min-width:0}
+.mc-account-list strong,.mc-account-list small{display:block;overflow-wrap:anywhere}
+.mc-code{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.mc-code code{padding:8px 14px;border:1px solid var(--line-strong);border-radius:8px;font-size:22px;letter-spacing:.12em;user-select:all}
+.mc-client-id summary{cursor:pointer;color:var(--muted)}
+.mc-client-id form{display:flex;align-items:flex-end;gap:10px;padding-top:10px}
+.mc-client-id .field{flex:1}

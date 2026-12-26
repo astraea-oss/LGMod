@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod baseline;
 pub mod crash;
+pub mod credentials;
 pub mod desktop_settings;
 pub mod diagnostics;
 pub mod extract;

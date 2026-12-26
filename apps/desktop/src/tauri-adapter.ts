@@ -20,4 +20,5 @@ export const tauriTransport: DesktopTransport = {
     save: (options) => save(options),
     confirm: (message, options) => confirm(message, options),
   },
+  clipboard: { writeText: (text) => navigator.clipboard.writeText(text) },
 };

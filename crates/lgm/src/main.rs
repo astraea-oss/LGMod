@@ -21,6 +21,7 @@ use lgm_proto::{
     },
 };
 
+mod account;
 mod instances;
 mod java;
 
@@ -70,6 +71,11 @@ enum Command {
         /// Explicitly allow reviewed version warnings (or acknowledge a closed game for recovery).
         #[arg(long)]
         override_warnings: bool,
+    },
+    /// Manage the Microsoft accounts Minecraft starts with.
+    Account {
+        #[command(subcommand)]
+        command: account::AccountCommand,
     },
     /// List, download and check Java runtimes for Minecraft.
     Java {
@@ -272,6 +278,7 @@ async fn main() -> Result<()> {
                 .into_inner();
             println!("{}", result.workspace_json);
         }
+        Command::Account { command } => account::run(&mut client, command).await?,
         Command::Java { command } => java::run(&mut client, command).await?,
         Command::PrismInstances { .. } => unreachable!("handled before daemon connection"),
         Command::Ping => {

@@ -48,6 +48,10 @@ _Avoid_: Unmanaged instance, external profile
 LGMod's own Java, memory, JVM argument and window choices for one **Minecraft Instance**, whatever its origin. Unset values are chosen automatically.
 _Avoid_: Launch options, overrides (without saying whose)
 
+**Minecraft Account**:
+A Microsoft account signed in to LGMod whose ownership of Minecraft: Java Edition was verified online. One is active; launches use it unless told otherwise.
+_Avoid_: User, login, profile (Mojang's word for the player's name and UUID)
+
 **Java Runtime**:
 An installed Java that can run Minecraft. It is either managed (downloaded and owned by LGMod) or a system runtime, which LGMod only reads.
 _Avoid_: JVM, JDK, JRE (in UI prose)

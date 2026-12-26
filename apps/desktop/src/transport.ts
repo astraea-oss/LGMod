@@ -327,6 +327,33 @@ export type MinecraftWorkspaceSnapshot = {
   canLaunch: boolean;
 };
 
+export type MinecraftAccount = {
+  id: string;
+  profileId: string;
+  username: string;
+  active: boolean;
+  /** Unix seconds; 0 when ownership is not verified. */
+  ownershipVerifiedAt: number;
+  storage: "keyring" | "file";
+};
+
+export type MinecraftAccounts = {
+  accounts: MinecraftAccount[];
+  clientId: string;
+  clientIdSource: "none" | "saved" | "environment";
+  /** Why signing in is impossible; empty when it is possible. */
+  clientIdProblem: string;
+};
+
+export type MinecraftSignIn = {
+  id: string;
+  state: "storage_confirmation_required" | "waiting" | "verifying" | "saving" | "succeeded" | "failed" | "cancelled";
+  userCode: string;
+  verificationUri: string;
+  expiresAt: number;
+  detail: string;
+};
+
 export type JavaRuntime = {
   source: "managed" | "system";
   executable: string;
@@ -370,6 +397,15 @@ export type DesktopCommandMap = {
     result: MinecraftWorkspaceSnapshot;
   };
   open_minecraft_modrinth_page: { args: { gameId: GameId; instancesDirectory: string; modId: string; version: boolean }; result: void };
+  minecraft_accounts: { args: undefined; result: MinecraftAccounts };
+  set_minecraft_client_id: { args: { clientId: string }; result: MinecraftAccounts };
+  set_active_minecraft_account: { args: { accountId: string }; result: MinecraftAccounts };
+  remove_minecraft_account: { args: { accountId: string }; result: MinecraftAccounts };
+  check_minecraft_account: { args: { accountId: string }; result: void };
+  start_minecraft_sign_in: { args: { allowFileStorage: boolean }; result: MinecraftSignIn };
+  minecraft_sign_in: { args: { signInId: string }; result: MinecraftSignIn };
+  cancel_minecraft_sign_in: { args: { signInId: string }; result: MinecraftSignIn };
+  open_minecraft_sign_in_page: { args: { signInId: string }; result: void };
   java_runtimes: { args: undefined; result: JavaSnapshot };
   resolve_java_runtime: { args: { minecraftVersion: string; javaOverride: string }; result: JavaResolution };
   download_java_runtime: { args: { major: number }; result: OperationSummary };
@@ -462,6 +498,8 @@ export type DialogPort = {
   confirm(message: string, options?: DialogConfirmOptions): Promise<boolean>;
 };
 
+export type ClipboardPort = { writeText(text: string): Promise<void> };
+
 export type DesktopTransport = {
   invoke<K extends DesktopCommandName>(
     command: K,
@@ -470,4 +508,5 @@ export type DesktopTransport = {
   storage: StoragePort;
   sleep(ms: number): Promise<void>;
   dialogs: DialogPort;
+  clipboard: ClipboardPort;
 };

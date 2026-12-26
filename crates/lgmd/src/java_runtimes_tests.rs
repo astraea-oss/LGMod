@@ -141,11 +141,8 @@ fn service(root: &Path) -> DaemonService {
         outputs_dir: directory("outputs"),
         reservations_dir: directory("reservations"),
     };
-    DaemonService {
-        database: Arc::new(Database::open(&paths.database).unwrap()),
-        paths: Arc::new(paths),
-        started_unix_seconds: 0,
-    }
+    let database = Database::open(&paths.database).unwrap();
+    DaemonService::fixture(paths, database)
 }
 
 /// A `.tar.gz` holding a program that answers like Temurin 21.

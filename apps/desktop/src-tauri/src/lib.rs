@@ -24,6 +24,7 @@ use lgm_proto::{
 };
 use serde::Serialize;
 
+mod accounts;
 mod java;
 
 #[derive(Serialize)]
@@ -1923,6 +1924,15 @@ pub fn run() {
             minecraft_instances::minecraft_loader_versions,
             minecraft_workspace,
             open_minecraft_modrinth_page,
+            accounts::minecraft_accounts,
+            accounts::set_minecraft_client_id,
+            accounts::set_active_minecraft_account,
+            accounts::remove_minecraft_account,
+            accounts::check_minecraft_account,
+            accounts::start_minecraft_sign_in,
+            accounts::minecraft_sign_in,
+            accounts::cancel_minecraft_sign_in,
+            accounts::open_minecraft_sign_in_page,
             java::java_runtimes,
             java::resolve_java_runtime,
             java::download_java_runtime,

@@ -1624,6 +1624,22 @@ pub(crate) mod tests {
         (instance, workspace)
     }
 
+    /// Freezes and starts a session below `root`; returns its directory.
+    pub fn started_session(paths: &AppPaths, root: &Path) -> PathBuf {
+        let instances = root.join("instances");
+        let folder = instances.join("1091500");
+        fs::create_dir_all(folder.join("minecraft/mods")).unwrap();
+        fs::write(folder.join("instance.cfg"), b"[General]\nname=Fixture\n").unwrap();
+        fs::write(
+            folder.join("mmc-pack.json"),
+            br#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.21.1"}]}"#,
+        )
+        .unwrap();
+        let (instance, mut workspace) = prepared_fixture(paths, &instances);
+        let (plan, _) = begin_session(paths, &instance, &mut workspace).unwrap();
+        plan.session_dir
+    }
+
     #[test]
     fn legacy_forge_metadata_warnings_use_review_gates_and_do_not_hide_server_plugins() {
         let (_temp, paths, _database, instances) = setup();

@@ -74,6 +74,14 @@ service Lgmd {
   rpc MergeMods(MergeModsRequest) returns (Mod);
   rpc FindModMatches(FindModMatchesRequest) returns (ModMatches);
   rpc FindDuplicateMods(ListModsRequest) returns (DuplicateMods);
+  rpc ListMinecraftAccounts(ListMinecraftAccountsRequest) returns (MinecraftAccounts);
+  rpc SetMinecraftClientId(SetMinecraftClientIdRequest) returns (MinecraftAccounts);
+  rpc StartMinecraftSignIn(StartMinecraftSignInRequest) returns (MinecraftSignIn);
+  rpc GetMinecraftSignIn(MinecraftSignInRequest) returns (MinecraftSignIn);
+  rpc CancelMinecraftSignIn(MinecraftSignInRequest) returns (MinecraftSignIn);
+  rpc SetActiveMinecraftAccount(MinecraftAccountRequest) returns (MinecraftAccounts);
+  rpc RemoveMinecraftAccount(MinecraftAccountRequest) returns (MinecraftAccounts);
+  rpc CheckMinecraftAccount(CheckMinecraftAccountRequest) returns (MinecraftAccountCheck);
 }
 
 // Instance-scoped actions: inspect, import, enable, remove, save_configuration,
@@ -93,6 +101,49 @@ message MinecraftWorkspaceRequest {
   bool override_warnings = 9;
 }
 message MinecraftWorkspaceReply { string workspace_json = 1; }
+// Microsoft accounts for Minecraft. No message may carry a token or the
+// device code: clients only ever need the code the user types.
+message ListMinecraftAccountsRequest {}
+message MinecraftAccount {
+  string id = 1;
+  string profile_id = 2;
+  string username = 3;
+  bool active = 4;
+  // Unix seconds; 0 when ownership is not verified, which also blocks offline play.
+  uint64 ownership_verified_at = 5;
+  // keyring or file.
+  string storage = 6;
+}
+message MinecraftAccounts {
+  repeated MinecraftAccount accounts = 1;
+  string client_id = 2;
+  // none, saved or environment. The environment wins over a saved ID.
+  string client_id_source = 3;
+  // Why signing in is impossible with this client ID; empty when it is usable.
+  string client_id_problem = 4;
+}
+// An empty client_id removes the saved one.
+message SetMinecraftClientIdRequest { string client_id = 1; }
+// allow_file_storage is the user's confirmation that, without a desktop
+// keyring, the sign-in may be kept in an unencrypted owner-only file.
+message StartMinecraftSignInRequest { bool allow_file_storage = 1; }
+message MinecraftSignInRequest { string sign_in_id = 1; }
+message MinecraftSignIn {
+  string id = 1;
+  // storage_confirmation_required, waiting, verifying, saving, succeeded, failed or cancelled.
+  string state = 2;
+  string user_code = 3;
+  string verification_uri = 4;
+  uint64 expires_at = 5;
+  // Problem for the user; the reason a confirmation is needed, or the failure.
+  string detail = 6;
+  string account_id = 7;
+}
+message MinecraftAccountRequest { string account_id = 1; }
+// Confirms an account can start Minecraft, renewing its sign-in when needed.
+// An empty account_id means the active account.
+message CheckMinecraftAccountRequest { string account_id = 1; bool offline = 2; }
+message MinecraftAccountCheck { string username = 1; string profile_id = 2; bool offline = 3; }
 message ResetSettingsRequest { string game_app_id = 1; string owner = 2; }
 message SetAllModsEnabledRequest { string game_app_id = 1; bool enabled = 2; }
 message SaveModConfigurationRequest { string game_app_id = 1; string name = 2; }

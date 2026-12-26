@@ -258,11 +258,7 @@ mod tests {
             minecraft_versions::tests::seed(&paths);
             Self {
                 _temp: temp,
-                service: DaemonService {
-                    paths: Arc::new(paths),
-                    database: Arc::new(database),
-                    started_unix_seconds: 0,
-                },
+                service: DaemonService::fixture(paths, database),
                 external,
             }
         }
