@@ -6,6 +6,7 @@ lgmd and lgm; it needs no network, launcher, Java or FUSE.
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import subprocess
 import tempfile
@@ -24,6 +25,12 @@ with tempfile.TemporaryDirectory(prefix='lgmod-instances-') as temporary:
     (prism / 'instance.cfg').write_text('[General]\nname=External\n')
     (prism / 'mmc-pack.json').write_text(
         '{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.21.1"}]}')
+    # Looks installed; it is inspected, never run.
+    java = root / 'java-21/bin/java'
+    java.parent.mkdir(parents=True)
+    java.write_bytes(Path('/bin/true').read_bytes())
+    java.chmod(0o755)
+    (root / 'java-21/release').write_text(f'JAVA_VERSION="21.0.5"\nOS_ARCH="{platform.machine()}"\n')
     owned = {path: path.read_bytes() for path in prism.glob('*.*')}
     env = os.environ | {'HOME': str(root), 'XDG_DATA_HOME': str(data), 'XDG_RUNTIME_DIR': str(runtime)}
     log = open(root / 'daemon.log', 'w')
@@ -52,7 +59,7 @@ with tempfile.TemporaryDirectory(prefix='lgmod-instances-') as temporary:
         assert 'Fabric 0.17.0' in cli('instances', 'edit', native, '--name', 'Renamed', '--loader-version', '0.17.0')
         assert 'does not change it' in cli('instances', 'edit', 'prism:pack', '--name', 'X', success=False)
         for instance in [native, 'prism:pack']:
-            cli('instances', 'settings', instance, '--java', '/bin/true', '--min-memory', '512',
+            cli('instances', 'settings', instance, '--java', str(java), '--min-memory', '512',
                 '--max-memory', '2048', '--jvm-arg', '-XX:+UseG1GC', '--jvm-arg', '-Da=b c', '--resolution', '1280x720')
             cli('instances', 'settings', instance, '--min-memory', 'auto')
         process.terminate()
@@ -61,7 +68,7 @@ with tempfile.TemporaryDirectory(prefix='lgmod-instances-') as temporary:
         process = daemon()
         for instance in [native, 'prism:pack']:
             assert cli('instances', 'settings', instance) == (
-                'java: /bin/true\nminimum memory: auto\nmaximum memory: 2048 MB\nwindow: 1280x720\n'
+                f'java: {java}\nminimum memory: auto\nmaximum memory: 2048 MB\nwindow: 1280x720\n'
                 'JVM arguments:\n  -XX:+UseG1GC\n  -Da=b c\n')
         listed = cli('instances', 'list')
         assert f'{native} — Renamed (LGMod)' in listed and 'prism:pack — External (Prism)' in listed

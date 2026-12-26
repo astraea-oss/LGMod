@@ -21,6 +21,8 @@ it when needed, Add mod and overflow actions. Preparation after the initial plan
 lives under Prepare again. Return through All instances; do not add an instance
 selection dropdown or a separate right-aligned Play in Prism toolbar.
 
+Java detection, selection and downloads are described in [Java runtimes](java.md).
+
 ## First slice: read-only discovery (implemented)
 
 - Core `GameId` uses explicit `steam:<appid>`, `minecraft:<id>`,

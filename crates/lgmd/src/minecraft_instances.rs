@@ -2,11 +2,11 @@
 //! never written: external instances keep LGMod's settings in their workspace.
 use crate::{
     database::Database,
-    minecraft, minecraft_loaders,
+    java_runtimes, minecraft, minecraft_loaders,
     minecraft_versions::{self, Api},
     minecraft_workspace,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use lgm_core::{
     game_id::GameId,
     minecraft_instance::{Loader, ModLoader, Origin},
@@ -15,7 +15,7 @@ use lgm_core::{
     paths::AppPaths,
 };
 use lgm_proto::daemon as proto;
-use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc};
+use std::sync::Arc;
 
 const VANILLA: &str = "vanilla";
 
@@ -132,17 +132,20 @@ pub fn set_runtime_settings(
 ) -> Result<proto::MinecraftRuntimeSettings> {
     let settings = settings(request.settings.unwrap_or_default())?;
     settings.validate()?;
-    let _lock = minecraft_workspace::lock()?;
     let instance = minecraft::resolve(paths, &request.game_id, &request.instances_directory)?;
+    // An unchanged path may have vanished since; that must not block other
+    // edits. Inspecting Java is slow, so it happens before taking the lock.
+    if let Some(java) = &settings.java_path
+        && minecraft_workspace::runtime_settings(database, &instance)?
+            .java_path
+            .as_ref()
+            != Some(java)
+    {
+        java_runtimes::check_override(paths, java)?;
+    }
+    let _lock = minecraft_workspace::lock()?;
     let mut workspace = minecraft_workspace::load(database, &instance)?;
     minecraft_workspace::ensure_idle(paths, &instance, &workspace)?;
-    let current = minecraft_workspace::runtime_settings(database, &instance)?;
-    // An unchanged path may have vanished since; that must not block other edits.
-    if let Some(java) = &settings.java_path
-        && current.java_path.as_ref() != Some(java)
-    {
-        ensure_executable(java)?;
-    }
     if instance.origin() == Origin::Native {
         minecraft_native::edit(&instance, |manifest| {
             manifest.runtime = settings.clone();
@@ -153,16 +156,6 @@ pub fn set_runtime_settings(
         minecraft_workspace::save(database, &instance, &workspace)?;
     }
     Ok(message(settings))
-}
-
-fn ensure_executable(java: &Path) -> Result<()> {
-    let metadata = java
-        .metadata()
-        .with_context(|| format!("Cannot use Java at {}", java.display()))?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
-        bail!("{} is not an executable file", java.display());
-    }
-    Ok(())
 }
 
 fn message(settings: RuntimeSettings) -> proto::MinecraftRuntimeSettings {
@@ -247,7 +240,11 @@ mod tests {
     };
     use lgm_proto::daemon::lgmd_server::Lgmd;
     use serde_json::{Value, json};
-    use std::{fs, path::PathBuf};
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+    };
     use tonic::Request;
 
     struct Fixture {
@@ -344,9 +341,25 @@ mod tests {
                 .map_err(|status| status.message().to_owned())
         }
     }
-    fn example() -> proto::MinecraftRuntimeSettings {
+    /// Settings naming an installed-looking Java that is inspected, never run.
+    fn example(fixture: &Fixture) -> proto::MinecraftRuntimeSettings {
+        let home = fixture.external.with_file_name("java-21");
+        fs::create_dir_all(home.join("bin")).unwrap();
+        fs::create_dir_all(home.join("lib")).unwrap();
+        fs::write(home.join("lib/libawt_xawt.so"), "").unwrap();
+        fs::write(
+            home.join("release"),
+            format!(
+                "JAVA_VERSION=\"21.0.5\"\nOS_ARCH=\"{}\"\n",
+                std::env::consts::ARCH
+            ),
+        )
+        .unwrap();
+        let java = home.join("bin/java");
+        fs::copy("/bin/true", &java).unwrap();
+        fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
         proto::MinecraftRuntimeSettings {
-            java_path: "/bin/true".into(),
+            java_path: java.display().to_string(),
             min_memory_mb: 1024,
             max_memory_mb: 4096,
             jvm_arguments: vec!["-XX:+UseG1GC".into(), "-Dname=a value".into()],
@@ -530,7 +543,10 @@ mod tests {
         let before = state();
         for id in [native.as_str(), "prism:1091500", "curseforge:cursed"] {
             assert_eq!(fixture.get(id).await, Default::default(), "{id}");
-            assert_eq!(fixture.set(id, example()).await.unwrap(), example());
+            assert_eq!(
+                fixture.set(id, example(&fixture)).await.unwrap(),
+                example(&fixture)
+            );
         }
         // Another instance is unaffected, and other actions keep the settings.
         assert_eq!(fixture.get("prism:other").await, Default::default());
@@ -546,7 +562,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             snapshot["runtimeSettings"],
-            json!({"javaPath":"/bin/true","minMemoryMb":1024,"maxMemoryMb":4096,"jvmArguments":["-XX:+UseG1GC","-Dname=a value"],"window":{"width":1280,"height":720}})
+            json!({"javaPath":example(&fixture).java_path,"minMemoryMb":1024,"maxMemoryMb":4096,"jvmArguments":["-XX:+UseG1GC","-Dname=a value"],"window":{"width":1280,"height":720}})
         );
         assert!(snapshot["systemMemoryMb"].as_u64().unwrap() > 0);
         let reopened = Database::open(&fixture.service.paths.database).unwrap();
@@ -557,16 +573,16 @@ mod tests {
             };
             assert_eq!(
                 runtime_settings(&fixture.service.paths, &reopened, &request).unwrap(),
-                example()
+                example(&fixture)
             );
         }
         for instance in fixture.list().await {
             assert_eq!(
                 instance.java_override,
                 if instance.game_id == "prism:other" {
-                    ""
+                    String::new()
                 } else {
-                    "/bin/true"
+                    example(&fixture).java_path
                 }
             );
         }
@@ -583,40 +599,40 @@ mod tests {
     async fn unusable_runtime_settings_change_nothing() {
         let fixture = Fixture::new();
         let id = fixture.create("Pack").await.game_id;
-        fixture.set(&id, example()).await.unwrap();
+        fixture.set(&id, example(&fixture)).await.unwrap();
         for (settings, reason) in [
             (
                 proto::MinecraftRuntimeSettings {
                     java_path: "/no/such/java".into(),
-                    ..example()
+                    ..example(&fixture)
                 },
-                "Cannot use Java",
+                "no Java at this path",
             ),
             (
                 proto::MinecraftRuntimeSettings {
                     java_path: "/etc/passwd".into(),
-                    ..example()
+                    ..example(&fixture)
                 },
-                "not an executable",
+                "cannot be used",
             ),
             (
                 proto::MinecraftRuntimeSettings {
                     max_memory_mb: 512,
-                    ..example()
+                    ..example(&fixture)
                 },
                 "larger than the maximum",
             ),
             (
                 proto::MinecraftRuntimeSettings {
                     window_height: 0,
-                    ..example()
+                    ..example(&fixture)
                 },
                 "width and height",
             ),
             (
                 proto::MinecraftRuntimeSettings {
                     jvm_arguments: vec!["-Xmx1G".into()],
-                    ..example()
+                    ..example(&fixture)
                 },
                 "memory settings",
             ),
@@ -624,7 +640,15 @@ mod tests {
             let error = fixture.set(&id, settings).await.unwrap_err();
             assert!(error.contains(reason), "{error}");
         }
-        assert_eq!(fixture.get(&id).await, example());
+        assert_eq!(fixture.get(&id).await, example(&fixture));
+        // A saved Java that was removed later does not block other changes.
+        let saved = example(&fixture);
+        fs::remove_file(&saved.java_path).unwrap();
+        let smaller = proto::MinecraftRuntimeSettings {
+            max_memory_mb: 2048,
+            ..saved
+        };
+        assert_eq!(fixture.set(&id, smaller.clone()).await.unwrap(), smaller);
     }
 
     #[tokio::test]
@@ -642,7 +666,7 @@ mod tests {
             .unwrap();
         assert!(
             fixture
-                .set(&created.game_id, example())
+                .set(&created.game_id, example(&fixture))
                 .await
                 .unwrap_err()
                 .contains("finish or recover")

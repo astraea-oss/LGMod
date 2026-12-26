@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { JavaRuntimePicker } from "./JavaRuntimes";
 import { InstanceFields } from "./MinecraftInstanceForm";
 import { instanceOwner, type MinecraftInstance } from "./minecraft.ts";
 import {
@@ -60,18 +61,10 @@ function RuntimeForm({ instance, locked, transport, onSaved, settings, systemMem
 }) {
   const saved = runtimeDraft(settings);
   const [draft, setDraft] = useState(saved);
-  const [pickError, setPickError] = useState("");
   const { saving, error, save } = useSave(onSaved);
   const disabled = locked || saving;
   const changed = JSON.stringify(draft) !== JSON.stringify(saved);
   const owner = instanceOwner(instance);
-  const browse = async () => {
-    setPickError("");
-    try {
-      const path = await transport.dialogs.open({ multiple: false, directory: false, title: "Choose a java executable" });
-      if (typeof path === "string") setDraft((current) => ({ ...current, javaPath: path }));
-    } catch (failure) { setPickError(String(failure)); }
-  };
   const memory = (key: "minMemoryMb" | "maxMemoryMb", label: string) => {
     const value = draft[key], range = memoryRange(systemMemoryMb, value ?? settings[key]);
     const usual = key === "maxMemoryMb" ? Math.min(4096, range.max) : 1024;
@@ -84,8 +77,7 @@ function RuntimeForm({ instance, locked, transport, onSaved, settings, systemMem
   return <form className="mc-settings-form" aria-labelledby="mc-runtime-heading" onSubmit={(event) => void save(() => saveRuntimeSettings(transport, instance.gameId, instancesDirectory, runtimeSettingsFrom(draft)))(event)}>
     <h2 id="mc-runtime-heading">Java and window</h2>
     {instance.origin !== "native" && <p className="muted">These settings are stored in LGMod. {owner}’s own files stay unchanged, and launches through {owner} keep using its settings.</p>}
-    <label className="field"><span>Java executable</span><input value={draft.javaPath} placeholder={instance.origin === "native" ? "Automatic" : `Automatic (managed by ${owner})`} disabled={disabled} onChange={(event) => setDraft({ ...draft, javaPath: event.target.value })} /></label>
-    <div className="row"><button type="button" className="button small" disabled={disabled} onClick={() => void browse()}>Browse…</button><button type="button" className="button small ghost" disabled={disabled || !draft.javaPath} onClick={() => setDraft({ ...draft, javaPath: "" })}>Use automatic</button></div>
+    <JavaRuntimePicker transport={transport} minecraftVersion={instance.minecraftVersion} value={draft.javaPath} disabled={disabled} onChange={(javaPath) => setDraft((current) => ({ ...current, javaPath }))} />
     {memory("minMemoryMb", "Minimum memory")}
     {memory("maxMemoryMb", "Maximum memory")}
     <label className="field"><span>JVM arguments</span><textarea rows={3} spellCheck={false} value={draft.jvmArguments} placeholder="-XX:+UseG1GC" disabled={disabled} onChange={(event) => setDraft({ ...draft, jvmArguments: event.target.value })} /></label>
@@ -93,7 +85,7 @@ function RuntimeForm({ instance, locked, transport, onSaved, settings, systemMem
       <label className="field"><span>Window width</span><input inputMode="numeric" value={draft.width} placeholder="Automatic" disabled={disabled} onChange={(event) => setDraft({ ...draft, width: event.target.value })} /></label>
       <label className="field"><span>Window height</span><input inputMode="numeric" value={draft.height} placeholder="Automatic" disabled={disabled} onChange={(event) => setDraft({ ...draft, height: event.target.value })} /></label>
     </div>
-    {(error || pickError) && <p className="error-text" role="alert">{error || pickError}</p>}
+    {error && <p className="error-text" role="alert">{error}</p>}
     <div className="row"><button type="submit" className="button primary" disabled={disabled || !changed}>{saving ? "Saving…" : "Save settings"}</button><button type="button" className="button ghost" disabled={disabled || !changed} onClick={() => setDraft(saved)}>Discard changes</button></div>
   </form>;
 }
