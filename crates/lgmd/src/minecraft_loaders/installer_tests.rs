@@ -17,7 +17,7 @@ const PATCHED: &str = "example/client/1/client-1.jar";
 const SPLIT_STEP: &str = "echo split >> \"$2\"; printf split > \"$1\"";
 const PATCH_STEP: &str = "echo patch >> \"$3\"; grep -q split \"$1\" && cat \"$4\" > \"$2\"";
 
-fn jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+pub(crate) fn jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (name, body) in entries {
         zip.start_file(*name, zip::write::SimpleFileOptions::default())

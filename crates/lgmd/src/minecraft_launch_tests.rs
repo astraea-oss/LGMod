@@ -3,7 +3,7 @@ use crate::{
     DaemonService,
     database::{AccountRecord, Storage},
     minecraft_install::tests::{VERSION, World},
-    minecraft_loaders::fabric,
+    minecraft_loaders::{fabric, installer},
     minecraft_workspace::{execute, tests::write_jar},
 };
 use lgm_core::{
@@ -359,6 +359,7 @@ exit 3
 #[tokio::test]
 #[ignore = "requires /dev/fuse, fusermount3, cc and a built lgmfs; isolated fixture only"]
 async fn a_native_instance_plays_without_prism_with_a_loader_and_a_mod() {
+    let mut cases = Vec::new();
     for (kind, name) in [(Loader::Fabric, "fabric"), (Loader::Quilt, "quilt")] {
         let world = World::new();
         fabric::tests::publish_profile(&world, name, |_| {});
@@ -366,6 +367,26 @@ async fn a_native_instance_plays_without_prism_with_a_loader_and_a_mod() {
             kind,
             version: "1.0".into(),
         };
+        let expected = vec![
+            format!("\n\"example.{name}.KnotClient\"\n\"--gameDir\""),
+            format!("/{name}-loader-1.0.jar:"),
+            "\"-DFabricMcEmu= net.minecraft.client.main.Main \"".into(),
+        ];
+        cases.push((world, loader, expected));
+    }
+    // Its installer runs first, and the class path has what only that supplies.
+    let expected = vec![
+        "\n\"example.Loader\"\n\"--gameDir\"".into(),
+        "/universal-1.jar:".into(),
+        format!("/{VERSION}.jar\""),
+        "/minecraft/libraries\"".into(),
+    ];
+    cases.push((
+        installer::tests::Fixture::new().world,
+        installer::tests::neoforge(),
+        expected,
+    ));
+    for (world, loader, expected) in cases {
         let instance = instance_with(&world, Some(loader));
         let game = instance.game_directory.clone().unwrap();
         fs::create_dir_all(game.join("config")).unwrap();
@@ -375,7 +396,18 @@ async fn a_native_instance_plays_without_prism_with_a_loader_and_a_mod() {
              while [ ! -e config/stop ]; do sleep 0.05; done\n",
         )
         .unwrap();
-        import(&world, &instance, "example", json!({"minecraft": "1.21.1"}));
+        if instance.loader.as_ref().unwrap().kind == Loader::NeoForge {
+            let mod_jar = world.temp.path().join("example.jar");
+            let metadata = "modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\nlicense=\"MIT\"\n\
+                [[mods]]\nmodId=\"example\"\nversion=\"1\"\n\
+                [[dependencies.example]]\nmodId=\"neoforge\"\ntype=\"required\"\n\
+                versionRange=\"[21.1,)\"\n";
+            let jar = [("META-INF/neoforge.mods.toml", metadata.as_bytes())];
+            fs::write(&mod_jar, installer::tests::jar(&jar)).unwrap();
+            import_jar(&world.service, &instance, &mod_jar);
+        } else {
+            import(&world, &instance, "example", json!({"minecraft": "1.21.1"}));
+        }
         sign_in(&world, true);
         act(&world.service, &instance, "prepare").unwrap();
         let operation = play(&world, &instance, true).await.unwrap();
@@ -391,11 +423,7 @@ async fn a_native_instance_plays_without_prism_with_a_loader_and_a_mod() {
             "example.jar\n"
         );
         let arguments = fs::read_to_string(game.join("config/arguments")).unwrap();
-        for expected in [
-            format!("\n\"example.{name}.KnotClient\"\n\"--gameDir\""),
-            format!("/{name}-loader-1.0.jar:"),
-            "\"-DFabricMcEmu= net.minecraft.client.main.Main \"".into(),
-        ] {
+        for expected in expected {
             assert!(arguments.contains(&expected), "{expected}: {arguments}");
         }
         assert!(!arguments.contains("example.Main"));
