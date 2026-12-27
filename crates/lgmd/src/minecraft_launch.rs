@@ -62,7 +62,7 @@ pub async fn start(
     let owner = instance.game_id.to_string();
     operations::start(database.clone(), KIND, &owner, move |handle| async move {
         let mut installer = Installer::new(paths.clone(), database.clone(), upstream, handle)?;
-        let settings = minecraft_workspace::runtime_settings(&database, &instance)?;
+        let settings = minecraft_workspace::launch_settings(&database, &instance)?;
         let installed = installer
             .install(
                 &instance.minecraft_version,

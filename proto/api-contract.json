@@ -81,6 +81,129 @@
         "repeated": false
       }
     },
+    "StartMinecraftAdoptionRequest": {
+      "1": {
+        "name": "game_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "instances_directory",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "instance_directory",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "move_files",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "PreviewMinecraftModpackRequest": {
+      "1": {
+        "name": "path",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "MinecraftModpack": {
+      "1": {
+        "name": "format",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "name",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "version",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "minecraft_version",
+        "type": "string",
+        "repeated": false
+      },
+      "5": {
+        "name": "loader",
+        "type": "string",
+        "repeated": false
+      },
+      "6": {
+        "name": "loader_version",
+        "type": "string",
+        "repeated": false
+      },
+      "7": {
+        "name": "file_count",
+        "type": "uint32",
+        "repeated": false
+      },
+      "8": {
+        "name": "optional_files",
+        "type": "string",
+        "repeated": true
+      },
+      "9": {
+        "name": "notes",
+        "type": "string",
+        "repeated": true
+      }
+    },
+    "StartMinecraftModpackImportRequest": {
+      "1": {
+        "name": "path",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "name",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "skip_files",
+        "type": "string",
+        "repeated": true
+      }
+    },
+    "GetCurseForgeKeyRequest": {},
+    "CurseForgeKey": {
+      "1": {
+        "name": "storage",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "storage_confirmation_required",
+        "type": "bool",
+        "repeated": false
+      },
+      "3": {
+        "name": "detail",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "SetCurseForgeKeyRequest": {
+      "1": {
+        "name": "key",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "allow_file_storage",
+        "type": "bool",
+        "repeated": false
+      }
+    },
     "GetMinecraftLogRequest": {
       "1": {
         "name": "game_id",
@@ -790,6 +913,11 @@
       "15": {
         "name": "last_played",
         "type": "uint64",
+        "repeated": false
+      },
+      "16": {
+        "name": "launcher",
+        "type": "string",
         "repeated": false
       }
     },
@@ -2390,6 +2518,36 @@
     "StartMinecraftLaunch": {
       "input": "StartMinecraftLaunchRequest",
       "output": "Operation",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "StartMinecraftAdoption": {
+      "input": "StartMinecraftAdoptionRequest",
+      "output": "Operation",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "PreviewMinecraftModpack": {
+      "input": "PreviewMinecraftModpackRequest",
+      "output": "MinecraftModpack",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "StartMinecraftModpackImport": {
+      "input": "StartMinecraftModpackImportRequest",
+      "output": "Operation",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "GetCurseForgeKey": {
+      "input": "GetCurseForgeKeyRequest",
+      "output": "CurseForgeKey",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "SetCurseForgeKey": {
+      "input": "SetCurseForgeKeyRequest",
+      "output": "CurseForgeKey",
       "clientStream": false,
       "serverStream": false
     },

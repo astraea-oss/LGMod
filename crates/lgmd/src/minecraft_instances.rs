@@ -146,6 +146,7 @@ pub fn set_runtime_settings(
         java_runtimes::check_override(paths, java)?;
     }
     let _lock = minecraft_workspace::lock()?;
+    minecraft_workspace::adoption::ensure_none(database, instance.game_id.as_str())?;
     let mut workspace = minecraft_workspace::load(database, &instance)?;
     minecraft_workspace::ensure_idle(paths, &instance, &workspace)?;
     if instance.origin() == Origin::Native {

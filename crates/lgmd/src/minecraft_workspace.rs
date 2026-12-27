@@ -2,7 +2,7 @@
 use crate::database::Database;
 use crate::{
     accounts::LaunchCredentials,
-    minecraft::{self as instances, LaunchBackend},
+    minecraft::{self as instances, LaunchBackend, Launcher},
     minecraft_install::Installed,
     minecraft_launch, modrinth,
 };
@@ -16,7 +16,7 @@ use lgm_core::{
     minecraft::{self, Inventory, Jar, ModMetadata},
     minecraft_instance::{self, MinecraftInstance, Origin},
     minecraft_launch::DirectLaunch,
-    minecraft_native,
+    minecraft_launcher_settings, minecraft_native,
     minecraft_runtime::{self, RuntimeSettings},
     minecraft_session::{self as runtime, FileProjection, Plan, RootProjection, Session},
     paths::AppPaths,
@@ -38,6 +38,9 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
+
+#[path = "minecraft_adoption.rs"]
+pub(crate) mod adoption;
 
 static WORKSPACE_LOCK: Mutex<()> = Mutex::new(());
 /// Serializes every change to workspaces and native instances. Never hold it
@@ -109,29 +112,22 @@ fn delete_instance_with(
         })
         .context("Instance is no longer recognized; refresh the list")?;
     let game_directory = instance.game_directory.unwrap_or_else(|| directory.clone());
+    adoption::ensure_none(database, instance.game_id.as_str())?;
     // Retain LGMod's stored archives/loadout for restoration from Trash, but
     // never move a folder while a current or interrupted session still owns it.
+    let mut sessions = vec![];
     if let Some((registered_directory, document)) =
         database.minecraft_workspace(instance.game_id.as_str())?
         && Path::new(&registered_directory) == directory
     {
-        let workspace: Workspace = serde_json::from_str(&document)?;
-        for session in &workspace.sessions {
-            let state = read_session(paths, session)?;
-            if !matches!(state.state.as_str(), "finished" | "failed") {
-                bail!(
-                    "Session {} is {}; finish or recover it before deleting the instance",
-                    state.id,
-                    state.state
-                );
-            }
-        }
+        sessions = serde_json::from_str::<Workspace>(&document)?.sessions;
     }
-    if !runtime::java_processes(&game_directory)?.is_empty()
-        || !runtime::java_processes(&directory)?.is_empty()
-    {
-        bail!("This Minecraft instance is running; close it before deleting it");
-    }
+    ensure_unused(
+        paths,
+        &sessions,
+        [&directory, &game_directory],
+        "deleting it",
+    )?;
     let reservations = lgmfs::reservation::ReservationStore::open(&paths.reservations_dir)?;
     let operation = format!("delete-instance-{}", Uuid::new_v4());
     let token = Uuid::new_v4().to_string();
@@ -141,6 +137,30 @@ fn delete_instance_with(
     result?;
     released
         .context("Instance moved to Trash, but its deletion reservation could not be released")?;
+    Ok(())
+}
+/// Every session of the instance ended properly, and no Java uses its folders.
+fn ensure_unused(
+    paths: &AppPaths,
+    sessions: &[String],
+    directories: [&Path; 2],
+    before: &str,
+) -> Result<()> {
+    for session in sessions {
+        let state = read_session(paths, session)?;
+        if !matches!(state.state.as_str(), "finished" | "failed") {
+            bail!(
+                "Session {} is {}; finish or recover it before {before}",
+                state.id,
+                state.state
+            );
+        }
+    }
+    for directory in directories {
+        if !runtime::java_processes(directory)?.is_empty() {
+            bail!("This Minecraft instance is running; close it before {before}");
+        }
+    }
     Ok(())
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -180,6 +200,12 @@ pub(crate) struct Workspace {
     /// with [`runtime_settings`].
     #[serde(default)]
     pub(crate) runtime: RuntimeSettings,
+    /// `None` lets LGMod decide.
+    #[serde(default)]
+    launcher: Option<Launcher>,
+    /// External instances only, like `runtime`.
+    #[serde(default)]
+    last_played: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -204,7 +230,16 @@ struct Snapshot {
     launch_operation: Option<String>,
     modrinth_sources: BTreeMap<String, modrinth::Source>,
     runtime_settings: RuntimeSettings,
+    /// What applies where `runtime_settings` leaves something open.
+    launcher_settings: RuntimeSettings,
     system_memory_mb: Option<u64>,
+    /// The user's choice, and who would start the game now.
+    launcher_choice: Option<Launcher>,
+    launcher: Option<Launcher>,
+    launch_problem: Option<String>,
+    /// What LGMod does differently from the instance's own launcher.
+    launch_notes: Vec<String>,
+    adoption_operation: Option<String>,
 }
 
 pub(crate) fn save(
@@ -248,6 +283,33 @@ pub(crate) fn runtime_settings(
         .runtime);
     }
     Ok(load(database, instance)?.runtime)
+}
+
+/// The settings of a direct launch: the instance's own launcher decides where
+/// the user chose nothing in LGMod.
+pub(crate) fn launch_settings(
+    database: &Database,
+    instance: &MinecraftInstance,
+) -> Result<RuntimeSettings> {
+    Ok(runtime_settings(database, instance)?
+        .or(minecraft_launcher_settings::read(instance)?.runtime))
+}
+
+/// How LGMod last started an instance, and what the user chose for it.
+#[derive(Default)]
+pub(crate) struct LaunchRecord {
+    pub launcher: Option<Launcher>,
+    pub last_played: u64,
+}
+pub(crate) fn launch_record(
+    database: &Database,
+    instance: &MinecraftInstance,
+) -> Result<LaunchRecord> {
+    let workspace = load(database, instance)?;
+    Ok(LaunchRecord {
+        launcher: workspace.launcher,
+        last_played: workspace.last_played,
+    })
 }
 
 fn jar_targets(inventory: &Inventory, workspace: &Workspace) -> Vec<(String, PathBuf)> {
@@ -469,19 +531,25 @@ fn inventory(
         .filter(|b| b.len() <= 4 * 1024 * 1024)
         .and_then(|bytes| minecraft::version_catalog(&bytes).ok())
         .unwrap_or_default();
-    let java = automatic_java(instance)?;
+    let java = automatic_java(instance, workspace)?;
     inventory.issues =
         minecraft::check_dependencies_with_versions(instance, &inventory.jars, &versions, java);
     Ok(inventory)
 }
 /// The Java a direct launch chooses by itself. `None` when another launcher or
 /// the player decides, or for versions such as snapshots.
-fn automatic_java(instance: &MinecraftInstance) -> Result<Option<u32>> {
-    if instance.origin() != Origin::Native
-        || minecraft_native::read_manifest(&instance.instance_directory, &instance.instance_id)?
+fn automatic_java(instance: &MinecraftInstance, workspace: &Workspace) -> Result<Option<u32>> {
+    let own = if instance.origin() == Origin::Native {
+        minecraft_native::read_manifest(&instance.instance_directory, &instance.instance_id)?
             .runtime
-            .java_path
-            .is_some()
+    } else {
+        workspace.runtime.clone()
+    };
+    if !matches!(
+        instances::launch_backend(instance, workspace.launcher),
+        Ok(LaunchBackend::Direct)
+    ) || own.java_path.is_some()
+        || instance.java_override.is_some()
     {
         return Ok(None);
     }
@@ -663,7 +731,9 @@ fn prepare(
     if !instance.warnings.is_empty() {
         bail!("Resolve instance discovery warnings before preparing this instance");
     }
-    if instance.origin() == Origin::Prism
+    let backend = instances::launch_backend(instance, workspace.launcher)?;
+    let direct = matches!(backend, LaunchBackend::Direct);
+    if !direct
         && instance
             .instance_directory
             .parent()
@@ -690,7 +760,8 @@ fn prepare(
             .iter()
             .filter(|m| m.kind == kind)
             .collect::<Vec<_>>();
-        if !root.try_exists()? {
+        let create = !root.try_exists()?;
+        if create && !direct {
             if imports.iter().any(|m| m.enabled) {
                 bail!(
                     "{} is absent. Open the instance in {owner} and create its {kind} folder before preparing; LGMod will not create it or mount over worlds.",
@@ -699,10 +770,14 @@ fn prepare(
             }
             continue;
         }
-        if !root.is_dir() || root.symlink_metadata()?.file_type().is_symlink() {
+        if !create && (!root.is_dir() || root.symlink_metadata()?.file_type().is_symlink()) {
             bail!("Projection root must be a plain directory");
         }
-        let baseline = ObservedBaseline::capture(&root)?;
+        let baseline = if create {
+            ObservedBaseline::absent(&root)?
+        } else {
+            ObservedBaseline::capture(&root)?
+        };
         let mut files = Vec::new();
         let mut destinations = std::collections::BTreeSet::new();
         if kind == "mods" {
@@ -765,14 +840,16 @@ fn prepare(
             root,
             baseline,
             files,
+            create,
         });
     }
     if roots.is_empty() {
         bail!("No existing mod/pack roots are available. Initialize the instance in {owner} first");
     }
-    let (launch_mode, prism_executable) = match crate::minecraft::launch_backend(instance)? {
-        LaunchBackend::Prism { executable } => (LaunchMode::Prism, Some(executable)),
-        LaunchBackend::Direct => (LaunchMode::MinecraftDirect, None),
+    let launch_mode = backend.mode();
+    let prism_executable = match backend {
+        LaunchBackend::Prism { executable } => Some(executable),
+        LaunchBackend::Direct => None,
     };
     let session_id = Uuid::new_v4().to_string();
     let session_dir = paths.sessions_dir.join(&session_id);
@@ -844,13 +921,18 @@ fn prepared_plan(
         bail!("Frozen plan belongs to another instance");
     }
     plan.validate()?;
+    if instances::launch_backend(instance, workspace.launcher)
+        .is_ok_and(|backend| backend.mode() != plan.launch_mode)
+    {
+        bail!("The launcher of this instance changed; prepare again");
+    }
     let game = instance
         .game_directory
         .as_ref()
         .context("Missing game directory")?;
     for kind in ["mods", "resourcepacks", "shaderpacks"] {
         let root = game.join(kind);
-        if root.try_exists()? != plan.roots.iter().any(|r| r.root == root) {
+        if root.try_exists()? != plan.roots.iter().any(|r| r.root == root && !r.create) {
             bail!("Instance mod/pack folders changed; prepare again");
         }
     }
@@ -969,13 +1051,17 @@ pub(crate) fn ready_to_launch(
 ) -> Result<MinecraftInstance> {
     let _lock = lock()?;
     let instance = instances::resolve(paths, &request.game_id, &request.instances_directory)?;
-    if !matches!(instances::launch_backend(&instance)?, LaunchBackend::Direct) {
+    adoption::ensure_none(database, instance.game_id.as_str())?;
+    let workspace = load(database, &instance)?;
+    if !matches!(
+        instances::launch_backend(&instance, workspace.launcher)?,
+        LaunchBackend::Direct
+    ) {
         bail!(
             "This instance is launched through {}",
             instance.origin().owner()
         );
     }
-    let workspace = load(database, &instance)?;
     ensure_idle(paths, &instance, &workspace)?;
     let inventory = inventory(paths, &instance, &workspace)?;
     prepared_plan(paths, &instance, &workspace, &inventory)?;
@@ -992,9 +1078,10 @@ pub(crate) fn launch_direct(
 ) -> Result<String> {
     let _lock = lock()?;
     let instance = instances::resolve(paths, &request.game_id, &request.instances_directory)?;
+    adoption::ensure_none(database, instance.game_id.as_str())?;
     let mut workspace = load(database, &instance)?;
     ensure_idle(paths, &instance, &workspace)?;
-    let settings = runtime_settings(database, &instance)?;
+    let settings = launch_settings(database, &instance)?;
     let (plan, state) = begin_session(paths, &instance, &mut workspace, |directory| {
         minecraft_launch::command(
             paths,
@@ -1006,6 +1093,9 @@ pub(crate) fn launch_direct(
         )
         .map(Some)
     })?;
+    if instance.origin() != Origin::Native {
+        workspace.last_played = runtime::now();
+    }
     // Persist intent before spawning, so daemon death cannot lose a launch.
     save(database, &instance, &workspace)?;
     start_worker(&plan, state, Some(&credentials.access_token))?;
@@ -1029,6 +1119,7 @@ pub fn execute(
     let instance = instance(paths, &request)?;
     let mut workspace = load(database, &instance)?;
     if request.action != "inspect" && request.action != "recover" {
+        adoption::ensure_none(database, instance.game_id.as_str())?;
         ensure_idle(paths, &instance, &workspace)?;
     }
     match request.action.as_str() {
@@ -1175,13 +1266,28 @@ pub fn execute(
         }
         "prepare" => prepare(paths, &instance, &mut workspace, request.override_warnings)?,
         "launch" => {
-            if matches!(instances::launch_backend(&instance)?, LaunchBackend::Direct) {
+            if matches!(
+                instances::launch_backend(&instance, workspace.launcher)?,
+                LaunchBackend::Direct
+            ) {
                 bail!("LGMod starts this instance itself, which needs an account; use Play");
             }
             let (plan, state) = begin_session(paths, &instance, &mut workspace, |_| Ok(None))?;
             // Persist intent before spawning, so daemon death cannot lose a launch.
             save(database, &instance, &workspace)?;
             start_worker(&plan, state, None)?;
+        }
+        "set_launcher" => {
+            let choice = match request.name.as_str() {
+                "" => None,
+                "direct" => Some(Launcher::Direct),
+                "prism" => Some(Launcher::Prism),
+                other => bail!("Unknown launcher {other}"),
+            };
+            if choice == Some(Launcher::Prism) && !instance.capabilities().can_launch_prism {
+                bail!("Only Prism's own instances can be started through Prism");
+            }
+            workspace.launcher = choice;
         }
         "recover" => {
             let session = current_session(paths, &workspace)?.context("No session to recover")?;
@@ -1272,6 +1378,8 @@ pub fn execute(
                 .then(|| (id, record.source.clone()))
         })
         .collect();
+    let backend = instances::launch_backend(&instance, workspace.launcher);
+    let launcher_settings = minecraft_launcher_settings::read(&instance)?;
     Ok(serde_json::to_string(&Snapshot {
         inventory,
         managed_mods: workspace.mods,
@@ -1279,7 +1387,22 @@ pub fn execute(
         prepared,
         projection_roots,
         session,
-        can_launch: crate::minecraft::launch_backend(&instance).is_ok(),
+        can_launch: backend.is_ok(),
+        launcher_choice: workspace.launcher,
+        launcher: match &backend {
+            Ok(LaunchBackend::Direct) => Some(Launcher::Direct),
+            Ok(LaunchBackend::Prism { .. }) => Some(Launcher::Prism),
+            Err(_) => None,
+        },
+        launch_problem: backend.as_ref().err().map(|error| format!("{error:#}")),
+        launch_notes: match &backend {
+            Ok(LaunchBackend::Direct) => launcher_settings.notes,
+            _ => vec![],
+        },
+        launcher_settings: launcher_settings.runtime,
+        adoption_operation: database
+            .active_operation_of(adoption::KIND, instance.game_id.as_str())?
+            .map(|operation| operation.id),
         launch_operation: database
             .active_operation_of(minecraft_launch::KIND, instance.game_id.as_str())?
             .map(|operation| operation.id),
@@ -1293,10 +1416,8 @@ pub fn execute(
 pub(crate) mod tests {
     use super::*;
     use serde_json::{Value, json};
-    pub(crate) fn setup() -> (tempfile::TempDir, AppPaths, Database, PathBuf) {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let paths = AppPaths {
+    pub(crate) fn paths(root: &Path) -> AppPaths {
+        AppPaths {
             runtime_dir: root.join("runtime"),
             socket: root.join("runtime/lgmd.sock"),
             data_dir: root.join("data"),
@@ -1309,7 +1430,16 @@ pub(crate) mod tests {
             sessions_dir: root.join("data/sessions"),
             outputs_dir: root.join("data/outputs"),
             reservations_dir: root.join("runtime/reservations"),
-        };
+        }
+    }
+    pub(crate) fn setup() -> (tempfile::TempDir, AppPaths, Database, PathBuf) {
+        setup_in(tempfile::tempdir().unwrap())
+    }
+    pub(crate) fn setup_in(
+        temp: tempfile::TempDir,
+    ) -> (tempfile::TempDir, AppPaths, Database, PathBuf) {
+        let root = temp.path();
+        let paths = paths(root);
         for path in [
             &paths.runtime_dir,
             &paths.store_dir,
@@ -1653,10 +1783,15 @@ pub(crate) mod tests {
         assert_eq!(snapshot["managedMods"][0]["filename"], "imported.jar");
         assert_eq!(snapshot["inventory"]["jars"][0]["enabled"], false);
         assert_eq!(snapshot["inventory"]["issues"], json!([]));
-        assert_eq!(snapshot["canLaunch"], false);
-        let error = execute(&paths, &db, on_pack("prepare")).unwrap_err();
-        assert!(error.to_string().contains("cannot launch CurseForge"));
-        assert_eq!(fs::read_dir(&paths.sessions_dir).unwrap().count(), 0);
+        // Launched in place: the two missing folders are only planned.
+        assert_eq!(snapshot["launcher"], "direct");
+        let snapshot = run(&paths, &db, on_pack("prepare"));
+        assert_eq!(snapshot["prepared"], true);
+        assert_eq!(snapshot["projectionRoots"].as_array().unwrap().len(), 3);
+        assert!(!directory.join("resourcepacks").exists());
+        let mut through_prism = on_pack("set_launcher");
+        through_prism.name = "prism".into();
+        assert!(execute(&paths, &db, through_prism).is_err());
         assert_eq!(
             fs::read(directory.join("minecraftinstance.json")).unwrap(),
             metadata
@@ -1713,12 +1848,13 @@ pub(crate) mod tests {
                 baseline: ObservedBaseline::capture(&root).unwrap(),
                 root,
                 files: vec![],
+                create: false,
             }],
             store_root: paths.store_dir.canonicalize().unwrap(),
             reservation_dir: paths.reservations_dir.clone(),
             session_dir: session_dir.clone(),
-            launch_mode: LaunchMode::Prism,
-            prism_executable: Some(paths.data_dir.join("unused-prism-fixture")),
+            launch_mode: LaunchMode::MinecraftDirect,
+            prism_executable: None,
             direct: None,
         };
         let path = session_dir.join("minecraft-plan.json");
@@ -2371,6 +2507,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn prism_settings_apply_to_direct_launches_and_customized_ones_need_prism() {
+        let (_temp, paths, database, instances) = setup();
+        let directory = instances.join("1091500");
+        fs::write(
+            directory.join("instance.cfg"),
+            "[General]\nname=Pack\nOverrideMemory=true\nMaxMemAlloc=5000\n\
+             OverrideCommands=true\nPreLaunchCommand=touch /tmp/never\n",
+        )
+        .unwrap();
+        let snapshot = run(&paths, &database, request(&instances, "inspect"));
+        assert_eq!(snapshot["launcherSettings"]["maxMemoryMb"], 5000);
+        assert!(
+            snapshot["launchNotes"][0]
+                .as_str()
+                .unwrap()
+                .contains("never runs")
+        );
+        let used = |database: &Database| {
+            let instance = instance(&paths, &request(&instances, "inspect")).unwrap();
+            launch_settings(database, &instance).unwrap().max_memory_mb
+        };
+        assert_eq!(used(&database), Some(5000));
+        let selected = instance(&paths, &request(&instances, "inspect")).unwrap();
+        let mut workspace = load(&database, &selected).unwrap();
+        workspace.runtime.max_memory_mb = Some(2000);
+        save(&database, &selected, &workspace).unwrap();
+        assert_eq!(used(&database), Some(2000));
+
+        fs::create_dir(directory.join("patches")).unwrap();
+        fs::write(directory.join("patches/net.minecraft.json"), "{}").unwrap();
+        let mut r = request(&instances, "set_launcher");
+        r.name = "direct".into();
+        let snapshot = run(&paths, &database, r);
+        assert_eq!(snapshot["canLaunch"], false);
+        let problem = snapshot["launchProblem"].as_str().unwrap();
+        assert!(problem.contains("customized in Prism"), "{problem}");
+    }
+
+    #[test]
     fn existing_prism_jars_are_disabled_only_in_the_frozen_view() {
         let (_temp, paths, database, instances) = setup();
         let jar = instances.join("1091500/minecraft/mods/existing.jar");
@@ -2390,32 +2565,25 @@ pub(crate) mod tests {
                 .is_empty()
         );
         assert_eq!(fs::read(&jar).unwrap(), before);
-        // A real native Prism installation is available on the development host.
-        if crate::minecraft::launch_backend(
-            &instance(&paths, &request(&instances, "inspect")).unwrap(),
-        )
-        .is_ok()
-        {
-            let snapshot = run(&paths, &database, request(&instances, "prepare"));
-            assert_eq!(snapshot["prepared"], true);
-            let (_, json) = database
-                .minecraft_workspace("prism:1091500")
-                .unwrap()
-                .unwrap();
-            let workspace: Workspace = serde_json::from_str(&json).unwrap();
-            let plan = frozen_plan(&paths, workspace.prepared.as_ref().unwrap()).unwrap();
-            assert!(
-                plan.roots[0]
-                    .files
-                    .iter()
-                    .any(|f| f.destination == Path::new("existing.jar") && f.source.is_none())
-            );
-            fs::write(&jar, b"changed").unwrap();
-            assert_eq!(
-                run(&paths, &database, request(&instances, "inspect"))["prepared"],
-                false
-            );
-        }
+        let snapshot = run(&paths, &database, request(&instances, "prepare"));
+        assert_eq!(snapshot["prepared"], true);
+        let (_, json) = database
+            .minecraft_workspace("prism:1091500")
+            .unwrap()
+            .unwrap();
+        let workspace: Workspace = serde_json::from_str(&json).unwrap();
+        let plan = frozen_plan(&paths, workspace.prepared.as_ref().unwrap()).unwrap();
+        assert!(
+            plan.roots[0]
+                .files
+                .iter()
+                .any(|f| f.destination == Path::new("existing.jar") && f.source.is_none())
+        );
+        fs::write(&jar, b"changed").unwrap();
+        assert_eq!(
+            run(&paths, &database, request(&instances, "inspect"))["prepared"],
+            false
+        );
     }
     #[test]
     fn changed_external_jar_rejects_saved_loadout_without_partial_changes() {
@@ -2477,8 +2645,23 @@ pub(crate) mod tests {
         r.path = pack.display().to_string();
         r.payload_kind = "resourcepacks".into();
         run(&paths, &database, r);
-        let error = execute(&paths, &database, request(&instances, "prepare")).unwrap_err();
-        assert!(error.to_string().contains("absent"));
-        assert!(!instances.join("1091500/minecraft/resourcepacks").exists());
+        // Prism would show the pack only where the instance has the folder.
+        let mut r = request(&instances, "set_launcher");
+        r.name = "prism".into();
+        let snapshot = run(&paths, &database, r);
+        assert_eq!(snapshot["launcherChoice"], "prism");
+        if snapshot["canLaunch"] == true {
+            let error = execute(&paths, &database, request(&instances, "prepare")).unwrap_err();
+            assert!(error.to_string().contains("absent"));
+        }
+        run(&paths, &database, request(&instances, "set_launcher"));
+        let resourcepacks = instances.join("1091500/minecraft/resourcepacks");
+        let snapshot = run(&paths, &database, request(&instances, "prepare"));
+        assert_eq!(snapshot["prepared"], true);
+        assert!(!resourcepacks.exists());
+        // It is not LGMod's to remove once the player has made it.
+        fs::create_dir(&resourcepacks).unwrap();
+        let snapshot = run(&paths, &database, request(&instances, "inspect"));
+        assert_eq!(snapshot["prepared"], false);
     }
 }

@@ -16,6 +16,7 @@ pub mod minecraft_cache;
 pub mod minecraft_discovery;
 pub mod minecraft_instance;
 pub mod minecraft_launch;
+pub mod minecraft_launcher_settings;
 pub mod minecraft_log;
 pub mod minecraft_native;
 pub mod minecraft_profile;

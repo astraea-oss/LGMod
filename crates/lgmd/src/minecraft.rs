@@ -7,11 +7,12 @@ use lgm_core::{
     game_id::GameId,
     integration::LaunchMode,
     minecraft_instance::{self, Discovery, MinecraftInstance, Origin},
-    minecraft_native,
+    minecraft_launcher_settings, minecraft_native,
     paths::AppPaths,
     prism,
 };
 use lgm_proto::daemon::{self as proto, ListMinecraftInstancesReply, ListPrismInstancesReply};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// An empty request selects the default folder.
@@ -47,6 +48,14 @@ pub fn resolve(paths: &AppPaths, game_id: &str, directory: &str) -> Result<Minec
         .context("Instance is missing or its metadata needs review")
 }
 
+/// Who starts the game, when the user decided it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Launcher {
+    Direct,
+    Prism,
+}
+
 /// A launch backend that is usable right now.
 pub enum LaunchBackend {
     Prism {
@@ -55,25 +64,52 @@ pub enum LaunchBackend {
     /// LGMod installs the game and starts Java itself.
     Direct,
 }
-
-pub fn launch_backend(instance: &MinecraftInstance) -> Result<LaunchBackend> {
-    match instance.origin().launch_mode() {
-        LaunchMode::Prism => Ok(LaunchBackend::Prism {
-            executable: prism_executable()?,
-        }),
-        LaunchMode::MinecraftDirect => {
-            if let Some(loader) = &instance.loader
-                && !minecraft_loaders::supported(loader.kind, &instance.minecraft_version)
-            {
-                bail!("LGMod cannot launch {} instances yet", loader.kind.label());
-            }
-            Ok(LaunchBackend::Direct)
+impl LaunchBackend {
+    pub fn mode(&self) -> LaunchMode {
+        match self {
+            Self::Prism { .. } => LaunchMode::Prism,
+            Self::Direct => LaunchMode::MinecraftDirect,
         }
-        LaunchMode::Steam | LaunchMode::Unavailable => bail!(
-            "LGMod cannot launch {} instances yet",
-            instance.origin().owner()
-        ),
     }
+}
+
+/// Without a choice, LGMod starts everything it can, and leaves the rest to
+/// Prism where that is possible.
+pub fn launch_backend(
+    instance: &MinecraftInstance,
+    choice: Option<Launcher>,
+) -> Result<LaunchBackend> {
+    let prism = || -> Result<LaunchBackend> {
+        if !instance.capabilities().can_launch_prism {
+            bail!(
+                "{} instances cannot be launched through Prism",
+                instance.origin().owner()
+            );
+        }
+        Ok(LaunchBackend::Prism {
+            executable: prism_executable()?,
+        })
+    };
+    if choice == Some(Launcher::Prism) {
+        return prism();
+    }
+    match direct_problem(instance)? {
+        None => Ok(LaunchBackend::Direct),
+        Some(problem) if choice.is_none() => prism().map_err(|_| anyhow::anyhow!(problem)),
+        Some(problem) => bail!(problem),
+    }
+}
+
+fn direct_problem(instance: &MinecraftInstance) -> Result<Option<String>> {
+    if let Some(loader) = &instance.loader
+        && !minecraft_loaders::supported(loader.kind, &instance.minecraft_version)
+    {
+        return Ok(Some(format!(
+            "LGMod cannot launch {} instances yet",
+            loader.kind.label()
+        )));
+    }
+    minecraft_launcher_settings::direct_launch_problem(instance)
 }
 
 fn prism_executable() -> Result<PathBuf> {
@@ -106,6 +142,7 @@ pub fn list(
             .issues
             .into_iter()
             .chain(discovery.issues)
+            .chain(minecraft_workspace::adoption::issues(paths, database)?)
             .map(|issue| proto::MinecraftDiscoveryIssue {
                 instance_id: issue.instance_id,
                 detail: issue.detail,
@@ -122,7 +159,7 @@ pub fn list_prism(directory: &str) -> Result<ListPrismInstancesReply> {
             .instances
             .into_iter()
             .map(|instance| {
-                let instance = summary(instance);
+                let instance = summary(instance, None);
                 proto::PrismInstance {
                     game_id: instance.game_id,
                     instance_id: instance.instance_id,
@@ -157,15 +194,19 @@ pub fn describe(database: &Database, instance: MinecraftInstance) -> proto::Mine
     let java = minecraft_workspace::runtime_settings(database, &instance)
         .ok()
         .and_then(|settings| settings.java_path);
-    let mut summary = summary(instance);
+    let used = minecraft_workspace::launch_record(database, &instance).unwrap_or_default();
+    let mut summary = summary(instance, used.launcher);
+    // Other launchers do not record what LGMod starts.
+    summary.last_played = summary.last_played.max(used.last_played);
     if let Some(java) = java {
         summary.java_override = java.display().to_string();
     }
     summary
 }
 
-fn summary(instance: MinecraftInstance) -> proto::MinecraftInstance {
+fn summary(instance: MinecraftInstance, launcher: Option<Launcher>) -> proto::MinecraftInstance {
     let ready = instance.game_directory.is_some() && instance.warnings.is_empty();
+    let backend = launch_backend(&instance, launcher).ok().filter(|_| ready);
     let capabilities = instance.capabilities();
     let path = |path: Option<&PathBuf>| path.map(|p| p.display().to_string()).unwrap_or_default();
     proto::MinecraftInstance {
@@ -180,7 +221,13 @@ fn summary(instance: MinecraftInstance) -> proto::MinecraftInstance {
         // These refer to the dedicated instance workspace RPC, never Steam's
         // generic import/launch endpoints. Runtime prerequisites are rechecked.
         can_import: ready,
-        can_launch: ready && launch_backend(&instance).is_ok(),
+        can_launch: backend.is_some(),
+        launcher: match backend {
+            Some(LaunchBackend::Direct) => "direct",
+            Some(LaunchBackend::Prism { .. }) => "prism",
+            None => "",
+        }
+        .into(),
         loader: instance.loader_label().into(),
         instance_directory: path(Some(&instance.instance_directory)),
         game_directory: path(instance.game_directory.as_ref()),
@@ -242,7 +289,8 @@ mod tests {
         let external = result.instances.pop().unwrap();
         assert_eq!(external.game_id, "curseforge:cursed");
         assert_eq!(external.origin, "curseforge");
-        assert!(external.can_import && !external.can_launch);
+        assert!(external.can_import && external.can_launch);
+        assert_eq!(external.launcher, "direct");
         assert!(external.capabilities.unwrap().can_adopt);
         assert_eq!(result.issues.len(), 1);
         assert_eq!(result.instances[0].game_id, "prism:1091500");

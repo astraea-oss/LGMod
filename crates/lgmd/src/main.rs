@@ -474,6 +474,47 @@ impl Lgmd for DaemonService {
         .map(|operation| Response::new(stored_operation_message(operation)))
     }
 
+    async fn start_minecraft_adoption(
+        &self,
+        request: Request<proto::StartMinecraftAdoptionRequest>,
+    ) -> Result<Response<Operation>, Status> {
+        minecraft_workspace::adoption::start(
+            self.paths.clone(),
+            self.database.clone(),
+            request.into_inner(),
+        )
+        .map(|operation| Response::new(stored_operation_message(operation)))
+        .map_err(precondition)
+    }
+
+    async fn preview_minecraft_modpack(
+        &self,
+        _request: Request<proto::PreviewMinecraftModpackRequest>,
+    ) -> Result<Response<proto::MinecraftModpack>, Status> {
+        Err(Status::unimplemented("not yet"))
+    }
+
+    async fn start_minecraft_modpack_import(
+        &self,
+        _request: Request<proto::StartMinecraftModpackImportRequest>,
+    ) -> Result<Response<Operation>, Status> {
+        Err(Status::unimplemented("not yet"))
+    }
+
+    async fn get_curse_forge_key(
+        &self,
+        _request: Request<proto::GetCurseForgeKeyRequest>,
+    ) -> Result<Response<proto::CurseForgeKey>, Status> {
+        Err(Status::unimplemented("not yet"))
+    }
+
+    async fn set_curse_forge_key(
+        &self,
+        _request: Request<proto::SetCurseForgeKeyRequest>,
+    ) -> Result<Response<proto::CurseForgeKey>, Status> {
+        Err(Status::unimplemented("not yet"))
+    }
+
     async fn get_minecraft_log(
         &self,
         request: Request<proto::GetMinecraftLogRequest>,
@@ -3612,6 +3653,9 @@ async fn main() -> Result<()> {
         lgm_core::minecraft_cache::Cache::open(&paths.data_dir).and_then(|cache| cache.sweep())
     {
         tracing::warn!(%error, "interrupted Minecraft downloads were not removed");
+    }
+    if let Err(error) = minecraft_workspace::adoption::recover(&paths, &database) {
+        tracing::warn!(%error, "interrupted adoptions were not checked");
     }
     let listener = UnixListener::bind(&paths.socket)
         .with_context(|| format!("bind {}", paths.socket.display()))?;

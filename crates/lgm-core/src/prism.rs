@@ -109,6 +109,19 @@ fn general_settings(text: &str) -> Result<BTreeMap<String, String>> {
     }
     Ok(values)
 }
+/// The settings file as text, for settings that identity does not depend on.
+pub(crate) fn settings_text(directory: &Path) -> Result<String> {
+    metadata(&directory.join("instance.cfg"))
+}
+pub(crate) fn enabled_components(directory: &Path) -> Result<Vec<String>> {
+    let pack: Pack = serde_json::from_str(&metadata(&directory.join("mmc-pack.json"))?)?;
+    Ok(pack
+        .components
+        .into_iter()
+        .filter(|component| !component.disabled)
+        .map(|component| component.uid)
+        .collect())
+}
 fn version(component: &Component, warnings: &mut Vec<String>) -> Result<String> {
     let value = if let Some(version) = &component.version {
         version

@@ -227,8 +227,49 @@ impl Database {
         directory: &str,
         document: &str,
     ) -> Result<()> {
-        self.lock()?.execute("INSERT INTO minecraft_workspaces(game_id,instance_directory,document) VALUES(?1,?2,?3) ON CONFLICT(game_id) DO UPDATE SET document=excluded.document WHERE instance_directory=excluded.instance_directory",params![game_id,directory,document])?;
+        let saved = self.lock()?.execute("INSERT INTO minecraft_workspaces(game_id,instance_directory,document) VALUES(?1,?2,?3) ON CONFLICT(game_id) DO UPDATE SET document=excluded.document WHERE instance_directory=excluded.instance_directory",params![game_id,directory,document])?;
+        if saved != 1 {
+            bail!("This instance ID belongs to another folder; its settings were not saved");
+        }
         Ok(())
+    }
+    /// Records an adopted instance, and forgets the one it replaces, in one
+    /// step. Repeating it changes nothing, not even after the user went on.
+    pub fn adopt_minecraft_workspace(
+        &self,
+        game_id: &str,
+        directory: &str,
+        document: &str,
+        replaced: Option<(&str, &str)>,
+    ) -> Result<()> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let added = transaction.execute(
+            "INSERT INTO minecraft_workspaces(game_id, instance_directory, document)
+             VALUES (?1, ?2, ?3) ON CONFLICT(game_id) DO NOTHING",
+            params![game_id, directory, document],
+        )?;
+        if added == 1
+            && let Some((game_id, directory)) = replaced
+        {
+            transaction.execute(
+                "DELETE FROM minecraft_workspaces WHERE game_id = ?1 AND instance_directory = ?2",
+                [game_id, directory],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+    /// Makes every later change to workspaces fail, like a full disk would.
+    #[cfg(test)]
+    pub fn refuse_minecraft_workspaces(&self) {
+        self.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON minecraft_workspaces
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
     }
     pub fn mod_game_id(&self, mod_id: &str) -> Result<lgm_core::game_id::GameId> {
         let value: String = self

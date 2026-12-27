@@ -38,6 +38,11 @@ impl Handle {
         }
     }
 
+    #[cfg(test)]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     /// Records progress now.
     pub fn report(&mut self, completed: u64, total: u64, message: &str) -> Result<()> {
         self.check()?;

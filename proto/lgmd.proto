@@ -34,6 +34,15 @@ service Lgmd {
   // UNAVAILABLE means the account could not be checked online, and only then may
   // the user choose offline play.
   rpc StartMinecraftLaunch(StartMinecraftLaunchRequest) returns (Operation);
+  // Copies or moves another launcher's instance into a native one. The
+  // operation's result_id is the new game_id.
+  rpc StartMinecraftAdoption(StartMinecraftAdoptionRequest) returns (Operation);
+  // Reads a .mrpack or CurseForge .zip without changing anything.
+  rpc PreviewMinecraftModpack(PreviewMinecraftModpackRequest) returns (MinecraftModpack);
+  // Creates a native instance from it; result_id is its game_id.
+  rpc StartMinecraftModpackImport(StartMinecraftModpackImportRequest) returns (Operation);
+  rpc GetCurseForgeKey(GetCurseForgeKeyRequest) returns (CurseForgeKey);
+  rpc SetCurseForgeKey(SetCurseForgeKeyRequest) returns (CurseForgeKey);
   rpc GetMinecraftLog(GetMinecraftLogRequest) returns (MinecraftLogExcerpt);
   rpc GetMinecraftCrashReport(GetMinecraftCrashReportRequest) returns (MinecraftCrashReport);
   rpc ListJavaRuntimes(ListJavaRuntimesRequest) returns (ListJavaRuntimesReply);
@@ -92,7 +101,10 @@ service Lgmd {
 
 // Instance-scoped actions: inspect, import, enable, remove, save_configuration,
 // apply_configuration, delete_configuration, refresh_versions, prepare, launch, recover,
-// identify_sources, refresh_sources (read-only Modrinth metadata; optional mod_id).
+// identify_sources, refresh_sources (read-only Modrinth metadata; optional mod_id),
+// set_launcher (name: direct, prism, or empty for automatic),
+// add_download (path of a file the user downloaded; mod_id assigns it to an entry of
+// manualDownloads, otherwise it is matched by its hash), skip_download (mod_id).
 // Response uses the versioned shared Minecraft DTO serialized as JSON; paths,
 // ownership and all mutations are validated exclusively by the daemon.
 message MinecraftWorkspaceRequest {
@@ -115,6 +127,51 @@ message StartMinecraftLaunchRequest {
   string account_id = 3;
   bool offline = 4;
 }
+// instance_directory repeats what the user saw, so a stale choice is refused.
+// The original of a move ends up in the Trash when it had to be copied to
+// another filesystem.
+message StartMinecraftAdoptionRequest {
+  string game_id = 1;
+  string instances_directory = 2;
+  string instance_directory = 3;
+  bool move_files = 4;
+}
+message PreviewMinecraftModpackRequest { string path = 1; }
+message MinecraftModpack {
+  // modrinth or curseforge.
+  string format = 1;
+  string name = 2;
+  string version = 3;
+  string minecraft_version = 4;
+  // vanilla, fabric, quilt, forge or neoforge.
+  string loader = 5;
+  string loader_version = 6;
+  uint32 file_count = 7;
+  // Paths the player may leave out.
+  repeated string optional_files = 8;
+  // What the user should know before importing.
+  repeated string notes = 9;
+}
+// An empty name keeps the modpack's.
+message StartMinecraftModpackImportRequest {
+  string path = 1;
+  string name = 2;
+  // From optional_files.
+  repeated string skip_files = 3;
+}
+message GetCurseForgeKeyRequest {}
+// The key itself is never returned. storage is keyring, file, environment, or
+// empty when there is no key.
+message CurseForgeKey {
+  string storage = 1;
+  // Nothing was saved: there is no desktop keyring, for the reason in detail.
+  bool storage_confirmation_required = 2;
+  string detail = 3;
+}
+// An empty key removes the saved one. allow_file_storage is the user's
+// confirmation that, without a desktop keyring, the key may be kept in an
+// unencrypted owner-only file.
+message SetCurseForgeKeyRequest { string key = 1; bool allow_file_storage = 2; }
 // Whole lines of a session's game output from a position on. Continue with the
 // reply's end; an unchanged end means there is nothing new. from_end ignores
 // the position and starts near the newest output.
@@ -289,6 +346,8 @@ message MinecraftInstance {
   bool can_launch = 14;
   // Unix seconds of the last recorded start; zero is unknown.
   uint64 last_played = 15;
+  // How a launch would happen now: direct, prism, or empty when it cannot.
+  string launcher = 16;
 }
 message MinecraftCapabilities {
   bool can_edit_metadata = 1;

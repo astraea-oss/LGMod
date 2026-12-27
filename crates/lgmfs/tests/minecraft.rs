@@ -101,6 +101,7 @@ impl Fixture {
             .map(|kind| {
                 let root = game.join(kind);
                 RootProjection {
+                    create: false,
                     baseline: ObservedBaseline::capture(&root).unwrap(),
                     root,
                     files: if kind == "mods" {

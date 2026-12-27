@@ -88,14 +88,20 @@ pub(crate) fn read_instance(directory: &Path, instance_id: &str) -> Result<Minec
         .find_map(|(prefix, kind)| Some((kind, declared.name.strip_prefix(prefix)?)));
         match recognized {
             Some((kind, version)) => {
-                // Names look like fabric-0.16.0-1.21.1 or forge-47.4.0.
+                // Names look like fabric-0.16.0-1.21.1, forge-47.4.0 or
+                // neoforge-1.20.1-47.1.84.
                 let version = version
                     .strip_suffix(&format!("-{}", profile.game_version))
                     .unwrap_or(version);
-                loader = Some(ModLoader {
-                    kind,
-                    version: declared.forge_version.unwrap_or_else(|| version.into()),
-                })
+                let version = version
+                    .strip_prefix(&format!("{}-", profile.game_version))
+                    .unwrap_or(version);
+                // Its forgeVersion is not Fabric's or Quilt's own version.
+                let version = declared
+                    .forge_version
+                    .filter(|_| matches!(kind, Loader::Forge | Loader::NeoForge))
+                    .unwrap_or_else(|| version.into());
+                loader = Some(ModLoader { kind, version })
             }
             None => warnings.push(unclassified_warning(&declared.name)),
         }

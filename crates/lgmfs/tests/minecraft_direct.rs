@@ -40,6 +40,8 @@ int main(int count, char **arguments) {
 }
 "#;
 
+const METADATA: &str = r#"{"gameTypeID":432,"name":"Pack","gameVersion":"1.21.1"}"#;
+
 struct Fixture {
     root: tempfile::TempDir,
     plan: Plan,
@@ -90,6 +92,7 @@ impl Fixture {
             .map(|kind| {
                 let root = game.join(kind);
                 RootProjection {
+                    create: false,
                     baseline: ObservedBaseline::capture(&root).unwrap(),
                     root,
                     files: (kind == "mods")
@@ -129,6 +132,43 @@ impl Fixture {
             root,
             worker: None,
         }
+    }
+    /// A CurseForge instance without any of the folders that LGMod mounts over.
+    fn external(script: &str) -> Self {
+        let mut fixture = Self::new(script);
+        let instances = fixture.root.path().join("Instances");
+        fs::create_dir(&instances).unwrap();
+        let directory = instances.join("pack");
+        fs::rename(fixture.game(), &directory).unwrap();
+        for folder in minecraft_native::PAYLOAD_FOLDERS {
+            fs::remove_dir_all(directory.join(folder)).unwrap();
+        }
+        fs::write(directory.join("minecraftinstance.json"), METADATA).unwrap();
+        let instance = lgm_core::minecraft_instance::discover_external(&instances)
+            .unwrap()
+            .instances
+            .remove(0);
+        fixture.plan.metadata_sha256 = runtime::metadata_hash(&instance).unwrap();
+        for (root, kind) in fixture
+            .plan
+            .roots
+            .iter_mut()
+            .zip(minecraft_native::PAYLOAD_FOLDERS)
+        {
+            root.root = instance.instance_directory.join(kind);
+            root.baseline = ObservedBaseline::absent(&root.root).unwrap();
+            root.create = true;
+        }
+        fixture.plan.instance = instance;
+        fixture
+    }
+    fn assert_no_folder_left(&self) {
+        for root in &self.plan.roots {
+            assert!(root.root.symlink_metadata().is_err(), "{root:?}");
+        }
+        assert_eq!(self.read("minecraftinstance.json"), METADATA);
+        let reservations = ReservationStore::open(&self.plan.reservation_dir).unwrap();
+        assert!(reservations.list().unwrap().is_empty());
     }
     fn direct(&mut self) -> &mut DirectLaunch {
         self.plan.direct.as_mut().unwrap()
@@ -301,6 +341,52 @@ sleep 1
     let manifest =
         minecraft_native::read_manifest(&instance.instance_directory, &instance.instance_id);
     assert!(manifest.unwrap().last_played > 0);
+}
+
+#[test]
+#[ignore = "requires /dev/fuse, fusermount3 and cc; isolated fixture only"]
+fn an_external_instance_plays_in_place_and_keeps_none_of_the_mount_folders() {
+    let mut fixture = Fixture::external(
+        "cp mods/imported.jar config/seen.jar\nls -d resourcepacks shaderpacks > config/seen\n\
+         echo changed > options.txt\nsleep 1\n",
+    );
+    fixture.start();
+    fixture.wait("finished");
+    assert_eq!(fixture.read("config/seen.jar"), "imported");
+    assert_eq!(fixture.read("config/seen"), "resourcepacks\nshaderpacks\n");
+    assert_eq!(fixture.read("options.txt"), "changed\n");
+    fixture.assert_no_folder_left();
+}
+
+#[test]
+#[ignore = "requires /dev/fuse, fusermount3 and cc; isolated fixture only"]
+fn folders_made_for_a_session_are_removed_by_recovery_but_foreign_ones_stay() {
+    let mut fixture = Fixture::external("sleep 60\n");
+    fixture.start();
+    fixture.wait("running");
+    let worker = fixture.worker.as_mut().unwrap();
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+    for game in runtime::java_processes(&fixture.game()).unwrap() {
+        unsafe { libc::kill(game.pid as i32, libc::SIGKILL) };
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !runtime::java_processes(&fixture.game()).unwrap().is_empty() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    lgmfs::minecraft::recover(&fixture.plan).unwrap();
+    fixture.assert_no_folder_left();
+
+    // Created by someone else between preparing and starting.
+    let mut fixture = Fixture::external("true\n");
+    let shaders = fixture.game().join("shaderpacks");
+    fs::create_dir(&shaders).unwrap();
+    fixture.start();
+    let failed = fixture.wait("failed");
+    assert!(failed.detail.contains("prepare again"), "{failed:?}");
+    assert!(shaders.is_dir());
+    assert!(!fixture.game().join("mods").exists());
 }
 
 #[test]

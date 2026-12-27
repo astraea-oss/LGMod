@@ -65,10 +65,46 @@ pub fn recover(plan: &Plan) -> Result<()> {
             }
         }
     }
+    remove_created_roots(plan)?;
     if let Some(direct) = &plan.direct {
         let _ = fs::remove_dir_all(&direct.natives_directory);
     }
     ReservationStore::open(&plan.reservation_dir)?.release(&plan.session_id, &plan.token)?;
+    Ok(())
+}
+const CREATED_ROOTS: &str = "minecraft-created-roots.json";
+/// Creates the missing folders to mount over, and remembers exactly those.
+fn create_roots(plan: &Plan) -> Result<()> {
+    let mut created: Vec<(PathBuf, u64)> = Vec::new();
+    for root in plan.roots.iter().filter(|root| root.create) {
+        fs::create_dir(&root.root)
+            .with_context(|| format!("create {} for this session", root.root.display()))?;
+        created.push((root.root.clone(), root.root.symlink_metadata()?.ino()));
+        lgm_core::session_report::write_atomic(&plan.session_dir.join(CREATED_ROOTS), &created)?;
+    }
+    Ok(())
+}
+/// Removes them again, unless something was put there. A folder that anyone
+/// else created stays, even when it is empty.
+fn remove_created_roots(plan: &Plan) -> Result<()> {
+    let Ok(file) =
+        lgm_core::minecraft::plain_file(&plan.session_dir.join(CREATED_ROOTS), 1024 * 1024)
+    else {
+        return Ok(());
+    };
+    let created: Vec<(PathBuf, u64)> = serde_json::from_reader(file)?;
+    for (path, inode) in created {
+        if plan
+            .roots
+            .iter()
+            .any(|root| root.create && root.root == path)
+            && path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir() && metadata.ino() == inode)
+        {
+            let _ = fs::remove_dir(&path);
+        }
+    }
     Ok(())
 }
 type Attributes = (u64, u64, u64, i64, i64, u32);
@@ -334,6 +370,7 @@ pub fn run(path: &Path, expected_hash: &str) -> Result<()> {
             std::slice::from_ref(&plan.instance.instance_directory),
         )?;
         plan.validate()?;
+        create_roots(&plan)?;
         let mut backing = Vec::new();
         for (index, root) in plan.roots.iter().enumerate() {
             if identity_for(&root.root)?.is_some() {
@@ -427,7 +464,12 @@ pub fn run(path: &Path, expected_hash: &str) -> Result<()> {
         recover(&plan)?;
         // Complete hash validation after unmount detects changes through retained external handles.
         for root in &plan.roots {
-            if !root.baseline.verify()?.is_clean() {
+            let intact = if root.create {
+                root.root.symlink_metadata().is_err()
+            } else {
+                root.baseline.verify()?.is_clean()
+            };
+            if !intact {
                 bail!(
                     "Underlying files changed during play. Original content requires review; do not reuse this plan"
                 );

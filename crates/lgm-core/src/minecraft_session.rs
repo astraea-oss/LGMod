@@ -22,6 +22,10 @@ pub struct RootProjection {
     pub root: PathBuf,
     pub baseline: ObservedBaseline,
     pub files: Vec<FileProjection>,
+    /// The folder is missing. The session creates it, only to mount over it,
+    /// and removes it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Plan {
@@ -264,11 +268,17 @@ impl Plan {
             {
                 bail!("Unapproved or duplicate Minecraft projection root");
             }
-            if root.root.symlink_metadata()?.file_type().is_symlink() {
-                bail!("Projection root is a symlink");
-            }
-            if root.baseline.root != root.root || !root.baseline.verify()?.is_clean() {
-                bail!("Underlying instance files changed; prepare again");
+            if root.create {
+                if root.root.symlink_metadata().is_ok() {
+                    bail!("A mod or pack folder appeared; prepare again");
+                }
+            } else {
+                if root.root.symlink_metadata()?.file_type().is_symlink() {
+                    bail!("Projection root is a symlink");
+                }
+                if root.baseline.root != root.root || !root.baseline.verify()?.is_clean() {
+                    bail!("Underlying instance files changed; prepare again");
+                }
             }
             let mut destinations = std::collections::BTreeSet::new();
             for file in &root.files {

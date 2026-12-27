@@ -94,13 +94,13 @@ impl Origin {
         let native = self == Self::Native;
         Capabilities {
             can_edit_metadata: native,
-            can_launch_direct: native,
+            can_launch_direct: true,
             can_launch_prism: self == Self::Prism,
             can_adopt: !native,
         }
     }
-    /// The preferred launch backend. Prism is only a fallback for instances the
-    /// direct backend does not support.
+    /// The preferred launch backend. Prism is only a fallback: for instances the
+    /// direct backend does not support, or when the user chooses it.
     pub fn launch_mode(self) -> LaunchMode {
         let capabilities = self.capabilities();
         if capabilities.can_launch_direct {
@@ -244,14 +244,14 @@ mod tests {
             (
                 "prism:pack",
                 Origin::Prism,
-                [false, false, true, true],
-                LaunchMode::Prism,
+                [false, true, true, true],
+                LaunchMode::MinecraftDirect,
             ),
             (
                 "curseforge:pack",
                 Origin::CurseForge,
-                [false, false, false, true],
-                LaunchMode::Unavailable,
+                [false, true, false, true],
+                LaunchMode::MinecraftDirect,
             ),
         ] {
             assert_eq!(Origin::of(&id.parse().unwrap()), Some(origin));

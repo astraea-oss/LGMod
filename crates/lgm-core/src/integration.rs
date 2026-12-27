@@ -339,10 +339,10 @@ mod tests {
             ["-applaunch", "1091500", "--launcher-skip"]
         );
         assert_eq!(cp.nexus_domain(), Some("cyberpunk2077"));
-        assert_eq!(prism.launch_mode(), LaunchMode::Prism);
+        assert_eq!(prism.launch_mode(), LaunchMode::MinecraftDirect);
         for (id, mode) in [
             ("minecraft:pack", LaunchMode::MinecraftDirect),
-            ("curseforge:pack", LaunchMode::Unavailable),
+            ("curseforge:pack", LaunchMode::MinecraftDirect),
             ("steam:1086940", LaunchMode::Unavailable),
         ] {
             assert_eq!(Integration::parse(id).unwrap().launch_mode(), mode, "{id}");
