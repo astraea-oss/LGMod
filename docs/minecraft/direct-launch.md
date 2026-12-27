@@ -48,8 +48,8 @@ exit code is not known in that case, and the log ends where the worker died.
 Each file is checked against its published SHA-1 (and size) before a rename puts
 it there. Metadata without a SHA-1 is covered by Maven's `.sha1` file or, when
 there is none, by an HTTPS download from an official host whose own hash is then
-remembered. Later launches compare the size only; delete a damaged file to have
-it downloaded again.
+remembered. Later launches check the SHA-1 again and replace a damaged file. For
+assets, thousands of sounds and pictures, they compare the size only.
 
 ## Java arguments
 
