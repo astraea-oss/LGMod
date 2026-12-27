@@ -207,6 +207,8 @@ were removed afterwards.
   and unreadable descriptors block preparation. Declared version mismatches and
   unsupported range syntax remain explicit warnings requiring a per-preparation
   override. Optional dependencies and declared incompatibilities are distinguished.
+  Native instances compare a mod's Java requirement with the Java LGMod will
+  choose. On Quilt, a required Fabric Loader is a warning, not a missing mod.
   Complex Quilt dependency alternatives need review, not an invented success.
 - **Refresh Minecraft versions** retrieves Mojang's public version manifest only,
   without sending instance data. Snapshot ordering uses that cached manifest;

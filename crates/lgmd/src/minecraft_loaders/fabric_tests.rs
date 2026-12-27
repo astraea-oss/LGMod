@@ -230,7 +230,8 @@ async fn a_loader_version_that_does_not_exist_is_explained() {
 async fn a_profile_that_would_start_something_else_is_refused_and_not_saved() {
     let world = World::new();
     let loader = chosen(Loader::Fabric, "1.0");
-    let changes: [(&str, fn(&mut Value)); 4] = [
+    type Change = fn(&mut Value);
+    let changes: [(&str, Change); 4] = [
         ("Minecraft 1.20.1", |p| p["inheritsFrom"] = json!("1.20.1")),
         ("does not say", |p| {
             p.as_object_mut().unwrap().remove("inheritsFrom");
