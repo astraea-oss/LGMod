@@ -424,6 +424,21 @@ fn inspect_zip<R: Read + Seek>(
         }
     }
     if out.is_empty() && depth == 0 {
+        // Libraries and services of the loader itself, such as the one that
+        // starts Essential, declare no mod.
+        let service = matches!(
+            manifest_fields.get("FMLModType").map(String::as_str),
+            Some("LIBRARY" | "GAMELIBRARY" | "LANGPROVIDER")
+        ) || names.iter().any(|name| {
+            name.strip_prefix("META-INF/services/").is_some_and(|api| {
+                api.starts_with("cpw.mods.modlauncher.api.")
+                    || api.starts_with("net.minecraftforge.forgespi.")
+                    || api.starts_with("net.neoforged.neoforgespi.")
+            })
+        });
+        if service && matches!(loader, Some(Loader::Forge | Loader::NeoForge)) {
+            return Ok(out);
+        }
         if names.contains("plugin.yml") || names.contains("paper-plugin.yml") {
             bail!("Server plugin descriptor found; this archive is not a supported client mod");
         }
@@ -1438,6 +1453,29 @@ mod tests {
                 [("b".to_owned(), severity.to_owned())]
             );
         }
+    }
+    #[test]
+    fn loader_libraries_and_services_need_no_mod_descriptor() {
+        let inspect = |loader, name: &str, content: &str| {
+            let bytes = jar(&[(name, content.into())]);
+            inspect_zip(Cursor::new(bytes), 0, &mut 0, Some(loader))
+        };
+        let manifest = "Manifest-Version: 1.0\nFMLModType: LIBRARY\n";
+        let service = "META-INF/services/cpw.mods.modlauncher.api.ITransformationService";
+        for loader in [Loader::Forge, Loader::NeoForge] {
+            assert!(
+                inspect(loader, "META-INF/MANIFEST.MF", manifest)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                inspect(loader, service, "example.Service")
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(inspect(loader, "META-INF/MANIFEST.MF", "FMLModType: MOD\n").is_err());
+        }
+        assert!(inspect(Loader::Fabric, service, "example.Service").is_err());
     }
     #[test]
     fn supports_ranges_without_inventing_snapshot_ordering() {

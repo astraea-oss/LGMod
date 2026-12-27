@@ -611,6 +611,33 @@ async fn a_native_instance_plays_without_prism_with_a_loader_and_a_mod() {
     }
 }
 
+async fn imported(service: &DaemonService, path: String) -> MinecraftInstance {
+    let operation = minecraft_workspace::modpack::start(
+        service.paths.clone(),
+        service.database.clone(),
+        service.curseforge.clone(),
+        minecraft_workspace::modpack::Sources::official().unwrap(),
+        lgm_proto::daemon::StartMinecraftModpackImportRequest {
+            path,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let done = loop {
+        let now = service
+            .database
+            .get_operation(&operation.id)
+            .unwrap()
+            .unwrap();
+        if !matches!(now.state.as_str(), "queued" | "running") {
+            break now;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    println!("{}: {}", done.state, done.message);
+    crate::minecraft::resolve(&service.paths, &done.result_id.unwrap(), "").unwrap()
+}
+
 /// The real game, for a person to watch on a private display: Mojang's demo
 /// mode, which needs no account. Only this test can start it. It uses the
 /// official servers and the ordinary install, projection and launch.
@@ -623,15 +650,16 @@ async fn a_native_instance_plays_without_prism_with_a_loader_and_a_mod() {
 ///
 /// `LGMOD_LIVE_LOADER=fabric:0.20.1` adds a loader, and `LGMOD_LIVE_MODS` the
 /// jars of that many mods, separated by colons.
+/// `LGMOD_LIVE_MODPACK=/some/pack.mrpack` imports that modpack instead of
+/// creating an instance of `LGMOD_LIVE_DEMO`.
 /// Old Forge (until 1.12.2) refuses demo mode and ends with "DEMO MODE DETECTED",
 /// which is as far as it can be checked here.
 ///
 /// `LGMOD_LIVE_CRASH=1` ends with a crash of Java after its worker died.
 #[tokio::test]
-#[ignore = "downloads and starts the real game; needs LGMOD_LIVE_DEMO and a private display"]
+#[ignore = "downloads and starts the real game; needs LGMOD_LIVE_DEMO or LGMOD_LIVE_MODPACK and a private display"]
 async fn live_demo() {
     use lgm_core::{credentials::Secret, minecraft_profile::Profile};
-    let version = std::env::var("LGMOD_LIVE_DEMO").unwrap();
     let root = PathBuf::from(std::env::var("LGMOD_LIVE_DATA").unwrap());
     assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
     let (_temp, mut paths, database, _) = crate::minecraft_workspace::tests::setup();
@@ -639,23 +667,29 @@ async fn live_demo() {
     lgm_core::paths::secure_directory(&root).unwrap();
     paths.data_dir = root;
     let service = DaemonService::fixture(paths, database);
-    let loader = std::env::var("LGMOD_LIVE_LOADER").ok().map(|chosen| {
-        let (kind, version) = chosen.split_once(':').unwrap();
-        ModLoader {
-            kind: kind.parse().unwrap(),
-            version: version.into(),
+    let instance = match std::env::var("LGMOD_LIVE_MODPACK") {
+        Ok(pack) => imported(&service, pack).await,
+        Err(_) => {
+            let loader = std::env::var("LGMOD_LIVE_LOADER").ok().map(|chosen| {
+                let (kind, version) = chosen.split_once(':').unwrap();
+                ModLoader {
+                    kind: kind.parse().unwrap(),
+                    version: version.into(),
+                }
+            });
+            minecraft_native::create(
+                &minecraft_native::instances_directory(&service.paths.data_dir),
+                &NewInstance {
+                    name: "Demo".into(),
+                    minecraft_version: std::env::var("LGMOD_LIVE_DEMO").unwrap(),
+                    loader,
+                },
+                |_| Ok(true),
+            )
+            .unwrap()
         }
-    });
-    let instance = minecraft_native::create(
-        &minecraft_native::instances_directory(&service.paths.data_dir),
-        &NewInstance {
-            name: "Demo".into(),
-            minecraft_version: version.clone(),
-            loader: loader.clone(),
-        },
-        |_| Ok(true),
-    )
-    .unwrap();
+    };
+    let (version, loader) = (instance.minecraft_version.clone(), instance.loader.clone());
     let mods = std::env::var_os("LGMOD_LIVE_MODS").unwrap_or_default();
     for jar in std::env::split_paths(&mods).filter(|jar| !jar.as_os_str().is_empty()) {
         let snapshot = import_jar(&service, &instance, &jar);
