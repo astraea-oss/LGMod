@@ -470,7 +470,8 @@ async fn live_demo() {
         |_| Ok(true),
     )
     .unwrap();
-    for jar in std::env::split_paths(&std::env::var_os("LGMOD_LIVE_MODS").unwrap_or_default()) {
+    let mods = std::env::var_os("LGMOD_LIVE_MODS").unwrap_or_default();
+    for jar in std::env::split_paths(&mods).filter(|jar| !jar.as_os_str().is_empty()) {
         let snapshot = import_jar(&service, &instance, &jar);
         println!("{}: {:#}", jar.display(), snapshot["inventory"]["issues"]);
     }

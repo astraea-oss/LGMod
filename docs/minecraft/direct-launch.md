@@ -89,3 +89,6 @@ Run it on a private X display (such as Xvfb), never on the desktop.
 
 Checked this way with software rendering: 1.12.2 (Java 8) and 1.21.1 (Java 21)
 reached their menus, 26.3 (Java 25) its loading screen.
+Forge 1.13.2 (Java 8), Forge 1.20.1 with the mod Just Enough Items and NeoForge
+1.21.1 with the mod Jade reached their menus as well. Forge 1.16.5 (Java 8) and
+NeoForge 26.3 were stopped at their loading screens.
