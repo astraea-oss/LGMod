@@ -1109,6 +1109,7 @@ mod tests {
             }),
             java_override: None,
             last_played: 0,
+            unclassified: false,
             warnings: vec![],
         }
     }

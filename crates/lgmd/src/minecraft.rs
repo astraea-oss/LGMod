@@ -310,6 +310,7 @@ fn summary(
         }
         .into(),
         loader: instance.loader_label().into(),
+        loader_id: instance.loader_id().into(),
         instance_directory: path(Some(&instance.instance_directory)),
         game_directory: path(instance.game_directory.as_ref()),
         java_override: path(instance.java_override.as_ref()),

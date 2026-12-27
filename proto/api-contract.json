@@ -919,6 +919,11 @@
         "name": "launcher",
         "type": "string",
         "repeated": false
+      },
+      "17": {
+        "name": "loader_id",
+        "type": "string",
+        "repeated": false
       }
     },
     "MinecraftCapabilities": {

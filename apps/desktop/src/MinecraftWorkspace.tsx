@@ -1,8 +1,8 @@
-import {useCallback,useEffect,useRef,useState,type ReactNode} from 'react';
+import {useCallback,useEffect,useMemo,useRef,useState,type ReactNode} from 'react';
 import {ModTable} from './ModTable';
 import {ModrinthDetails} from './ModrinthDetails';
 import {AnchoredMenu,DeleteModDialog,ModContextMenu,type ModMenuTarget} from './ModActions';
-import {instanceOwner,launcherLabel,launcherSummary,minecraftModColumns,defaultMinecraftModColumns,normaliseMinecraftModColumns,minecraftModRows,selectMinecraftMods,runMinecraftWorkspaceAction,summariseSourceIdentification,openMinecraftModrinthPage,type MinecraftModRow,type MinecraftInstance,type MinecraftWorkspaceSnapshot} from './minecraft.ts';
+import {instanceOwner,launcherLabel,launcherSummary,minecraftModColumns,defaultMinecraftModColumns,normaliseMinecraftModColumns,minecraftModRows,selectMinecraftMods,runMinecraftWorkspaceAction,summariseSourceIdentification,openMinecraftModrinthPage,type MinecraftModRow,type MinecraftInstance,type MinecraftWorkspaceSnapshot,type Workspace} from './minecraft.ts';
 import {javaLabel} from './minecraft-instances.ts';
 import {MinecraftSettings} from './MinecraftSettings';
 import {MinecraftDownloads} from './MinecraftDownloads';
@@ -24,6 +24,7 @@ const PlusIcon=()=> <ActionIcon><path d="M12 5v14M5 12h14"/></ActionIcon>;
 const MoreIcon=()=> <ActionIcon><circle className="filled" cx="5.5" cy="12" r="1.2"/><circle className="filled" cx="12" cy="12" r="1.2"/><circle className="filled" cx="18.5" cy="12" r="1.2"/></ActionIcon>;
 export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:setTab,onArchive,onChanged,onAdopted,transport=tauriTransport}:{instance:MinecraftInstance;instancesDirectory:string;tab:string;onTabChange:(tab:string)=>void;onArchive:()=>void;onChanged:()=>Promise<unknown>;onAdopted:(created:{gameId:GameId;message:string})=>void;transport?:DesktopTransport}) {
   const owner=instanceOwner(instance),launchSupported=instance.capabilities.canLaunchDirect||instance.capabilities.canLaunchPrism;
+  const workspace=useMemo<Workspace>(()=>({gameId:instance.gameId,instancesDirectory}),[instance.gameId,instancesDirectory]);
   const [snapshot,setSnapshot]=useState<Snapshot|null>(null);
   const [menuOpen,setMenuOpen]=useState(false),[importMenu,setImportMenu]=useState(false);
   const [filter,setFilter]=useState('all'),[configurationsOpen,setConfigurationsOpen]=useState(false);
@@ -52,10 +53,10 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
   const action=useCallback(async(action:string,extra:Record<string,unknown>={},quiet=false)=>{
     if(working.current)return;
     working.current=true;const current=++sequence.current;if(!quiet){setBusy(true);setError('');}
-    try{const result=await runMinecraftWorkspaceAction(transport,instance.gameId,instancesDirectory,action,extra);if(mounted.current&&current===sequence.current){setSnapshot(result);if(!quiet)setError('');}return result;}
+    try{const result=await runMinecraftWorkspaceAction(transport,workspace,action,extra);if(mounted.current&&current===sequence.current){setSnapshot(result);if(!quiet)setError('');}return result;}
     catch(failure){if(mounted.current&&current===sequence.current)setError(String(failure));}
     finally{if(current===sequence.current){working.current=false;if(mounted.current&&!quiet)setBusy(false);}}
-  },[instance.gameId,instancesDirectory,transport]);
+  },[workspace,transport]);
   const refreshQuietly=useCallback(()=>action('inspect',{},true),[action]);
   useEffect(()=>{mounted.current=true;working.current=false;void action('inspect');return()=>{mounted.current=false;sequence.current++;};},[action]);
   const [launch,setLaunch]=useState<OperationSummary|null>(null),[launchPending,setLaunchPending]=useState(false);
@@ -76,7 +77,7 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
   const direct=snapshot?.launcher==='direct';
   const [adopting,setAdopting]=useState(false);
   const missingDownloads=(snapshot?.manualDownloads??[]).filter(download=>download.required).length;
-  const play=()=>{if(direct)void followLaunch(callbacks=>launchMinecraft(transport,{gameId:instance.gameId,instancesDirectory},callbacks));else void action('launch').then(started=>{if(!started)void action('inspect',{},true);});};
+  const play=()=>{if(direct)void followLaunch(callbacks=>launchMinecraft(transport,workspace,callbacks));else void action('launch').then(started=>{if(!started)void action('inspect',{},true);});};
   const cancelLaunch=async()=>{if(!launch)return;try{await cancelOperation(transport,launch.id);}catch(failure){setError(String(failure));}};
   const progress=launch&&launchProgress(launch);
   const active=!!snapshot?.session&&!finished.has(snapshot.session.state);
@@ -97,7 +98,7 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
       if(result&&mounted.current){setSourceNotice(summariseSourceIdentification(result,modId));}
     } finally {if(mounted.current)setIdentifying(false);}
   };
-  const openSource=async(row:MinecraftModRow,version:boolean)=>{try{await openMinecraftModrinthPage(transport,instance.gameId,instancesDirectory,row.id,version);}catch(failure){setError(String(failure));}};
+  const openSource=async(row:MinecraftModRow,version:boolean)=>{try{await openMinecraftModrinthPage(transport,workspace,row.id,version);}catch(failure){setError(String(failure));}};
   const canPrepare=!locked&&snapshot.canLaunch&&missingDownloads===0&&blockers.length===0&&(warnings.length===0||override);
   const enabledCount=allRows.filter(row=>row.enabled).length;
   const playLabel=launching?'Starting…':active?(['starting','preparing','launching'].includes(snapshot?.session?.state||'')?'Starting…':snapshot?.session?.state==='recovery_required'?'Recovery needed':'Session active'):enabledCount===0?'Play unmodded':'Play modded';
@@ -134,7 +135,7 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
     {launching&&<div className="mc-session" role="status"><strong>Starting Minecraft</strong><span>{launch?.message||'Checking your account…'}{progress!=null&&` · ${progress}%`}</span>{launch&&<button className="button small" disabled={launch.cancelRequested} onClick={()=>void cancelLaunch()}>{launch.cancelRequested?'Cancelling…':'Cancel'}</button>}</div>}
     {!launching&&snapshot?.session&&<div className={`mc-session ${snapshot.session.state==='recovery_required'?'mc-warning':''}`} role="status"><strong>{snapshot.session.state.replaceAll('_',' ')}</strong><span>{snapshot.session.detail}</span>{['recovery_required','launching'].includes(snapshot.session.state)&&<button className="button small" disabled={busy} onClick={()=>void recover()}>{snapshot.session.state==='launching'?'Cancel launch':'Recover session'}</button>}{!!snapshot.session.crashReports?.length&&tab!=='output'&&<button className="button small" onClick={()=>setTab('output')}>Show crash report</button>}</div>}
     {snapshot?.adoptionOperation&&!adopting&&<div className="mc-session" role="status"><strong>Adoption in progress</strong><span>LGMod is taking over this instance. It cannot be changed until that is done.</span></div>}
-    {snapshot&&<MinecraftDownloads snapshot={snapshot} gameId={instance.gameId} instancesDirectory={instancesDirectory} locked={locked} transport={transport} onSkip={modId=>void action('skip_download',{modId})} onChanged={refreshQuietly}/>}
+    {snapshot&&<MinecraftDownloads snapshot={snapshot} workspace={workspace} locked={locked} transport={transport} onSkip={modId=>void action('skip_download',{modId})} onChanged={refreshQuietly}/>}
     {adopting&&<AdoptDialog instance={instance} instancesDirectory={instancesDirectory} transport={transport} onCancel={()=>{setAdopting(false);void action('inspect');}} onAdopted={onAdopted}/>}
     <nav className="tab-row" aria-label="Minecraft instance sections"><div className="tabs" role="tablist">{['overview','mods','dependencies','output','settings'].map(value=><button key={value} role="tab" aria-selected={tab===value} aria-controls={`mc-${value}`} className={tab===value?'active':''} onClick={()=>setTab(value)}>{value[0].toUpperCase()+value.slice(1)}{value==='dependencies'&&issues.length>0?` (${issues.length})`:''}</button>)}</div>{tab==='mods'&&<><span className="spacer"/><select className="mod-filter" aria-label="Filter mods" value={filter} onChange={event=>setFilter(event.target.value)}><option value="all">All mods</option><option value="enabled">Enabled</option><option value="disabled">Disabled</option><option value="unidentified">Unidentified</option></select>{addControls}</>}</nav>
     {tab==='overview'&&<section className="mc-overview" id="mc-overview" role="tabpanel" aria-label="Instance overview">
@@ -165,7 +166,7 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
       {!issues.length?<div className="empty mc-empty" role="status"><strong>{active?'Dependency checks are frozen for this session':snapshot?'No dependency issues found':'Reading dependencies…'}</strong></div>:<table className="mc-mod-table" aria-label="Dependency issues"><thead><tr><th>Required by</th><th>Dependency</th><th>Required / installed</th><th>Issue</th></tr></thead><tbody>{issues.map((issue,index)=><tr key={index}><td>{issue.owner}</td><td>{issue.dependency}</td><td><code>{/^"[^"]*"$/.test(issue.requirement)?issue.requirement.slice(1,-1):issue.requirement}</code><small>{issue.installed||'Not present'}</small></td><td><span className={`mc-status ${issue.severity==='blocker'?'warning':''}`}>{issue.severity}</span><small>{issue.detail}</small></td></tr>)}</tbody></table>}
       <details className="mc-dependency-details"><summary>Declared dependencies</summary>{jars.filter(j=>j.enabled).flatMap(j=>j.mods).map(m=><div key={m.id}><strong>{m.name||m.id}</strong>{m.dependencies.length?m.dependencies.map((d,i)=><p key={i}>{d.id} · <code>{JSON.stringify(d.range)}</code> · {d.kind}</p>):<p>No declared dependencies</p>}</div>)}</details>
     </section>}
-    {tab==='settings'&&<MinecraftSettings instance={instance} snapshot={snapshot} instancesDirectory={instancesDirectory} locked={locked} transport={transport} onSaved={()=>Promise.all([onChanged(),action('inspect')])}/>}
+    {tab==='settings'&&<MinecraftSettings instance={instance} snapshot={snapshot} workspace={workspace} locked={locked} transport={transport} onSaved={()=>Promise.all([onChanged(),action('inspect')])}/>}
     {tab==='output'&&<section id="mc-output" role="tabpanel" aria-label="Instance session output" className="mc-workspace-panel">{snapshot?.session?<MinecraftOutput key={snapshot.session.id} gameId={instance.gameId} session={snapshot.session} active={active} logged={direct} transport={transport}/>:<div className="empty mc-empty">No LGMod session yet</div>}</section>}
   </>;
 }

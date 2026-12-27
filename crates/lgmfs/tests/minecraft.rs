@@ -94,6 +94,7 @@ impl Fixture {
             loader: None,
             java_override: None,
             last_played: 0,
+            unclassified: false,
             warnings: vec![],
         };
         let roots = ["mods", "resourcepacks", "shaderpacks"]

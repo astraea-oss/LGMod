@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   createMinecraftInstance,
   formatJvmArguments,
+  instanceDraft,
   instanceDraftProblem,
   javaLabel,
   loadLoaderVersions,
@@ -40,6 +41,13 @@ test("a new instance needs a name, a version and a complete loader choice", asyn
   ]);
   await assert.rejects(createMinecraftInstance(transport, { ...draft, name: "" }), /name/);
   assert.equal(calls.length, 2);
+});
+
+test("an instance is edited with its own loader, and an unconfirmed one must be chosen", () => {
+  const saved = { name: "My pack", minecraftVersion: "1.21.1", loader: "NeoForge", loaderId: "neoforge", loaderVersion: "21.1.231" } as MinecraftInstance;
+  assert.equal(instanceDraft(saved).loader, "neoforge");
+  const unconfirmed = instanceDraft({ ...saved, loader: "Unconfirmed", loaderId: "", loaderVersion: "" });
+  assert.match(instanceDraftProblem(unconfirmed)!, /mod loader/);
 });
 
 test("editing an instance sends its identity with the complete new metadata", async () => {
@@ -124,7 +132,7 @@ test("memory sliders follow installed memory without hiding a saved value", () =
 
 test("saving runtime settings names the instance and its external folder", async () => {
   const { transport, calls } = createFakeTransport({ handlers: { set_minecraft_runtime_settings: () => undefined } });
-  await saveRuntimeSettings(transport, "prism:pack", "/prism/instances", automatic);
+  await saveRuntimeSettings(transport, { gameId: "prism:pack", instancesDirectory: "/prism/instances" }, automatic);
   assert.deepEqual(calls, [
     {
       command: "set_minecraft_runtime_settings",

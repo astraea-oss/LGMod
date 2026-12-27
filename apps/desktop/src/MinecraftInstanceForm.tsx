@@ -1,5 +1,5 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useId, useState } from "react";
+import { Modal } from "./Modal";
 import {
   createMinecraftInstance,
   emptyInstanceDraft,
@@ -12,9 +12,8 @@ import {
   openForgeSupportPage,
   selectableVersions,
   type InstanceDraft,
-  type LoaderId,
 } from "./minecraft-instances.ts";
-import type { DesktopTransport, MinecraftInstance, MinecraftLoaderVersion, MinecraftVersion } from "./transport.ts";
+import type { DesktopTransport, LoaderId, MinecraftInstance, MinecraftLoaderVersion, MinecraftVersion } from "./transport.ts";
 
 /** Name, Minecraft version and loader; shared by creation and settings. */
 export function InstanceFields({ draft, onChange, disabled, transport, autoFocus = false }: {
@@ -71,10 +70,11 @@ export function InstanceFields({ draft, onChange, disabled, transport, autoFocus
     <div className="mc-form-pair">
       <label className="field"><span>Mod loader</span>
         <select value={draft.loader} disabled={disabled} onChange={(event) => onChange({ ...draft, loader: event.target.value as LoaderId, loaderVersion: "" })}>
+          {!draft.loader && <option value="" disabled>Choose a loader</option>}
           {loaderChoices.map((choice) => <option key={choice.id} value={choice.id}>{choice.label}</option>)}
         </select>
       </label>
-      {draft.loader !== "vanilla" && <label className="field"><span>{loaderName(draft.loader)} version</span>
+      {draft.loader && draft.loader !== "vanilla" && <label className="field"><span>{loaderName(draft.loader)} version</span>
         {loaderVersions?.length
           ? <select value={draft.loaderVersion} disabled={disabled} onChange={(event) => onChange({ ...draft, loaderVersion: event.target.value })}>
             <option value="" disabled>Choose a version</option>
@@ -84,7 +84,7 @@ export function InstanceFields({ draft, onChange, disabled, transport, autoFocus
       </label>}
     </div>
     {draft.loader === "forge" && <p className="muted">Ads on Forge’s download page pay for its development, and LGMod skips that page. Please consider <a href={forgeSupportPage} onClick={(event) => { event.preventDefault(); setLoaderNotice(""); openForgeSupportPage(transport).catch((failure) => setLoaderNotice(String(failure))); }}>supporting Forge on Patreon</a>.</p>}
-    {loaderVersions && !loaderVersions.length && <p className="muted" role="status">{loaderName(draft.loader)} lists no versions for Minecraft {draft.minecraftVersion}.</p>}
+    {draft.loader && loaderVersions && !loaderVersions.length && <p className="muted" role="status">{loaderName(draft.loader)} lists no versions for Minecraft {draft.minecraftVersion}.</p>}
     {loaderNotice && <p className="muted" role="status">{loaderNotice}</p>}
   </>;
 }
@@ -95,40 +95,16 @@ export function NewInstanceDialog({ transport, onCancel, onCreated }: {
   const [draft, setDraft] = useState(emptyInstanceDraft);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const dialog = useRef<HTMLFormElement>(null);
-  const dismiss = useRef(() => {});
-  dismiss.current = () => { if (!busy) onCancel(); };
-  useEffect(() => {
-    const opener = document.activeElement;
-    const keyboard = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); dismiss.current(); return; }
-      if (event.key !== "Tab") return;
-      const items = Array.from(dialog.current!.querySelectorAll<HTMLElement>("input:not(:disabled),select:not(:disabled),button:not(:disabled)"));
-      const first = items[0], last = items.at(-1);
-      if (!first || !dialog.current!.contains(document.activeElement) || document.activeElement === (event.shiftKey ? first : last)) {
-        event.preventDefault(); (event.shiftKey ? last : first)?.focus();
-      }
-    };
-    document.addEventListener("keydown", keyboard, true);
-    return () => {
-      document.removeEventListener("keydown", keyboard, true);
-      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
-    };
-  }, []);
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    if (busy || problem) return;
+  const submit = async () => {
+    if (problem) return;
     setBusy(true); setError("");
     try { onCreated(await createMinecraftInstance(transport, draft)); }
     catch (failure) { setError(String(failure)); setBusy(false); }
   };
   const problem = instanceDraftProblem(draft);
-  return createPortal(<div className="modal-backdrop">
-    <form ref={dialog} className="dialog mc-new-instance" role="dialog" aria-modal="true" aria-labelledby="new-instance-title" aria-busy={busy} onSubmit={(event) => void submit(event)}>
-      <h2 id="new-instance-title">New instance</h2>
-      <InstanceFields draft={draft} onChange={setDraft} disabled={busy} transport={transport} autoFocus />
-      {error && <p className="error-text" role="alert">{error}</p>}
-      <footer className="drawer-foot"><span className="spacer" /><button type="button" className="button ghost" disabled={busy} onClick={onCancel}>Cancel</button><button type="submit" className="button primary" disabled={busy || !!problem} data-tooltip={problem ?? undefined}>{busy ? "Creating…" : "Create"}</button></footer>
-    </form>
-  </div>, document.body);
+  return <Modal title="New instance" titleId="new-instance-title" className="mc-new-instance" busy={busy} onDismiss={() => { if (!busy) onCancel(); }} onSubmit={() => void submit()}>
+    <InstanceFields draft={draft} onChange={setDraft} disabled={busy} transport={transport} autoFocus />
+    {error && <p className="error-text" role="alert">{error}</p>}
+    <footer className="drawer-foot"><span className="spacer" /><button type="button" className="button ghost" disabled={busy} onClick={onCancel}>Cancel</button><button type="submit" className="button primary" disabled={busy || !!problem} data-tooltip={problem ?? undefined}>{busy ? "Creating…" : "Create"}</button></footer>
+  </Modal>;
 }

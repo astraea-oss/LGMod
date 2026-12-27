@@ -1,4 +1,4 @@
-import { instanceOwner, runMinecraftWorkspaceAction } from "./minecraft.ts";
+import { instanceOwner, runMinecraftWorkspaceAction, type Workspace } from "./minecraft.ts";
 import { assertOperationNotFailed, watchOperation, type OperationCallbacks } from "./operations.ts";
 import type {
   CurseForgeKeyStatus,
@@ -9,8 +9,6 @@ import type {
   MinecraftWorkspaceSnapshot,
   OperationSummary,
 } from "./transport.ts";
-
-type Workspace = { gameId: GameId; instancesDirectory: string };
 
 /** The new instance, or null when the work was cancelled. */
 async function newInstance(
@@ -77,7 +75,7 @@ export function manualDownloadLabel(download: ManualDownload): string {
 /** Adds each file on its own, so that one wrong file does not stop the others. */
 export async function addManualDownloads(
   transport: DesktopTransport,
-  { gameId, instancesDirectory }: Workspace,
+  workspace: Workspace,
   paths: string[],
   downloadId = "",
 ): Promise<{ snapshot: MinecraftWorkspaceSnapshot | null; added: number; problems: string[] }> {
@@ -86,7 +84,7 @@ export async function addManualDownloads(
   const problems: string[] = [];
   for (const path of paths) {
     try {
-      snapshot = await runMinecraftWorkspaceAction(transport, gameId, instancesDirectory, "add_download", { path, modId: downloadId });
+      snapshot = await runMinecraftWorkspaceAction(transport, workspace, "add_download", { path, modId: downloadId });
       added++;
     } catch (failure) {
       problems.push(String(failure));

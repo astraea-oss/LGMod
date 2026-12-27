@@ -206,6 +206,7 @@ pub(crate) fn read_instance(directory: &Path, instance_id: &str) -> Result<Minec
     if loaders.len() > 1 {
         bail!("Multiple active mod loaders require review");
     }
+    let mut unclassified = false;
     for uid in components.keys() {
         if ![
             "net.minecraft",
@@ -221,6 +222,7 @@ pub(crate) fn read_instance(directory: &Path, instance_id: &str) -> Result<Minec
         ]
         .contains(uid)
         {
+            unclassified = true;
             warnings.push(unclassified_warning(uid));
         }
     }
@@ -278,6 +280,7 @@ pub(crate) fn read_instance(directory: &Path, instance_id: &str) -> Result<Minec
             .map(|milliseconds| milliseconds / 1000)
             .filter(|seconds| *seconds <= 253_402_300_799)
             .unwrap_or_default(),
+        unclassified,
         warnings,
     })
 }

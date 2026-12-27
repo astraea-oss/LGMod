@@ -2,6 +2,7 @@ import {useCallback,useEffect,useRef,useState} from "react";
 import {createPortal} from "react-dom";
 import {accountNote,signInRunning,signInToMinecraft,signOutOfMinecraft} from "./minecraft-accounts.ts";
 import type {DesktopTransport,MinecraftAccounts as Accounts,MinecraftSignIn} from "./transport.ts";
+import {useModalFocus} from "./useModalFocus.ts";
 
 /** Toolbar button that shows the active account and opens the account dialog. */
 export function MinecraftAccountButton({transport}: {transport: DesktopTransport}) {
@@ -28,32 +29,10 @@ function AccountDialog({accounts, loadError, onChange, onClose, transport}: {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [clientId, setClientId] = useState<string | null>(null);
-  const dialog = useRef<HTMLElement>(null);
+  const dialog = useModalFocus<HTMLElement>(onClose);
   // Each sign-in belongs to one number; closing or cancelling moves past it.
   const attempt = useRef(0);
-  const close = useRef(onClose);
-  close.current = onClose;
-
-  useEffect(() => {
-    const opener = document.activeElement;
-    dialog.current?.focus({preventScroll: true});
-    const keyboard = (event: KeyboardEvent) => {
-      if (event.key === "Escape") { event.preventDefault(); close.current(); }
-      if (event.key !== "Tab" || !dialog.current) return;
-      const items = Array.from(dialog.current.querySelectorAll<HTMLElement>("button:not(:disabled),input:not(:disabled),summary"));
-      const first = items[0], last = items.at(-1);
-      const focused = document.activeElement;
-      if (!dialog.current.contains(focused) || focused === (event.shiftKey ? first : last) || (event.shiftKey && focused === dialog.current)) {
-        event.preventDefault(); (event.shiftKey ? last : first)?.focus();
-      }
-    };
-    document.addEventListener("keydown", keyboard);
-    return () => {
-      attempt.current++;
-      document.removeEventListener("keydown", keyboard);
-      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({preventScroll: true});
-    };
-  }, []);
+  useEffect(() => () => { attempt.current++; }, []);
 
   const run = async (label: string, action: () => Promise<Accounts | null>, done = "") => {
     setBusy(label); setError(""); setNotice("");

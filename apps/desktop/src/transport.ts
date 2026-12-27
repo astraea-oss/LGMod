@@ -233,6 +233,8 @@ export type MinecraftCapabilities = {
   canAdopt: boolean;
 };
 
+export type LoaderId = "vanilla" | "fabric" | "quilt" | "neoforge" | "forge";
+
 export type MinecraftInstance = {
   gameId: GameId;
   origin: MinecraftOrigin;
@@ -243,6 +245,8 @@ export type MinecraftInstance = {
   gameDirectory: string;
   minecraftVersion: string;
   loader: string;
+  /** Empty when the loader is not confirmed. */
+  loaderId: LoaderId | "";
   loaderVersion: string;
   javaOverride: string;
   warnings: string[];

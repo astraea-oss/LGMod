@@ -319,6 +319,7 @@ pub fn read_instance(directory: &Path, id: &str) -> Result<MinecraftInstance> {
         // it would invalidate prepared loadouts.
         java_override: None,
         last_played: manifest.last_played,
+        unclassified: false,
         warnings,
     })
 }

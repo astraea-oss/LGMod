@@ -15,6 +15,15 @@ pub enum Loader {
     Quilt,
 }
 impl Loader {
+    /// Stable wire name, which `from_str` reads back.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Fabric => "fabric",
+            Self::Forge => "forge",
+            Self::NeoForge => "neoforge",
+            Self::Quilt => "quilt",
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Fabric => "Fabric",
@@ -26,7 +35,7 @@ impl Loader {
 }
 impl std::str::FromStr for Loader {
     type Err = anyhow::Error;
-    /// Accepts the label in any case.
+    /// Accepts the id in any case.
     fn from_str(value: &str) -> Result<Self> {
         match value.to_ascii_lowercase().as_str() {
             "fabric" => Ok(Self::Fabric),
@@ -132,6 +141,10 @@ pub struct MinecraftInstance {
     /// Last recorded Minecraft start, in Unix seconds; zero means unknown.
     #[serde(default)]
     pub last_played: u64,
+    /// The metadata names a component LGMod does not know, so without a loader
+    /// this is not confirmed to be vanilla. The warnings say which.
+    #[serde(default)]
+    pub unclassified: bool,
     pub warnings: Vec<String>,
 }
 
@@ -145,9 +158,8 @@ fn minecraft_identity<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Game
     Ok(id)
 }
 
-const UNCLASSIFIED: &str = "Unclassified component";
 pub(crate) fn unclassified_warning(component: &str) -> String {
-    format!("{UNCLASSIFIED} {component}; modding support is not established")
+    format!("Unclassified component {component}; modding support is not established")
 }
 
 impl MinecraftInstance {
@@ -162,8 +174,16 @@ impl MinecraftInstance {
     pub fn loader_label(&self) -> &'static str {
         match &self.loader {
             Some(loader) => loader.kind.label(),
-            None if self.warnings.iter().any(|w| w.starts_with(UNCLASSIFIED)) => "Unconfirmed",
+            None if self.unclassified => "Unconfirmed",
             None => "Vanilla",
+        }
+    }
+    /// The loader's id, "vanilla", or empty when it is not confirmed.
+    pub fn loader_id(&self) -> &'static str {
+        match &self.loader {
+            Some(loader) => loader.kind.id(),
+            None if self.unclassified => "",
+            None => "vanilla",
         }
     }
     /// Reads the owner's metadata again, without changing it.

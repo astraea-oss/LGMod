@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { JavaRuntimePicker } from "./JavaRuntimes";
 import { InstanceFields } from "./MinecraftInstanceForm";
-import { instanceOwner, runMinecraftWorkspaceAction, type MinecraftInstance } from "./minecraft.ts";
+import { instanceOwner, runMinecraftWorkspaceAction, type MinecraftInstance, type Workspace } from "./minecraft.ts";
 import {
   instanceDraft,
   instanceDraftProblem,
@@ -16,17 +16,17 @@ import type { DesktopTransport, MinecraftRuntimeSettings, MinecraftWorkspaceSnap
 
 type Shared = { instance: MinecraftInstance; locked: boolean; transport: DesktopTransport; onSaved: () => Promise<unknown> };
 
-export function MinecraftSettings({ snapshot, instancesDirectory, ...shared }: Shared & {
-  snapshot: MinecraftWorkspaceSnapshot | null; instancesDirectory: string;
+export function MinecraftSettings({ snapshot, workspace, ...shared }: Shared & {
+  snapshot: MinecraftWorkspaceSnapshot | null; workspace: Workspace;
 }) {
   const settings = snapshot?.runtimeSettings, systemMemoryMb = snapshot?.systemMemoryMb ?? null;
   const { instance } = shared;
   // Remounting on a saved change drops the draft it replaced.
   return <section id="mc-settings" role="tabpanel" aria-label="Instance settings" className="mc-workspace-panel mc-settings">
     {instance.capabilities.canEditMetadata && <MetadataForm key={JSON.stringify(instanceDraft(instance))} {...shared} />}
-    {snapshot && instance.capabilities.canLaunchPrism && <LauncherForm key={snapshot.launcherChoice} {...shared} snapshot={snapshot} instancesDirectory={instancesDirectory} />}
+    {snapshot && instance.capabilities.canLaunchPrism && <LauncherForm key={snapshot.launcherChoice} {...shared} snapshot={snapshot} workspace={workspace} />}
     {settings
-      ? <RuntimeForm key={JSON.stringify(settings)} {...shared} settings={settings} fallback={snapshot?.launcherSettings} systemMemoryMb={systemMemoryMb} instancesDirectory={instancesDirectory} />
+      ? <RuntimeForm key={JSON.stringify(settings)} {...shared} settings={settings} fallback={snapshot?.launcherSettings} systemMemoryMb={systemMemoryMb} workspace={workspace} />
       : <div className="empty mc-empty" role="status">Reading settings…</div>}
   </section>;
 }
@@ -59,13 +59,13 @@ function MetadataForm({ instance, locked, transport, onSaved }: Shared) {
   </form>;
 }
 
-function LauncherForm({ instance, locked, transport, onSaved, snapshot, instancesDirectory }: Shared & {
-  snapshot: MinecraftWorkspaceSnapshot; instancesDirectory: string;
+function LauncherForm({ instance, locked, transport, onSaved, snapshot, workspace }: Shared & {
+  snapshot: MinecraftWorkspaceSnapshot; workspace: Workspace;
 }) {
   const saved = snapshot.launcherChoice ?? "";
   const [choice, setChoice] = useState<string>(saved);
   const { saving, error, save } = useSave(onSaved);
-  return <form className="mc-settings-form" aria-labelledby="mc-launcher-heading" onSubmit={(event) => void save(() => runMinecraftWorkspaceAction(transport, instance.gameId, instancesDirectory, "set_launcher", { name: choice }))(event)}>
+  return <form className="mc-settings-form" aria-labelledby="mc-launcher-heading" onSubmit={(event) => void save(() => runMinecraftWorkspaceAction(transport, workspace, "set_launcher", { name: choice }))(event)}>
     <h2 id="mc-launcher-heading">Launcher</h2>
     <label className="field"><span>Start this instance with</span><select value={choice} disabled={locked || saving} onChange={(event) => setChoice(event.target.value)}>
       <option value="">Automatic — LGMod, or Prism until you sign in</option>
@@ -78,8 +78,8 @@ function LauncherForm({ instance, locked, transport, onSaved, snapshot, instance
   </form>;
 }
 
-function RuntimeForm({ instance, locked, transport, onSaved, settings, fallback, systemMemoryMb, instancesDirectory }: Shared & {
-  settings: MinecraftRuntimeSettings; fallback: MinecraftRuntimeSettings | undefined; systemMemoryMb: number | null; instancesDirectory: string;
+function RuntimeForm({ instance, locked, transport, onSaved, settings, fallback, systemMemoryMb, workspace }: Shared & {
+  settings: MinecraftRuntimeSettings; fallback: MinecraftRuntimeSettings | undefined; systemMemoryMb: number | null; workspace: Workspace;
 }) {
   const saved = runtimeDraft(settings);
   const [draft, setDraft] = useState(saved);
@@ -97,9 +97,10 @@ function RuntimeForm({ instance, locked, transport, onSaved, settings, fallback,
       <output>{value === null ? "Automatic" : `${value} MB`}</output>
     </div>;
   };
-  return <form className="mc-settings-form" aria-labelledby="mc-runtime-heading" onSubmit={(event) => void save(() => saveRuntimeSettings(transport, instance.gameId, instancesDirectory, runtimeSettingsFrom(draft)))(event)}>
+  return <form className="mc-settings-form" aria-labelledby="mc-runtime-heading" onSubmit={(event) => void save(() => saveRuntimeSettings(transport, workspace, runtimeSettingsFrom(draft)))(event)}>
     <h2 id="mc-runtime-heading">Java and window</h2>
-    {instance.origin !== "native" && <p className="muted">These settings are stored in LGMod and apply when LGMod starts the game. {owner}’s own files stay unchanged. {inherited ? `Where a setting is automatic, ${owner}’s applies: ${inherited}.` : ""}</p>}
+    {instance.origin !== "native" && <p className="muted">These settings are stored in LGMod and apply when LGMod starts the game. {owner}’s own files stay unchanged.</p>}
+    {instance.origin !== "native" && inherited && <p className="muted">Where a setting is automatic, {owner}’s applies: {inherited}.</p>}
     <JavaRuntimePicker transport={transport} minecraftVersion={instance.minecraftVersion} value={draft.javaPath} disabled={disabled} onChange={(javaPath) => setDraft((current) => ({ ...current, javaPath }))} />
     {memory("minMemoryMb", "Minimum memory")}
     {memory("maxMemoryMb", "Maximum memory")}

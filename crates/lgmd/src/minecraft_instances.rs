@@ -382,8 +382,8 @@ mod tests {
         assert!(created.game_id.starts_with("minecraft:my-pack-"));
         assert_eq!(created.origin, "native");
         assert_eq!(
-            (created.loader.as_str(), created.loader_version.as_str()),
-            ("Fabric", "0.16.0")
+            (created.loader_id.as_str(), created.loader_version.as_str()),
+            ("fabric", "0.16.0")
         );
         assert!(created.can_import);
         let listed = fixture.list().await;

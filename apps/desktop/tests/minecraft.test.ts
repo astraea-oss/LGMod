@@ -29,6 +29,7 @@ import {
   type MinecraftInstance,
   type MinecraftMod,
   type MinecraftWorkspaceSnapshot,
+  type Workspace,
 } from "../src/minecraft.ts";
 import type { GameId } from "../src/transport.ts";
 import { createFakeTransport } from "./fake-transport.ts";
@@ -43,6 +44,7 @@ const pack = (id: string, name: string, extra: Partial<MinecraftInstance> = {}):
   gameDirectory: `/prism/instances/${id}/minecraft`,
   minecraftVersion: "26.3",
   loader: "Fabric",
+  loaderId: "fabric",
   loaderVersion: "0.19.5",
   javaOverride: "",
   warnings: [],
@@ -328,8 +330,9 @@ test("workspace actions and Modrinth page links route through DesktopTransport",
     },
   });
 
-  await runMinecraftWorkspaceAction(transport, "prism:p1", "/prism/instances", "enable_all", { enabled: true });
-  await openMinecraftModrinthPage(transport, "prism:p1", "/prism/instances", "managed-b", true);
+  const workspace: Workspace = { gameId: "prism:p1", instancesDirectory: "/prism/instances" };
+  await runMinecraftWorkspaceAction(transport, workspace, "enable_all", { enabled: true });
+  await openMinecraftModrinthPage(transport, workspace, "managed-b", true);
 
   assert.deepEqual(calls, [
     {

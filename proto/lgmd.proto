@@ -348,6 +348,8 @@ message MinecraftInstance {
   uint64 last_played = 15;
   // How a launch would happen now: direct, prism, or empty when it cannot.
   string launcher = 16;
+  // vanilla, fabric, quilt, neoforge or forge; empty when it is not confirmed.
+  string loader_id = 17;
 }
 message MinecraftCapabilities {
   bool can_edit_metadata = 1;

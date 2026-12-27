@@ -23,7 +23,7 @@ const instance: MinecraftInstance = {
   gameId: "prism:pack", origin: "prism", name: "Pack", instanceId: "pack",
   instanceDirectory: "/prism/instances/pack", gameDirectory: "/prism/instances/pack/minecraft",
   capabilities: { canEditMetadata: false, canLaunchDirect: true, canLaunchPrism: true, canAdopt: true },
-  minecraftVersion: "1.21.1", loader: "Fabric", loaderVersion: "0.16.0", javaOverride: "", warnings: [],
+  minecraftVersion: "1.21.1", loader: "Fabric", loaderId: "fabric", loaderVersion: "0.16.0", javaOverride: "", warnings: [],
   canImport: true, canLaunch: true,
 };
 const workspace = { gameId: "minecraft:abc", instancesDirectory: "" } as const;

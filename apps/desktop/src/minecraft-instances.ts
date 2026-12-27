@@ -1,17 +1,19 @@
 import type {
   DesktopTransport,
   GameId,
+  LoaderId,
   MinecraftInstance,
   MinecraftLoaderVersion,
   MinecraftRuntimeSettings,
   MinecraftVersion,
   MinecraftWorkspaceSnapshot,
 } from "./transport.ts";
+import type { Workspace } from "./minecraft.ts";
 
 // --- Creating and editing native instances ---
 
-export type LoaderId = "vanilla" | "fabric" | "quilt" | "neoforge" | "forge";
-export type InstanceDraft = { name: string; minecraftVersion: string; loader: LoaderId; loaderVersion: string };
+/** An empty loader still has to be chosen. */
+export type InstanceDraft = { name: string; minecraftVersion: string; loader: LoaderId | ""; loaderVersion: string };
 
 export const loaderChoices: { id: LoaderId; label: string }[] = [
   { id: "vanilla", label: "Vanilla" },
@@ -28,7 +30,7 @@ export function instanceDraft(instance: MinecraftInstance): InstanceDraft {
   return {
     name: instance.name,
     minecraftVersion: instance.minecraftVersion,
-    loader: loaderChoices.find((choice) => choice.label === instance.loader)?.id ?? "vanilla",
+    loader: instance.loaderId,
     loaderVersion: instance.loaderVersion,
   };
 }
@@ -37,6 +39,7 @@ export function instanceDraft(instance: MinecraftInstance): InstanceDraft {
 export function instanceDraftProblem(draft: InstanceDraft): string | null {
   if (!draft.name.trim()) return "Enter a name.";
   if (!draft.minecraftVersion.trim()) return "Choose a Minecraft version.";
+  if (!draft.loader) return "Choose a mod loader.";
   if (draft.loader !== "vanilla" && !draft.loaderVersion.trim()) return `Choose a ${loaderName(draft.loader)} version.`;
   return null;
 }
@@ -80,10 +83,10 @@ export function selectableVersions(versions: MinecraftVersion[], includeAll: boo
 /** Null when there is no live list for this loader and the version is typed by hand. */
 export async function loadLoaderVersions(
   transport: DesktopTransport,
-  loader: LoaderId,
+  loader: LoaderId | "",
   minecraftVersion: string,
 ): Promise<MinecraftLoaderVersion[] | null> {
-  if (loader === "vanilla" || !minecraftVersion) return null;
+  if (!loader || loader === "vanilla" || !minecraftVersion) return null;
   const list = await transport.invoke("minecraft_loader_versions", { loader, minecraftVersion });
   return list.available ? list.versions : null;
 }
@@ -194,11 +197,10 @@ export function memoryRange(systemMemoryMb: number | null, saved: number | null)
 
 export async function saveRuntimeSettings(
   transport: DesktopTransport,
-  gameId: GameId,
-  instancesDirectory: string,
+  workspace: Workspace,
   settings: MinecraftRuntimeSettings,
 ): Promise<void> {
-  await transport.invoke("set_minecraft_runtime_settings", { gameId, instancesDirectory, settings });
+  await transport.invoke("set_minecraft_runtime_settings", { ...workspace, settings });
 }
 
 /** LGMod picks the Java of every instance that it starts itself. */

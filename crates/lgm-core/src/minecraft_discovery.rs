@@ -65,6 +65,7 @@ pub(crate) fn read_instance(directory: &Path, instance_id: &str) -> Result<Minec
     }
     let mut warnings = Vec::new();
     let mut loader = None;
+    let mut unclassified = false;
     if let Some(declared) = profile.base_mod_loader {
         if !valid_text(&declared.name)
             || declared
@@ -103,7 +104,10 @@ pub(crate) fn read_instance(directory: &Path, instance_id: &str) -> Result<Minec
                     .unwrap_or_else(|| version.into());
                 loader = Some(ModLoader { kind, version })
             }
-            None => warnings.push(unclassified_warning(&declared.name)),
+            None => {
+                unclassified = true;
+                warnings.push(unclassified_warning(&declared.name));
+            }
         }
     }
     let directory = directory.canonicalize()?;
@@ -119,6 +123,7 @@ pub(crate) fn read_instance(directory: &Path, instance_id: &str) -> Result<Minec
         loader,
         java_override: None,
         last_played: 0,
+        unclassified,
         warnings,
     })
 }
@@ -197,6 +202,7 @@ mod tests {
         .unwrap();
         let found = discover(temp.path()).unwrap();
         assert_eq!(found[0].loader_label(), "Unconfirmed");
+        assert_eq!(found[0].loader_id(), "");
         assert_eq!(found[0].warnings.len(), 1);
         fs::write(
             directory.join("minecraftinstance.json"),

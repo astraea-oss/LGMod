@@ -1,14 +1,15 @@
 import { watchOperation, type OperationCallbacks } from "./operations.ts";
+import type { Workspace } from "./minecraft.ts";
 import type { DesktopTransport, GameId, MinecraftSession, OperationSummary } from "./transport.ts";
 
 /** Starts an instance LGMod launches itself. Missing files are downloaded
  * first, so this can take a while. Null when the user decided against it. */
 export async function launchMinecraft(
   transport: DesktopTransport,
-  target: { gameId: GameId; instancesDirectory: string },
+  workspace: Workspace,
   callbacks: OperationCallbacks = {},
 ): Promise<OperationSummary | null> {
-  let started = await transport.invoke("start_minecraft_launch", { ...target, offline: false });
+  let started = await transport.invoke("start_minecraft_launch", { ...workspace, offline: false });
   if (!started.operation) {
     // Playing offline is the user's choice; LGMod never falls back to it.
     const agreed = await transport.dialogs.confirm(
@@ -16,7 +17,7 @@ export async function launchMinecraft(
       { title: "Play offline?", kind: "warning", okLabel: "Play offline", cancelLabel: "Cancel" },
     );
     if (!agreed) return null;
-    started = await transport.invoke("start_minecraft_launch", { ...target, offline: true });
+    started = await transport.invoke("start_minecraft_launch", { ...workspace, offline: true });
   }
   if (!started.operation) throw new Error(started.offlineReason);
   return (await watchOperation(transport, started.operation, callbacks)) ?? started.operation;

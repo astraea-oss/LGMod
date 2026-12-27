@@ -370,14 +370,16 @@ export async function deleteMinecraftInstance(
   return true;
 }
 
+/** An instance's workspace: its identity and the folder of external instances. */
+export type Workspace = { gameId: GameId; instancesDirectory: string };
+
 export function runMinecraftWorkspaceAction(
   transport: DesktopTransport,
-  gameId: GameId,
-  instancesDirectory: string,
+  workspace: Workspace,
   action: string,
   extra: Record<string, unknown> = {},
 ): Promise<MinecraftWorkspaceSnapshot> {
-  return transport.invoke("minecraft_workspace", { gameId, instancesDirectory, action, ...extra });
+  return transport.invoke("minecraft_workspace", { ...workspace, action, ...extra });
 }
 
 export function summariseSourceIdentification(result: MinecraftWorkspaceSnapshot, modId = ""): string {
@@ -393,10 +395,9 @@ export function summariseSourceIdentification(result: MinecraftWorkspaceSnapshot
 
 export function openMinecraftModrinthPage(
   transport: DesktopTransport,
-  gameId: GameId,
-  instancesDirectory: string,
+  workspace: Workspace,
   modId: string,
   version: boolean,
 ): Promise<void> {
-  return transport.invoke("open_minecraft_modrinth_page", { gameId, instancesDirectory, modId, version });
+  return transport.invoke("open_minecraft_modrinth_page", { ...workspace, modId, version });
 }

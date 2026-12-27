@@ -159,9 +159,11 @@ pub(crate) async fn preview(
             Format::CurseForge => "curseforge",
         }
         .into(),
-        loader: pack.loader.as_ref().map_or("vanilla".into(), |loader| {
-            loader.kind.label().to_ascii_lowercase()
-        }),
+        loader: pack
+            .loader
+            .as_ref()
+            .map_or("vanilla", |loader| loader.kind.id())
+            .into(),
         loader_version: pack.loader.map(|loader| loader.version).unwrap_or_default(),
         file_count: (pack.files.len() + pack.references.len()) as u32,
         optional_files: pack
