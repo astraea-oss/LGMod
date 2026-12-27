@@ -1,121 +1,86 @@
 import {ModTable} from './ModTable';
 import {SessionReportDrawer} from './SessionReportDrawer';
 import {LibraryIcon, DownloadIcon, SettingsIcon, RefreshIcon, SearchIcon, PlayIcon, PlusIcon, CaretIcon, MoreIcon, CheckIcon, WarnIcon, ShieldIcon, CloseIcon, CopyIcon} from './icons';
-import {NexusUpdateDetails, updateLabel, type NexusUpdate} from './NexusUpdateDetails';
+import {NexusUpdateDetails, updateLabel} from './NexusUpdateDetails';
 import {GameListSkeleton,LibraryPageSkeleton,SkeletonBlock} from './LibrarySkeleton';
-import { invoke } from "@tauri-apps/api/core";
-import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { launchBlocker as explainLaunchBlocker, preparationIssue, preparationValidity, sessionView, sessionReportPresentation, laterSeenTime, type SessionReport, gameStatus, overviewVisibility, sourceCandidates, sourceNeedsChoice } from "./presentation.mjs";
-import { modColumns, normaliseModColumns, sortMods, type ColumnId } from "./mod-columns.mjs";
-import { previewBatch, importBatch, type BatchEntry } from "./batch-import.mjs";
+import {
+  confidenceLabel,
+  defaultUpdateTarget,
+  dismissDuplicateInStorage,
+  discoverInstalledGames,
+  duplicateKey,
+  findUpdateMatches as findModUpdateMatches,
+  gameLibraryEntries,
+  gameStatus,
+  importBatch,
+  launchBlocker as explainLaunchBlocker,
+  loadSourceReviews,
+  loadValidatedLibrarySnapshot,
+  modColumns,
+  normaliseModColumns,
+  overviewVisibility,
+  preparationIssue,
+  previewBatch,
+  readDismissed,
+  sessionView,
+  sortMods,
+  sourceCandidates,
+  versionLabel,
+  visibleDuplicates,
+  type BatchEntry,
+  type ColumnId,
+} from "./library.ts";
+import {
+  assertOperationNotFailed,
+  assertOperationSucceeded,
+  cancelOperation,
+  hasPendingOperation,
+  isOperationActive,
+  resumePendingOperation,
+  runOperation,
+} from "./operations.ts";
+import {
+  exportSessionReport,
+  markReportSeen,
+  parseSessionReport,
+  readReportSeen,
+  sessionReportPresentation,
+} from "./session-diagnostics.ts";
+import { loadMinecraftLibrary, type MinecraftSnapshot } from "./minecraft.ts";
+import { tauriTransport } from "./tauri-adapter.ts";
+import type {
+  ArchivePreview,
+  ConflictSummary,
+  DaemonStatus,
+  DesktopPreferences,
+  DesktopTransport,
+  DuplicateMod,
+  GameId,
+  GameSummary,
+  ModConfiguration,
+  ModDetails,
+  ModMatch,
+  ModSummary,
+  ModVersion,
+  OperationSummary,
+  PreparationSummary,
+  RetainedFile,
+  RetainedSession,
+  SessionSummary,
+  SettingsDecision,
+  VerificationSummary,
+} from "./transport.ts";
 import { MinecraftLibrary } from "./MinecraftLibrary";
 import { MinecraftCover } from "./MinecraftArt";
-import { gameLibraryEntries } from "./game-library.mjs";
-import {normaliseInstancePreferences, type MinecraftSnapshot} from "./minecraft-library.mjs";
 import {AnchoredMenu, DeleteModDialog, ModContextMenu, type ModMenuTarget} from "./ModActions";
 import {DuplicateNotice, MergeModDialog, ModVersionsSection, UpdateTargetPicker} from "./ModVersions";
-import {defaultUpdateTarget, dismissedDuplicatesKey, duplicateKey, readDismissed, versionLabel, visibleDuplicates, confidenceLabel, type DuplicateMod, type ModMatch, type ModVersion} from "./mod-versions.mjs";
-import {isGameId, type GameId} from "./game-id.mjs";
-
-type DaemonStatus = {
-  connected: boolean;
-  compatible: boolean;
-  daemonVersion: string;
-  apiVersion: number;
-  state: string;
-  socketPath: string;
-  databasePath: string;
-  error: string | null;
-};
-
-type GameSummary = {
-  gameId: GameId;
-  capabilities: {import: boolean; manageMods: boolean; prepare: boolean; activate: boolean; launch: boolean; settings: boolean; conflicts: boolean; nexus: boolean; loadOrder: boolean};
-  name: string;
-  platform: string;
-  installPath: string;
-  buildId: string;
-  runtime: string;
-  state: string;
-};
-
-type LibrarySnapshot = {
-  daemon: DaemonStatus;
-  integrationGameId: GameId;
-  games: GameSummary[];
-  mods: ModSummary[];
-  conflicts: ConflictSummary[];
-  preparation: PreparationSummary;
-  session: SessionSummary;
-  settings: SettingsDecision[];
-};
-type SettingsDecision = { owner: string; name: string; state: string; reason: string };
-type ModConfiguration = {id: string; name: string; createdAt: number; modCount: number; enabledCount: number};
-
-type SessionSummary = {
-  gameId: string;
-  id: string;
-  generationId: string;
-  state: string;
-  mountRoot: string;
-  workerPid: number;
-  error: string;
-  present: boolean;
-  launchState: string;
-  launchOptions: string;
-  outputRoot: string;
-  reportJson: string;
-  reportPath: string;
-  reportSavedAt?: number;
-  currentPolicyVersion?: number;
-  startupProgress?: {phase: "initializing" | "verifying" | "indexing" | "mounting"; completed: number; total: number; path: string} | null;
-};
 
 const emptySession: SessionSummary = {
   gameId: "",
   id: "", generationId: "", state: "", mountRoot: "", workerPid: 0, error: "", present: false,
   launchState: "", launchOptions: "", outputRoot: "", reportJson: "", reportPath: "",
-};
-
-type ConflictSummary = {
-  destination: string;
-  winnerModId: string;
-  providers: { modId: string; modName: string }[];
-};
-
-type PreparationSummary = {
-  prepared: boolean;
-  generationId: string;
-  baselineId: string;
-  baselineIdentitySha256: string;
-  gameBuildId: string;
-  baselineFileCount: number;
-  baselineTotalSize: number;
-  entryCount: number;
-  state: string;
-  baselineCreated: boolean;
-};
-
-type OperationSummary = {
-  id: string;
-  kind: string;
-  state: string;
-  completedUnits: number;
-  totalUnits: number;
-  message: string;
-  error: string;
-  resultId: string;
-  cancelRequested: boolean;
-};
-
-type VerificationSummary = {
-  valid: boolean;
-  generationId: string;
-  entryCount: number;
-  checks: string[];
-  error: string;
 };
 
 const emptyPreparation: PreparationSummary = {
@@ -124,71 +89,7 @@ const emptyPreparation: PreparationSummary = {
   state: "", baselineCreated: false,
 };
 
-const pendingOperationKey = "lgmod.pendingOperation";
-const reportSeenKey = "lgmod.sessionReportSeen.v1";
-const readReportSeen = () => {
-  try { const value = JSON.parse(localStorage.getItem(reportSeenKey) || "null"); return Number.isFinite(value) ? value as number : null; }
-  catch { return null; }
-};
-
-type ModSummary = {
-  id: string;
-  name: string;
-  enabled: boolean;
-  versionId: string;
-  archiveHash: string;
-  fileCount: number;
-  installedAt: number;
-  sourceVersion: string;
-  nexusModId: number;
-  archiveFormat: string;
-  nexusCategory: string;
-  nexusUpdate: NexusUpdate | null;
-  versionCount: number;
-  versionLabel: string;
-};
-
-type ModDetails = {
-  mod: ModSummary;
-  files: { sourcePath: string; destination: string; kind: string; contentSha256: string; size: number }[];
-  source: { kind: string; originalPath: string; originalFilename: string; archiveSize: number; importedAt: number } | null;
-  nexus: NexusSource | null;
-  versions: ModVersion[];
-};
-
-type NexusSource = {
-  md5: string;
-  checkedAt: number;
-  selectedFileId: number;
-  candidates: { gameDomain: string; modId: number; fileId: number; modName: string; fileName: string; version: string }[];
-};
-
-type ArchiveFilePreview = {
-  sourcePath: string;
-  destination: string;
-  kind: string;
-  size: number;
-  recognized: boolean;
-};
-
-type ArchivePreview = {
-  archivePath: string;
-  suggestedName: string;
-  format: string;
-  sha256: string;
-  archiveSize: number;
-  unpackedSize: number;
-  entryCount: number;
-  recognizedCount: number;
-  files: ArchiveFilePreview[];
-  warnings: string[];
-  canImport: boolean;
-};
-
 type GameTab = "overview" | "mods" | "conflicts" | "outputs";
-type DesktopPreferences = { preferences: {renderer: "auto" | "xwayland" | "native-wayland"}; configPath: string; dataPath: string; storePath: string; archivesPath: string; outputsPath: string; steamRoots: string[]; effectiveBackend: string };
-type RetainedFile = {path: string; category: string; owner: string; size: number; deleted: boolean};
-type RetainedSession = {id: string; modifiedAt: number; sealed: boolean; gameBuild: string; files: RetainedFile[]; totalFileCount: number; error: string | null};
 type ModFilter = "all" | "enabled" | "disabled" | "updates" | "update_review";
 type ArtKind = "capsule" | "header" | "hero" | "logo";
 
@@ -210,13 +111,18 @@ const emptyStatus: DaemonStatus = {
   error: null,
 };
 
-// Steam's cached library art, fetched once per game and kind for the lifetime of the window.
-const artCache = new Map<string, Promise<string | null>>();
-function loadArt(gameId: string, kind: ArtKind) {
+// Steam's cached library art, fetched once per game and kind for the lifetime of the transport.
+const artCaches = new WeakMap<DesktopTransport, Map<string, Promise<string | null>>>();
+function loadArt(gameId: string, kind: ArtKind, transport: DesktopTransport = tauriTransport) {
+  let artCache = artCaches.get(transport);
+  if (!artCache) {
+    artCache = new Map();
+    artCaches.set(transport, artCache);
+  }
   const key = `${gameId}:${kind}`;
   let entry = artCache.get(key);
   if (!entry) {
-    entry = invoke<ArrayBuffer>("game_art", { gameId, kind })
+    entry = transport.invoke("game_art", { gameId, kind })
       .then((bytes) => URL.createObjectURL(new Blob([bytes])))
       .catch(() => null);
     artCache.set(key, entry);
@@ -224,15 +130,15 @@ function loadArt(gameId: string, kind: ArtKind) {
   return entry;
 }
 
-function useGameArt(gameId: string | undefined, kind: ArtKind) {
+function useGameArt(gameId: string | undefined, kind: ArtKind, transport: DesktopTransport) {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
     setUrl(null);
     if (!gameId) return;
     let live = true;
-    void loadArt(gameId, kind).then((value) => { if (live) setUrl(value); });
+    void loadArt(gameId, kind, transport).then((value) => { if (live) setUrl(value); });
     return () => { live = false; };
-  }, [gameId, kind]);
+  }, [gameId, kind, transport]);
   return url;
 }
 
@@ -248,8 +154,8 @@ function Mark() {
   );
 }
 
-function GameListItem({ game, active, detail, tone, onSelect }: { game: GameSummary; active: boolean; detail: string; tone: string; onSelect: () => void }) {
-  const header = useGameArt(game.gameId, "header");
+function GameListItem({ game, active, detail, tone, onSelect, transport }: { game: GameSummary; active: boolean; detail: string; tone: string; onSelect: () => void; transport: DesktopTransport }) {
+  const header = useGameArt(game.gameId, "header", transport);
   return (
     <button className={`game-item ${active ? "active" : ""} ${tone === "idle" ? "unsupported" : ""}`} onClick={onSelect}>
       <span className="game-thumb">{header ? <img src={header} alt="" /> : <span>{game.name.slice(0, 1)}</span>}</span>
@@ -258,9 +164,9 @@ function GameListItem({ game, active, detail, tone, onSelect }: { game: GameSumm
   );
 }
 
-function GameHero({ game, compact, badge }: { game: GameSummary; compact: boolean; badge: ReactNode }) {
-  const hero = useGameArt(game.gameId, "hero");
-  const logo = useGameArt(game.gameId, "logo");
+function GameHero({ game, compact, badge, transport }: { game: GameSummary; compact: boolean; badge: ReactNode; transport: DesktopTransport }) {
+  const hero = useGameArt(game.gameId, "hero", transport);
+  const logo = useGameArt(game.gameId, "logo", transport);
   return (
     <header className={`hero ${compact ? "compact" : ""}`} style={hero ? { backgroundImage: `url(${hero})` } : undefined} data-tauri-drag-region>
       {logo ? <img className="hero-logo" src={logo} alt={game.name} /> : <h1 className="hero-title">{game.name}</h1>}
@@ -269,7 +175,7 @@ function GameHero({ game, compact, badge }: { game: GameSummary; compact: boolea
   );
 }
 
-function App() {
+function App({ transport = tauriTransport }: { transport?: DesktopTransport } = {}) {
   const [status, setStatus] = useState(emptyStatus);
   const [integrationGameId, setIntegrationGameId] = useState<GameId | "">("");
   const [games, setGames] = useState<GameSummary[]>([]);
@@ -332,7 +238,7 @@ function App() {
   const [mergeError, setMergeError] = useState("");
   const [duplicates, setDuplicates] = useState<DuplicateMod[]>([]);
   const [duplicateBusy, setDuplicateBusy] = useState<string | null>(null);
-  const [dismissedDuplicates, setDismissedDuplicates] = useState<string[]>(() => readDismissed(window.localStorage));
+  const [dismissedDuplicates, setDismissedDuplicates] = useState<string[]>(() => readDismissed(transport.storage));
   const [versionBusy, setVersionBusy] = useState<string | null>(null);
   const [versionsFocusId, setVersionsFocusId] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState("");
@@ -350,13 +256,13 @@ function App() {
   const nexusSourceSection = useRef<HTMLElement>(null);
   const modDetailsRequest = useRef(0);
   const [selectedGameId, setSelectedGameId] = useState<GameId | "family:minecraft" | null>(null);
-  const actionGameId = selectedGameId ?? integrationGameId;
+  const actionGameId: GameId = (selectedGameId && selectedGameId !== "family:minecraft" ? selectedGameId : integrationGameId) as GameId;
   const [tab, setTab] = useState<GameTab>("overview");
   const [modFilter, setModFilter] = useState<ModFilter>("all");
   const [modSearch, setModSearch] = useState("");
   const modSearchInput = useRef<HTMLInputElement>(null);
   const [columnPrefs, setColumnPrefs] = useState(() => {
-    try { return normaliseModColumns(JSON.parse(localStorage.getItem("lgmod.modColumns.v1") || "null")); }
+    try { return normaliseModColumns(JSON.parse(transport.storage.getItem("lgmod.modColumns.v1") || "null")); }
     catch { return normaliseModColumns(); }
   });
   const [configurationsOpen, setConfigurationsOpen] = useState(false);
@@ -371,18 +277,18 @@ function App() {
     if (!configurationsOpen) return;
     let stopped = false;
     setConfigurationsLoading(true); setConfigurationError("");
-    void invoke<ModConfiguration[]>("mod_configurations", {gameId: actionGameId}).then(items => {
+    void transport.invoke("mod_configurations", {gameId: actionGameId}).then(items => {
       if (stopped) return;
       setConfigurations(items);
       setConfigurationId(current => items.some(item => item.id === current) ? current : items[0]?.id ?? "");
     }).catch(error => { if (!stopped) setConfigurationError(String(error)); })
       .finally(() => { if (!stopped) setConfigurationsLoading(false); });
     return () => { stopped = true; };
-  }, [configurationsOpen, actionGameId]);
+  }, [configurationsOpen, actionGameId, transport]);
   useEffect(() => {
-    try { localStorage.setItem("lgmod.modColumns.v1", JSON.stringify(columnPrefs)); }
+    try { transport.storage.setItem("lgmod.modColumns.v1", JSON.stringify(columnPrefs)); }
     catch { /* The view remains usable when webview storage is unavailable. */ }
-  }, [columnPrefs]);
+  }, [columnPrefs, transport]);
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const searchInput = useRef<HTMLInputElement>(null);
@@ -402,7 +308,7 @@ function App() {
   const playMenuAnchor = useRef<HTMLDivElement>(null), moreMenuAnchor = useRef<HTMLButtonElement>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
   const [reportOpen, setReportOpen] = useState(false);
-  const [reportSeenAt, setReportSeenAt] = useState<number | null>(readReportSeen);
+  const [reportSeenAt, setReportSeenAt] = useState<number | null>(() => readReportSeen(transport.storage));
   const [reportSeenSessionId, setReportSeenSessionId] = useState<string | null>(null);
   const [section, setSection] = useState<"library" | "settings">("library");
   useEffect(() => { setModMenu(null); setDeleteTarget(null); }, [actionGameId, section, tab]);
@@ -464,25 +370,21 @@ function App() {
 
   useEffect(() => {
     if (section !== "settings") return;
-    void invoke<DesktopPreferences>("desktop_preferences").then(value => { setPreferences(value); setRenderer(value.preferences.renderer); }).catch(error => setSettingsMessage(String(error)));
-  }, [section]);
+    void transport.invoke("desktop_preferences").then(value => { setPreferences(value); setRenderer(value.preferences.renderer); }).catch(error => setSettingsMessage(String(error)));
+  }, [section, transport]);
   const loadOutputs = useCallback(async () => {
     setOutputLoading(true); setOutputError("");
-    try { const value = await invoke<RetainedSession[]>("retained_outputs", {gameId: actionGameId}); setOutputSessions(value); setOutputSession(current => value.some(item => item.id === current) ? current : value[0]?.id ?? ""); }
+    try { const value = await transport.invoke("retained_outputs", {gameId: actionGameId}); setOutputSessions(value); setOutputSession(current => value.some(item => item.id === current) ? current : value[0]?.id ?? ""); }
     catch (error) { setOutputError(String(error)); }
     finally { setOutputLoading(false); }
-  }, [actionGameId]);
+  }, [actionGameId, transport]);
   useEffect(() => { if (tab === "outputs" && selectedGameId !== "family:minecraft") void loadOutputs(); }, [tab, selectedGameId, loadOutputs]);
 
   const refreshMinecraft = useCallback(async (root?: string | null) => {
     const request = ++minecraftRequest.current;
     setMinecraftLoading(true); setMinecraftError("");
     try {
-      if (root === undefined) {
-        try { root = normaliseInstancePreferences(JSON.parse(localStorage.getItem("lgmod.minecraftLibrary.v1") || "null")).root; }
-        catch { root = null; }
-      }
-      const snapshot = await invoke<MinecraftSnapshot>("minecraft_library", {instancesDirectory: root});
+      const snapshot = await loadMinecraftLibrary(transport, root);
       if (request !== minecraftRequest.current) return null;
       setMinecraftSnapshot(snapshot);
       if (!snapshot.instances.length && !snapshot.externalInstallations?.length) setSelectedGameId(current => current === "family:minecraft" ? null : current);
@@ -491,27 +393,25 @@ function App() {
       if (request === minecraftRequest.current) {setMinecraftSnapshot(null); setMinecraftError(String(error));}
       return null;
     } finally { if (request === minecraftRequest.current) setMinecraftLoading(false); }
-  }, []);
+  }, [transport]);
 
   const refresh = useCallback(async () => {
     const request = ++libraryRequest.current;
     setLoading(true);
     try {
-      const snapshot = await invoke<LibrarySnapshot>("library_snapshot");
+      const snapshot = await loadValidatedLibrarySnapshot(transport);
       if (request !== libraryRequest.current) return;
       setStatus(snapshot.daemon);
       if (!snapshot.daemon.connected || !snapshot.daemon.compatible) {setMinecraftSnapshot(null); setMinecraftLoading(false); return;}
-      if (!isGameId(snapshot.integrationGameId) || snapshot.games.some(game => !isGameId(game.gameId))) throw new Error("The service returned an invalid game identity.");
       setIntegrationGameId(snapshot.integrationGameId);
       setGames(snapshot.games);
       setMods(snapshot.mods);
       setModDetails(current => current ? {...current, mod: snapshot.mods.find(item => item.id === current.mod.id) ?? current.mod} : null);
       setConflicts(snapshot.conflicts);
-      // Also guard snapshots from an older, still-running compatible daemon.
-      setPreparation({...snapshot.preparation,...preparationValidity(snapshot.preparation,snapshot.games.find(item=>item.gameId===snapshot.integrationGameId)?.buildId)});
+      setPreparation(snapshot.preparation);
       setSession(snapshot.session);
       setSettings(snapshot.settings);
-      setSteamConfigured(window.localStorage.getItem("lgmod.steamLaunchOptions") === snapshot.session.launchOptions);
+      setSteamConfigured(transport.storage.getItem("lgmod.steamLaunchOptions") === snapshot.session.launchOptions);
       await refreshMinecraft();
       if (request === libraryRequest.current) setLibraryReady(true);
     } catch (error) {
@@ -521,7 +421,7 @@ function App() {
     } finally {
       if (request === libraryRequest.current) setLoading(false);
     }
-  }, [refreshMinecraft]);
+  }, [refreshMinecraft, transport]);
 
   useEffect(() => {
     void refresh();
@@ -531,18 +431,18 @@ function App() {
   useEffect(() => {
     if (!status.connected || !status.compatible || !integrationGameId || mods.length < 2) { setDuplicates([]); return; }
     let stale = false;
-    invoke<DuplicateMod[]>("find_duplicate_mods", {gameId: integrationGameId})
+    transport.invoke("find_duplicate_mods", {gameId: integrationGameId})
       .then(pairs => { if (!stale) setDuplicates(pairs); })
       .catch(() => { if (!stale) setDuplicates([]); });
     return () => { stale = true; };
-  }, [mods, status.connected, status.compatible, integrationGameId]);
+  }, [mods, status.connected, status.compatible, integrationGameId, transport]);
 
   useEffect(() => {
     const starting = busyAction === "launch" || busyAction === "activation";
     if (!session.present && !starting) return;
     let stopped = false;
     const timer = window.setInterval(() => {
-      void invoke<SessionSummary>("session_status", {gameId: integrationGameId}).then((next) => {
+      void transport.invoke("session_status", {gameId: integrationGameId as GameId}).then((next) => {
         if (stopped) return;
         if (next.gameId !== integrationGameId) {setArchiveError("The session response belongs to another game.");return;}
         setSession(next);
@@ -550,27 +450,24 @@ function App() {
       }).catch((error) => { if (!stopped && !starting) setArchiveError(String(error)); });
     }, 500);
     return () => { stopped = true; window.clearInterval(timer); };
-  }, [session.present, busyAction, refresh, integrationGameId]);
+  }, [session.present, busyAction, refresh, integrationGameId, transport]);
 
   useEffect(() => {
-    const operationId = window.localStorage.getItem(pendingOperationKey);
-    if (!operationId) return;
+    if (!hasPendingOperation(transport.storage)) return;
     let stopped = false;
     const resume = async () => {
       try {
-        let current = await invoke<OperationSummary>("operation_status", { operationId });
-        setBusyAction(current.kind);
-        setInstalling(current.kind === "import");
-        while (!stopped && (current.state === "queued" || current.state === "running")) {
-          setOperation(current);
-          await new Promise((resolve) => window.setTimeout(resolve, 400));
-          current = await invoke<OperationSummary>("operation_status", { operationId });
-        }
-        if (stopped) return;
-        setOperation(current);
-        window.localStorage.removeItem(pendingOperationKey);
-        if (current.state === "failed") setArchiveError(current.error || current.message);
-        if (current.state === "succeeded" && current.kind === "import") setPreview(null);
+        const final = await resumePendingOperation(transport, {
+          isStopped: () => stopped,
+          onUpdate: (current) => {
+            setBusyAction(current.kind);
+            setInstalling(current.kind === "import");
+            setOperation(current);
+          },
+        });
+        if (stopped || !final) return;
+        if (final.state === "failed") setArchiveError(final.error || final.message);
+        if (final.state === "succeeded" && final.kind === "import") setPreview(null);
         await refresh();
       } catch (error) {
         if (!stopped) setArchiveError(String(error));
@@ -583,7 +480,7 @@ function App() {
     };
     void resume();
     return () => { stopped = true; };
-  }, [refresh]);
+  }, [refresh, transport]);
 
   useEffect(() => {
     if (!menu) return;
@@ -631,8 +528,7 @@ function App() {
 
   const healthy = status.connected && status.compatible;
   const startupLoading = loading && !libraryReady;
-  let sessionReport: SessionReport | null = null;
-  try { sessionReport = session.reportJson ? JSON.parse(session.reportJson) as SessionReport : null; } catch { /* Report errors are surfaced by the daemon. */ }
+  const sessionReport = parseSessionReport(session.reportJson);
   const settingsBlocked = settings.some((decision) => decision.state === "incompatible" || decision.state === "error");
   const preparationReason = preparationIssue(preparation, games.find(item => item.gameId === integrationGameId)?.buildId);
   const launchBlocker = explainLaunchBlocker({ healthy, busy: busyAction !== null, prepared: preparation.prepared, settingsBlocked, steamConfigured, preparationReason });
@@ -646,11 +542,8 @@ function App() {
     // A report without a save time stays seen in memory for the rest of this app session.
     if (unsavedReportOpened) setReportSeenSessionId(unsavedReportOpened);
     if (seenOnOpen === null) return;
-    const seenAt = laterSeenTime(readReportSeen(), seenOnOpen);
-    setReportSeenAt(seenAt);
-    try { localStorage.setItem(reportSeenKey, JSON.stringify(seenAt)); }
-    catch { /* Seen state stays in memory when webview storage is unavailable. */ }
-  }, [seenOnOpen, unsavedReportOpened]);
+    setReportSeenAt(markReportSeen(transport.storage, seenOnOpen));
+  }, [seenOnOpen, unsavedReportOpened, transport]);
   const game = games.find((item) => item.gameId === selectedGameId) ?? games.find((item) => item.gameId === integrationGameId) ?? games[0];
   const minecraftSelected = selectedGameId === "family:minecraft";
   const integrated = !minecraftSelected && Boolean(game) && game.gameId === integrationGameId && game.capabilities.manageMods;
@@ -659,17 +552,12 @@ function App() {
     setSourceReviews([]); setSourceReviewsError("");
     if (!healthy || !integrated) { setSourceReviewsLoading(false); return; }
     setSourceReviewsLoading(true);
-    // Inspect only cached provenance for unselected sources. This never hashes
-    // archives, contacts Nexus, or infers a source from a mod's display name.
-    void Promise.all(mods.filter(item => !item.nexusModId).map(async item => {
-      const details = await invoke<ModDetails>("get_mod", {modId: item.id});
-      return sourceNeedsChoice(details.nexus) ? item : null;
-    })).then(items => {
-      if (!stopped) setSourceReviews(items.filter((item): item is ModSummary => item !== null));
+    void loadSourceReviews(transport, mods).then(items => {
+      if (!stopped) setSourceReviews(items);
     }).catch(error => { if (!stopped) setSourceReviewsError(String(error)); })
       .finally(() => { if (!stopped) setSourceReviewsLoading(false); });
     return () => { stopped = true; };
-  }, [healthy, integrated, mods, sourceReviewsRefresh]);
+  }, [healthy, integrated, mods, sourceReviewsRefresh, transport]);
   const statusFor = (item: GameSummary) => gameStatus({
     integrated: item.gameId === integrationGameId, healthy, session, preparing: busyAction === "prepare", prepared: preparation.prepared, settingsBlocked, steamConfigured, diagnosticsFailed: reportAlert?.tone === "error",
   });
@@ -679,23 +567,22 @@ function App() {
   const resetSettings = async (decision: SettingsDecision) => {
     if (!window.confirm(`Use default settings for ${decision.name}?`)) return;
     setBusyAction("settings");
-    try { await invoke("reset_owner_settings", {gameId: actionGameId, owner: decision.owner }); await refresh(); }
+    try { await transport.invoke("reset_owner_settings", {gameId: actionGameId, owner: decision.owner }); await refresh(); }
     catch (error) { setArchiveError(String(error)); } finally { setBusyAction(null); }
   };
   const openFolder = async (kind: string) => {
-    try { await invoke("open_managed_folder", {kind}); } catch (error) { setArchiveError(String(error)); }
+    try { await transport.invoke("open_managed_folder", {kind}); } catch (error) { setArchiveError(String(error)); }
   };
   const scanInstalledGames = async () => {
     const request = ++gameDetectionRequest.current;
     setDetectingGames(true); setGameDetectionError(""); setSelectedDetectedGame(null);
     const [detected] = await Promise.allSettled([
-      invoke<GameSummary[]>("discover_games"),
+      discoverInstalledGames(transport),
       refreshMinecraft(),
     ]);
     if (request !== gameDetectionRequest.current) return;
     if (detected.status === "fulfilled") {
-      if (detected.value.some(game => !isGameId(game.gameId))) {setDetectedGames([]); setGameDetectionError("The scan returned an invalid game identity.");}
-      else setDetectedGames(detected.value);
+      setDetectedGames(detected.value);
     } else {setDetectedGames([]); setGameDetectionError(String(detected.reason));}
     setDetectingGames(false);
   };
@@ -704,7 +591,7 @@ function App() {
     void scanInstalledGames();
   };
   const registerGame = async (path: string) => {
-    const added = await invoke<GameSummary>("add_game", {path});
+    const added = await transport.invoke("add_game", {path});
     await refresh();
     setQuery(""); setSearchOpen(false); selectGame(added.gameId); setAddGameOpen(false);
   };
@@ -719,14 +606,14 @@ function App() {
   const chooseGame = async () => {
     setAddGameMessage(""); setAddingGame(true);
     try {
-      const selected = await open({directory: true, multiple: false, title: "Select game folder"});
+      const selected = await transport.dialogs.open({directory: true, multiple: false, title: "Select game folder"});
       if (typeof selected === "string") await registerGame(selected);
     } catch (error) {setAddGameMessage(String(error));}
     finally {setAddingGame(false);}
   };
   const savePreferences = async () => {
     setSettingsMessage(""); setBusyAction("preferences");
-    try { await invoke("save_desktop_preferences", {preferences: {renderer}}); setPreferences(current => current ? {...current, preferences: {renderer}} : current); setSettingsMessage("Saved. Restart LGMod to apply."); }
+    try { await transport.invoke("save_desktop_preferences", {preferences: {renderer}}); setPreferences(current => current ? {...current, preferences: {renderer}} : current); setSettingsMessage("Saved. Restart LGMod to apply."); }
     catch (error) { setSettingsMessage(String(error)); }
     finally { setBusyAction(null); }
   };
@@ -734,23 +621,20 @@ function App() {
   const inspectOutput = async (file: RetainedFile) => {
     const request = ++outputRequest.current;
     setOutputText(null); setOutputError("");
-    try { const value = await invoke<{text: string; truncated: boolean}>("preview_retained_file", {gameId: actionGameId,sessionId: outputSession, path: file.path}); if (request === outputRequest.current) setOutputText({path: file.path, ...value}); }
+    try { const value = await transport.invoke("preview_retained_file", {gameId: actionGameId,sessionId: outputSession, path: file.path}); if (request === outputRequest.current) setOutputText({path: file.path, ...value}); }
     catch (error) { if (request === outputRequest.current) setOutputError(String(error)); }
   };
   const exportReport = async () => {
-    try {
-      const path = await save({ defaultPath: `lgmod-session-${session.id}.json`, filters: [{ name: "JSON report", extensions: ["json"] }] });
-      if (path) await invoke("export_session_report", {gameId: actionGameId, path });
-    } catch (error) { setArchiveError(String(error)); }
+    try { await exportSessionReport(transport, actionGameId, session.id); }
+    catch (error) { setArchiveError(String(error)); }
   };
 
   // Offline suggestion only; an unavailable service just means no suggestion.
-  const findUpdateMatches = useCallback(async (archivePath: string, files: {destination: string; recognized: boolean}[]) => {
-    try {
-      return await invoke<ModMatch[]>("find_mod_matches", {gameId: actionGameId, archiveName: archivePath.split(/[\\/]/).pop() ?? archivePath,
-        destinations: files.filter(file => file.recognized && file.destination).map(file => file.destination)});
-    } catch { return []; }
-  }, [actionGameId]);
+  const findUpdateMatches = useCallback(
+    (archivePath: string, files: {destination: string; recognized: boolean}[]) =>
+      findModUpdateMatches(transport, actionGameId, archivePath, files),
+    [actionGameId, transport],
+  );
 
   const loadArchive = useCallback(async (selected: string) => {
     if (archiveLock.current) return;
@@ -758,8 +642,8 @@ function App() {
     setArchiveError(null);
     setInspecting(true);
     try {
-      const nextPreview = await invoke<ArchivePreview>("preview_archive", {gameId: actionGameId, path: selected });
-      const snapshot = await invoke<LibrarySnapshot>("library_snapshot");
+      const nextPreview = await transport.invoke("preview_archive", {gameId: actionGameId, path: selected });
+      const snapshot = await transport.invoke("library_snapshot");
       const duplicate = snapshot.mods.find(item => item.archiveHash === nextPreview.sha256);
       if (duplicate) {
         setBatch([{path: selected, preview: nextPreview, status: "duplicate", selected: false, message: `Already installed: ${duplicate.name}`}]);
@@ -778,7 +662,7 @@ function App() {
       archiveLock.current = false;
       setInspecting(false); setMatchesLoading(false);
     }
-  }, [actionGameId, findUpdateMatches]);
+  }, [actionGameId, findUpdateMatches, transport]);
 
   const loadArchives = useCallback(async (paths: string[]) => {
     if (archiveLock.current) return;
@@ -788,9 +672,9 @@ function App() {
     setBatch([]); setBatchLimits({}); setInspecting(true); setArchiveError(null);
     try {
       // Get fresh registry hashes rather than relying on a stale visible list.
-      const snapshot = await invoke<LibrarySnapshot>("library_snapshot");
+      const snapshot = await transport.invoke("library_snapshot");
       if (!snapshot.daemon.connected || !snapshot.daemon.compatible) throw new Error("LGMod service is unavailable");
-      const entries = await previewBatch(paths, snapshot.mods, path => invoke<ArchivePreview>("preview_archive", {gameId: actionGameId,path}),
+      const entries = await previewBatch(paths, snapshot.mods, path => transport.invoke("preview_archive", {gameId: actionGameId,path}),
         entry => setBatch(current => current ? [...current, entry] : current), () => batchStopped.current);
       for (const entry of entries) {
         if (batchStopped.current) break;
@@ -800,14 +684,14 @@ function App() {
       }
     } catch (error) { setArchiveError(String(error)); }
     finally { archiveLock.current = false; setInspecting(false); }
-  }, [loadArchive, actionGameId, findUpdateMatches]);
+  }, [loadArchive, actionGameId, findUpdateMatches, transport]);
 
   const chooseArchive = useCallback(async () => {
     try {
-      const selected = await open({multiple: true, directory: false, title: `Choose ${game?.name ?? "game"} mod archives`, filters: [{name: "Mod archives", extensions: ["zip", "7z", "rar", "ZIP", "7Z", "RAR"]}]});
+      const selected = await transport.dialogs.open({multiple: true, directory: false, title: `Choose ${game?.name ?? "game"} mod archives`, filters: [{name: "Mod archives", extensions: ["zip", "7z", "rar", "ZIP", "7Z", "RAR"]}]});
       if (selected) await loadArchives(Array.isArray(selected) ? selected : [selected]);
     } catch (error) { setArchiveError(String(error)); }
-  }, [game?.name, loadArchives]);
+  }, [game?.name, loadArchives, transport]);
 
   useEffect(() => {
     if (!("__TAURI_INTERNALS__" in window)) return;
@@ -832,7 +716,7 @@ function App() {
     if (!preview) return;
     setInspecting(true); setArchiveError(null);
     try {
-      const next = await invoke<ArchivePreview>("preview_archive", {gameId: actionGameId,path: preview.archivePath, mappings: Object.entries(mappingDraft).map(([sourcePath, destination]) => ({sourcePath, destination}))});
+      const next = await transport.invoke("preview_archive", {gameId: actionGameId,path: preview.archivePath, mappings: Object.entries(mappingDraft).map(([sourcePath, destination]) => ({sourcePath, destination}))});
       if (next.sha256 !== preview.sha256) throw new Error("The archive changed. Close this dialog and select it again.");
       setPreview(next); setMappingValidated(true);
       const matches = await findUpdateMatches(next.archivePath, next.files);
@@ -848,22 +732,20 @@ function App() {
     setBusyAction("import");
     setArchiveError(null);
     try {
-      let current = await invoke<OperationSummary>("start_import", {gameId: actionGameId,
-        path: preview.archivePath,
-        expectedSha256: preview.sha256,
-        name: modName.trim(),
-        mappings: Object.entries(mappingDraft).map(([sourcePath, destination]) => ({sourcePath, destination})),
-        updateModId: updateTarget || null,
-      });
-      window.localStorage.setItem(pendingOperationKey, current.id);
-      setOperation(current);
-      while (current.state === "queued" || current.state === "running") {
-        await new Promise((resolve) => window.setTimeout(resolve, 300));
-        current = await invoke<OperationSummary>("operation_status", { operationId: current.id });
-        setOperation(current);
-      }
-      window.localStorage.removeItem(pendingOperationKey);
-      if (current.state !== "succeeded") throw new Error(current.error || current.message || `Import ${current.state}`);
+      const current = await runOperation(
+        transport,
+        "start_import",
+        {
+          gameId: actionGameId,
+          path: preview.archivePath,
+          expectedSha256: preview.sha256,
+          name: modName.trim(),
+          mappings: Object.entries(mappingDraft).map(([sourcePath, destination]) => ({sourcePath, destination})),
+          updateModId: updateTarget || null,
+        },
+        { onUpdate: setOperation },
+      );
+      assertOperationSucceeded(current, "Import");
       setPreview(null);
       await refresh();
       // Show the version list so the switch is visible and reversible.
@@ -874,11 +756,11 @@ function App() {
       setInstalling(false);
       setBusyAction(null);
     }
-  }, [modName, preview, refresh, mappingDraft, mappingValidated, actionGameId, updateTarget]);
+  }, [modName, preview, refresh, mappingDraft, mappingValidated, actionGameId, updateTarget, transport]);
 
   const importSelectedArchives = async () => {
     if (!batch || installing || inspecting || session.present || busyAction) return;
-    if (window.localStorage.getItem(pendingOperationKey)) {
+    if (hasPendingOperation(transport.storage)) {
       setArchiveError("An import may still be running. Restart LGMod to reconnect before importing more archives.");
       return;
     }
@@ -887,18 +769,15 @@ function App() {
     try {
       await importBatch(batch, async entry => {
         try {
-        const item = entry.preview!;
-        let current = await invoke<OperationSummary>("start_import", {gameId: actionGameId,path: entry.path, expectedSha256: item.sha256, name: item.suggestedName, mappings: [], updateModId: entry.updateModId || null});
-        window.localStorage.setItem(pendingOperationKey, current.id);
-        setOperation(current);
-        while (current.state === "queued" || current.state === "running") {
-          await new Promise(resolve => window.setTimeout(resolve, 300));
-          current = await invoke<OperationSummary>("operation_status", {operationId: current.id});
-          setOperation(current);
-        }
-        window.localStorage.removeItem(pendingOperationKey);
-        if (current.state !== "succeeded") throw new Error(current.error || current.message || `Import ${current.state}`);
-        return current.message;
+          const item = entry.preview!;
+          const current = await runOperation(
+            transport,
+            "start_import",
+            {gameId: actionGameId, path: entry.path, expectedSha256: item.sha256, name: item.suggestedName, mappings: [], updateModId: entry.updateModId || null},
+            { onUpdate: setOperation },
+          );
+          assertOperationSucceeded(current, "Import");
+          return current.message;
         } catch (error) {
           // Do not submit another import when the current operation's outcome
           // is unknown, or keep cascading after a daemon failure.
@@ -916,35 +795,35 @@ function App() {
     setBusyAction(item.id);
     setArchiveError(null);
     try {
-      await invoke<ModSummary>("set_mod_enabled", { modId: item.id, enabled: !item.enabled });
+      await transport.invoke("set_mod_enabled", { modId: item.id, enabled: !item.enabled });
       await refresh();
     } catch (error) {
       setArchiveError(String(error));
     } finally {
       setBusyAction(null);
     }
-  }, [refresh]);
+  }, [refresh, transport]);
 
   const changeConfiguration = async (action: "save" | "restore" | "delete" | "toggle-all") => {
-    if (!healthy || busyAction || session.present || operation?.state === "queued" || operation?.state === "running") return;
+    if (!healthy || busyAction || session.present || isOperationActive(operation)) return;
     setBusyAction("configuration"); setConfigurationError(""); setConfigurationNotice("");
     const selected = configurations.find(item => item.id === configurationId);
     try {
       if (action === "save") {
-        const saved = await invoke<ModConfiguration>("save_mod_configuration", {gameId: actionGameId,name: configurationName});
+        const saved = await transport.invoke("save_mod_configuration", {gameId: actionGameId,name: configurationName});
         setConfigurations(current => [saved, ...current]); setConfigurationId(saved.id); setConfigurationName("");
         setConfigurationNotice(`Saved “${saved.name}”: ${saved.enabledCount} enabled, ${saved.modCount - saved.enabledCount} disabled.`);
       } else if (action === "restore") {
-        await invoke("apply_mod_configuration", {gameId: actionGameId,configurationId});
+        await transport.invoke("apply_mod_configuration", {gameId: actionGameId,configurationId});
         setConfigurationNotice(`Restored “${selected?.name}”. Mods added since it was saved are disabled.`);
         await refresh();
       } else if (action === "delete") {
-        const items = await invoke<ModConfiguration[]>("delete_mod_configuration", {gameId: actionGameId,configurationId});
+        const items = await transport.invoke("delete_mod_configuration", {gameId: actionGameId,configurationId});
         setConfigurations(items); setConfigurationId(items[0]?.id ?? "");
         setConfigurationNotice(`Deleted “${selected?.name}”.`);
       } else {
         const enabled = !mods.every(item => item.enabled);
-        await invoke("set_all_mods_enabled", {gameId: actionGameId,enabled});
+        await transport.invoke("set_all_mods_enabled", {gameId: actionGameId,enabled});
         setConfigurationNotice(`${enabled ? "Enabled" : "Disabled"} all installed mods.`);
         await refresh();
       }
@@ -956,108 +835,84 @@ function App() {
     setBusyAction(destination);
     setArchiveError(null);
     try {
-      await invoke<ConflictSummary>("set_conflict_winner", {gameId: actionGameId, destination, winnerModId });
+      await transport.invoke("set_conflict_winner", {gameId: actionGameId, destination, winnerModId });
       await refresh();
     } catch (error) {
       setArchiveError(String(error));
     } finally {
       setBusyAction(null);
     }
-  }, [refresh, actionGameId]);
+  }, [refresh, actionGameId, transport]);
 
   const prepareMods = useCallback(async () => {
     setBusyAction("prepare");
     setArchiveError(null);
     try {
-      let current = await invoke<OperationSummary>("prepare_mods", {gameId: actionGameId});
-      window.localStorage.setItem(pendingOperationKey, current.id);
-      setOperation(current);
-      while (current.state === "queued" || current.state === "running") {
-        await new Promise((resolve) => window.setTimeout(resolve, 400));
-        current = await invoke<OperationSummary>("operation_status", { operationId: current.id });
-        setOperation(current);
-      }
-      window.localStorage.removeItem(pendingOperationKey);
-      if (current.state === "failed") throw new Error(current.error || current.message);
+      const current = await runOperation(transport, "prepare_mods", {gameId: actionGameId}, { onUpdate: setOperation });
+      assertOperationNotFailed(current);
       await refresh();
     } catch (error) {
       setArchiveError(String(error));
     } finally {
       setBusyAction(null);
     }
-  }, [refresh, actionGameId]);
+  }, [refresh, actionGameId, transport]);
 
   const cancelCurrentOperation = useCallback(async () => {
     if (!operation) return;
     try {
-      const updated = await invoke<OperationSummary>("cancel_operation", { operationId: operation.id });
+      const updated = await cancelOperation(transport, operation.id);
       setOperation(updated);
     } catch (error) {
       setArchiveError(String(error));
     }
-  }, [operation]);
+  }, [operation, transport]);
 
   const identifySources = useCallback(async () => {
     setBusyAction("identify_sources");
     setArchiveError(null);
     try {
-      let current = await invoke<OperationSummary>("identify_nexus_sources", {gameId: actionGameId, refresh: false });
-      window.localStorage.setItem(pendingOperationKey, current.id);
-      setOperation(current);
-      while (current.state === "queued" || current.state === "running") {
-        await new Promise(resolve => window.setTimeout(resolve, 300));
-        current = await invoke<OperationSummary>("operation_status", { operationId: current.id });
-        setOperation(current);
-      }
-      window.localStorage.removeItem(pendingOperationKey);
-      if (current.state === "failed") throw new Error(current.error || current.message);
+      const current = await runOperation(transport, "identify_nexus_sources", {gameId: actionGameId, refresh: false }, { onUpdate: setOperation });
+      assertOperationNotFailed(current);
       await refresh();
       setModDetails(null);
     } catch (error) { setArchiveError(String(error)); }
     finally { setBusyAction(null); }
-  }, [refresh, actionGameId]);
+  }, [refresh, actionGameId, transport]);
 
   const checkNexusUpdates = useCallback(async () => {
     setBusyAction("check_nexus_updates");
     setArchiveError(null);
     try {
-      let current = await invoke<OperationSummary>("check_nexus_updates", {gameId: actionGameId, refresh: true});
-      window.localStorage.setItem(pendingOperationKey, current.id);
-      setOperation(current);
-      while (current.state === "queued" || current.state === "running") {
-        await new Promise(resolve => window.setTimeout(resolve, 300));
-        current = await invoke<OperationSummary>("operation_status", {operationId: current.id});
-        setOperation(current);
-      }
-      window.localStorage.removeItem(pendingOperationKey);
+      const current = await runOperation(transport, "check_nexus_updates", {gameId: actionGameId, refresh: true}, { onUpdate: setOperation });
       await refresh();
-      if (current.state === "failed") throw new Error(current.error || current.message);
+      assertOperationNotFailed(current);
     } catch (error) { setArchiveError(String(error)); }
     finally { setBusyAction(null); }
-  }, [refresh, actionGameId]);
+  }, [refresh, actionGameId, transport]);
 
   const inspectMod = useCallback(async (modId: string, reviewSource = false) => {
     const request = ++modDetailsRequest.current;
     setSourceReviewId(reviewSource ? modId : null);
     setArchiveError(null);
     try {
-      const details = await invoke<ModDetails>("get_mod", { modId });
+      const details = await transport.invoke("get_mod", { modId });
       if (request !== modDetailsRequest.current) return;
       setModDetails(details);
       setDetailName(details.mod.name);
     } catch (error) {
       if (request === modDetailsRequest.current) setArchiveError(String(error));
     }
-  }, []);
+  }, [transport]);
 
   const identifyCurrentSource = async () => {
     if (!modDetails || sourceBusy || busyAction) return;
     const modId = modDetails.mod.id;
     setSourceBusy(modId); setSourceError(null);
     try {
-      const nexus = await invoke<NexusSource>("identify_nexus_source", {modId, refresh: true});
+      const nexus = await transport.invoke("identify_nexus_source", {modId, refresh: true});
       setModDetails(current => current?.mod.id === modId ? {...current, nexus} : current);
-      const details = await invoke<ModDetails>("get_mod", {modId});
+      const details = await transport.invoke("get_mod", {modId});
       setModDetails(current => current?.mod.id === modId ? details : current);
       await refresh();
     } catch (error) { setSourceError({modId, message: String(error)}); }
@@ -1070,9 +925,9 @@ function App() {
     setSourceBusy(modId);
     setSourceError(null);
     try {
-      const nexus = await invoke<NexusSource>("select_nexus_source", { modId, fileId });
+      const nexus = await transport.invoke("select_nexus_source", { modId, fileId });
       setModDetails(current => current?.mod.id === modId ? { ...current, nexus } : current);
-      const details = await invoke<ModDetails>("get_mod", { modId });
+      const details = await transport.invoke("get_mod", { modId });
       setModDetails(current => current?.mod.id === modId ? details : current);
       await refresh();
     } catch (error) {
@@ -1082,7 +937,7 @@ function App() {
 
   const openNexusMod = async (fileId: number) => {
     if (!modDetails) return;
-    try { await invoke("open_nexus_mod", { modId: modDetails.mod.id, fileId }); }
+    try { await transport.invoke("open_nexus_mod", { modId: modDetails.mod.id, fileId }); }
     catch (error) { setSourceError({ modId: modDetails.mod.id, message: String(error) }); }
   };
 
@@ -1091,7 +946,7 @@ function App() {
     setBusyAction("verify");
     setArchiveError(null);
     try {
-      const report = await invoke<VerificationSummary>("verify_generation", {gameId: actionGameId, generationId: preparation.generationId });
+      const report = await transport.invoke("verify_generation", {gameId: actionGameId, generationId: preparation.generationId });
       setVerification(report);
       if (!report.valid) {setArchiveError(report.error);await refresh();}
     } catch (error) {
@@ -1100,16 +955,16 @@ function App() {
     } finally {
       setBusyAction(null);
     }
-  }, [preparation.generationId, actionGameId, refresh]);
+  }, [preparation.generationId, actionGameId, refresh, transport]);
 
   const toggleActivation = useCallback(async () => {
     setBusyAction("activation");
     setArchiveError(null);
     try {
       if (session.present) {
-        await invoke<SessionSummary>("deactivate_mods", { sessionId: session.id });
+        await transport.invoke("deactivate_mods", { sessionId: session.id });
       } else {
-        await invoke<SessionSummary>("activate_mods", {gameId: actionGameId});
+        await transport.invoke("activate_mods", {gameId: actionGameId});
       }
       await refresh();
     } catch (error) {
@@ -1118,26 +973,26 @@ function App() {
     } finally {
       setBusyAction(null);
     }
-  }, [refresh, session.id, session.present, actionGameId]);
+  }, [refresh, session.id, session.present, actionGameId, transport]);
 
   const playModded = useCallback(async (diagnosticLogging: boolean) => {
     setBusyAction("launch");
     setArchiveError(null);
     try {
-      const next = await invoke<SessionSummary>("launch_modded", {gameId: actionGameId, diagnosticLogging });
+      const next = await transport.invoke("launch_modded", {gameId: actionGameId, diagnosticLogging });
       setSession(next);
       await refresh();
     } catch (error) {
       setArchiveError(String(error));
       await refresh();
     } finally { setBusyAction(null); }
-  }, [refresh, actionGameId]);
+  }, [refresh, actionGameId, transport]);
 
   const saveModName = useCallback(async () => {
     if (!modDetails || !detailName.trim()) return;
     setBusyAction(modDetails.mod.id);
     try {
-      const updated = await invoke<ModSummary>("rename_mod", { modId: modDetails.mod.id, name: detailName.trim() });
+      const updated = await transport.invoke("rename_mod", { modId: modDetails.mod.id, name: detailName.trim() });
       setModDetails(current => current?.mod.id === updated.id ? { ...current, mod: updated } : current);
       setDetailName(updated.name);
       await refresh();
@@ -1146,9 +1001,9 @@ function App() {
     } finally {
       setBusyAction(null);
     }
-  }, [detailName, modDetails, refresh]);
+  }, [detailName, modDetails, refresh, transport]);
 
-  const modMutationLocked = !healthy || session.present || busyAction !== null || sourceBusy !== null || operation?.state === "queued" || operation?.state === "running";
+  const modMutationLocked = !healthy || session.present || busyAction !== null || sourceBusy !== null || isOperationActive(operation);
   const reviewingSource = Boolean(modDetails && sourceReviewId === modDetails.mod.id);
   const requestDeleteMod = (item: ModSummary) => { if (!modMutationLocked) { setDeleteError(""); setDeleteTarget(item); } };
   const removeMod = async () => {
@@ -1157,7 +1012,7 @@ function App() {
     setBusyAction(`delete:${id}`);
     setDeleteError("");
     try {
-      await invoke<ModSummary>("remove_mod", { modId: id });
+      await transport.invoke("remove_mod", { modId: id });
       setMods(current => current.filter(item => item.id !== id));
       setModDetails(current => current?.mod.id === id ? null : current);
       setDeleteTarget(null);
@@ -1175,8 +1030,8 @@ function App() {
     const modId = modDetails.mod.id;
     setBusyAction(`version:${modId}`); setVersionBusy(version.id); setArchiveError(null);
     try {
-      await invoke<ModSummary>(action === "use" ? "set_mod_version" : "delete_mod_version", {modId, versionId: version.id});
-      const details = await invoke<ModDetails>("get_mod", {modId});
+      await transport.invoke(action === "use" ? "set_mod_version" : "delete_mod_version", {modId, versionId: version.id});
+      const details = await transport.invoke("get_mod", {modId});
       setModDetails(current => current?.mod.id === modId ? details : current);
       await refresh();
     } catch (error) { setArchiveError(String(error)); }
@@ -1185,12 +1040,12 @@ function App() {
   const openMerge = async (item: ModSummary) => {
     if (modMutationLocked) return;
     setMergeSource(item); setMergeError(""); setMergeSuggestions([]); setMergeLoading(true);
-    try { setMergeSuggestions(await invoke<ModMatch[]>("find_mod_matches", {gameId: integrationGameId, modId: item.id})); }
+    try { setMergeSuggestions(await transport.invoke("find_mod_matches", {gameId: integrationGameId as GameId, modId: item.id})); }
     catch { /* Choosing a mod manually still works. */ }
     finally { setMergeLoading(false); }
   };
   const mergeMods = async (targetId: string, sourceId: string) => {
-    await invoke<ModSummary>("merge_mods", {targetModId: targetId, sourceModId: sourceId});
+    await transport.invoke("merge_mods", {targetModId: targetId, sourceModId: sourceId});
     setModDetails(current => current && [sourceId, targetId].includes(current.mod.id) ? null : current);
     await refresh();
     showVersions(targetId);
@@ -1210,16 +1065,13 @@ function App() {
     catch (error) { setArchiveError(String(error)); }
     finally { setBusyAction(null); setDuplicateBusy(null); }
   };
-  const dismissDuplicate = (pair: DuplicateMod) => setDismissedDuplicates(current => {
-    const next = [...current.filter(key => key !== duplicateKey(pair)), duplicateKey(pair)].slice(-500);
-    window.localStorage.setItem(dismissedDuplicatesKey, JSON.stringify(next));
-    return next;
-  });
+  const dismissDuplicate = (pair: DuplicateMod) => setDismissedDuplicates(current =>
+    dismissDuplicateInStorage(transport.storage, current, pair));
 
   const setSteamConfirmed = (confirmed: boolean) => {
     setSteamConfigured(confirmed);
-    if (confirmed) window.localStorage.setItem("lgmod.steamLaunchOptions", session.launchOptions);
-    else window.localStorage.removeItem("lgmod.steamLaunchOptions");
+    if (confirmed) transport.storage.setItem("lgmod.steamLaunchOptions", session.launchOptions);
+    else transport.storage.removeItem("lgmod.steamLaunchOptions");
     setShowSteamSetup(false);
   };
   const copyLaunchOptions = () => void navigator.clipboard.writeText(session.launchOptions).catch(() => setArchiveError("Automatic copy is unavailable. Select the command and copy it manually."));
@@ -1248,10 +1100,10 @@ function App() {
   const listItem = (item: GameSummary) => {
     const itemStatus = statusFor(item);
     const detail = item.gameId === integrationGameId ? itemStatus.label : item.runtime || item.platform;
-    return <GameListItem key={item.gameId} game={item} active={!minecraftSelected && item.gameId === game?.gameId} detail={detail} tone={itemStatus.tone} onSelect={() => selectGame(item.gameId)} />;
+    return <GameListItem key={item.gameId} game={item} active={!minecraftSelected && item.gameId === game?.gameId} detail={detail} tone={itemStatus.tone} onSelect={() => selectGame(item.gameId)} transport={transport} />;
   };
 
-  const configurationLocked = !healthy || session.present || busyAction !== null || configurationsLoading || operation?.state === "queued" || operation?.state === "running";
+  const configurationLocked = !healthy || session.present || busyAction !== null || configurationsLoading || isOperationActive(operation);
   const playControls = () => {
     if (session.present) return (
       <button className="button large" onClick={() => void toggleActivation()} disabled={!healthy || busyAction !== null || !sessionDisplay.canDeactivate} data-tooltip={sessionDisplay.hint}>
@@ -1354,7 +1206,7 @@ function App() {
   );
 
   const openModPage = async (id: string) => {
-    try { await invoke("open_mod_nexus_page", {modId: id}); }
+    try { await transport.invoke("open_mod_nexus_page", {modId: id}); }
     catch (error) { setArchiveError(String(error)); }
   };
   const modCell = (item: ModSummary, column: ColumnId) => {
@@ -1415,7 +1267,7 @@ function App() {
       {configurationNotice && <p className="configuration-feedback muted" role="status">{configurationNotice}</p>}
       {configurationError && <p className="configuration-feedback warn-text" role="alert">{configurationError}</p>}
       <DuplicateNotice pairs={visibleDuplicates(duplicates, mods, dismissedDuplicates)} names={Object.fromEntries(mods.map(item => [item.id, item.name]))} locked={modMutationLocked} busyKey={duplicateBusy} onMerge={pair => void mergeDuplicate(pair)} onDismiss={dismissDuplicate} />
-      <ModTable rows={visibleMods} totalCount={mods.length} enabledCount={enabledCount} locked={!healthy || session.present || busyAction !== null || operation?.state === "queued" || operation?.state === "running"}
+      <ModTable rows={visibleMods} totalCount={mods.length} enabledCount={enabledCount} locked={!healthy || session.present || busyAction !== null || isOperationActive(operation)}
         columns={modColumns} defaultColumns={['name','installed','files']} columnPrefs={columnPrefs} setColumnPrefs={setColumnPrefs} renderCell={modCell} rowClassName={item => item.nexusUpdate?.state === "update_available" ? "has-update" : ""}
         onToggle={item=>void toggleMod(item)} onToggleAll={()=>void changeConfiguration('toggle-all')} onMenu={(_item,target)=>setModMenu(target)} selectedId={modMenu?.modId||modDetails?.mod.id} menuId={modMenu?.modId}/>
 
@@ -1467,7 +1319,7 @@ function App() {
 
   const page = () => {
     if (startupLoading) return <LibraryPageSkeleton compact={tab !== "overview"}/>;
-    if (minecraftSelected) return <MinecraftLibrary snapshot={minecraftSnapshot} loading={minecraftLoading} error={minecraftError} onRefresh={refreshMinecraft} />;
+    if (minecraftSelected) return <MinecraftLibrary snapshot={minecraftSnapshot} loading={minecraftLoading} error={minecraftError} onRefresh={refreshMinecraft} transport={transport} />;
     if (!game) return (
       <div className="empty page-empty"><Mark /><strong>{loading ? "Loading game library…" : healthy ? libraryEntries.length ? "Select a game" : "No games found" : "The library can’t be refreshed yet"}</strong>
         <span>{loading ? "Checking installed games and Prism instances." : healthy ? "Choose a game from the library, or add an installed game." : "Reconnect the LGMod service to check your installed games."}</span>
@@ -1476,7 +1328,7 @@ function App() {
     const current = statusFor(game);
     const compact = activeTab !== "overview";
     return <>
-      <GameHero game={game} compact={compact} badge={<span className={`badge ${current.tone}`}><i className={`tone-dot ${current.tone}`} />{current.label}</span>} />
+      <GameHero game={game} compact={compact} badge={<span className={`badge ${current.tone}`}><i className={`tone-dot ${current.tone}`} />{current.label}</span>} transport={transport} />
       <div className="action-bar">
         {integrated ? <>
           {playControls()}
@@ -1508,15 +1360,15 @@ function App() {
         </>}
       </nav>}
       {integrated && operation && (["identify_sources", "check_nexus_updates"].includes(operation.kind) || (operation.kind === "import" && operation.state === "succeeded")) && <section className="card source-operation" aria-label="Nexus operation" aria-live="polite">
-        <div className="card-head"><strong>{operation.kind === "import" ? "Import mod" : operation.kind === "check_nexus_updates" ? "Check Nexus updates" : "Identify Nexus sources"}</strong><span className="spacer" />{operation.state === "queued" || operation.state === "running" ? <button className="button small" disabled={operation.cancelRequested} onClick={() => void cancelCurrentOperation()}>{operation.cancelRequested ? "Cancelling…" : "Cancel"}</button> : <button className="button small ghost" aria-label="Dismiss Nexus result" onClick={() => setOperation(null)}><CloseIcon /></button>}</div>
+        <div className="card-head"><strong>{operation.kind === "import" ? "Import mod" : operation.kind === "check_nexus_updates" ? "Check Nexus updates" : "Identify Nexus sources"}</strong><span className="spacer" />{isOperationActive(operation) ? <button className="button small" disabled={operation.cancelRequested} onClick={() => void cancelCurrentOperation()}>{operation.cancelRequested ? "Cancelling…" : "Cancel"}</button> : <button className="button small ghost" aria-label="Dismiss Nexus result" onClick={() => setOperation(null)}><CloseIcon /></button>}</div>
         <p className={operation.state === "failed" ? "warn-text" : "muted"}>{operation.message}</p>
-        {["identify_sources", "import"].includes(operation.kind) && operation.state !== "queued" && operation.state !== "running" && <div className="source-review-actions">
+        {["identify_sources", "import"].includes(operation.kind) && !isOperationActive(operation) && <div className="source-review-actions">
           {sourceReviewsError ? <><span className="warn-text" role="alert">Couldn’t load source choices: {sourceReviewsError}</span><button className="button small" onClick={() => setSourceReviewsRefresh(value => value + 1)}>Retry source choices</button></>
             : sourceReviewsLoading ? <span className="muted">Loading source choices…</span>
             : sourceReviews.length > 0 ? <button className="button small attention" onClick={() => void inspectMod(sourceReviews[0].id, true)}>Review source choices ({sourceReviews.length})</button>
             : <span className="muted">No source choices waiting.</span>}
         </div>}
-        {(operation.state === "queued" || operation.state === "running") && <><div className="progress" role="progressbar" aria-label={operation.kind === "check_nexus_updates" ? "Mods checked" : "Mod archives identified"} aria-valuemin={0} aria-valuemax={operation.totalUnits || 1} aria-valuenow={operation.completedUnits}><i style={{ width: `${operationPercent}%` }} /></div><small className="muted">{operation.completedUnits} of {operation.totalUnits} {operation.kind === "check_nexus_updates" ? "mods" : "mod archives"}</small></>}
+        {isOperationActive(operation) && <><div className="progress" role="progressbar" aria-label={operation.kind === "check_nexus_updates" ? "Mods checked" : "Mod archives identified"} aria-valuemin={0} aria-valuemax={operation.totalUnits || 1} aria-valuenow={operation.completedUnits}><i style={{ width: `${operationPercent}%` }} /></div><small className="muted">{operation.completedUnits} of {operation.totalUnits} {operation.kind === "check_nexus_updates" ? "mods" : "mod archives"}</small></>}
       </section>}
       {integrated && (activeTab === "overview" ? overview() : activeTab === "outputs" ? outputsTab() : <>{activeTab === "mods" ? modsTab() : conflictsTab()}{planBar()}</>)}
     </>;
@@ -1582,7 +1434,7 @@ function App() {
           onUse={version => void changeVersion("use", version)} onDelete={version => void changeVersion("delete", version)} onMerge={() => void openMerge(modDetails.mod)} />
         </>}
         <NexusUpdateDetails update={modDetails.mod.nexusUpdate} hasSource={Boolean(modDetails.nexus?.selectedFileId)} busy={busyAction === "check_nexus_updates"} locked={!healthy || busyAction !== null || sourceBusy !== null}
-          onCheck={() => void checkNexusUpdates()} onIdentify={() => void identifyCurrentSource()} onOpen={() => {void invoke("open_nexus_update", {modId: modDetails.mod.id}).catch(error => setArchiveError(String(error)));}} />
+          onCheck={() => void checkNexusUpdates()} onIdentify={() => void identifyCurrentSource()} onOpen={() => {void transport.invoke("open_nexus_update", {modId: modDetails.mod.id}).catch(error => setArchiveError(String(error)));}} />
         <section ref={nexusSourceSection} tabIndex={-1} className="nexus-source" aria-labelledby="nexus-source-title" aria-busy={sourceBusy === modDetails.mod.id}>
           <div className="field-row"><h3 id="nexus-source-title">Nexus source</h3><span className="spacer" /><button className="button small" disabled={sourceBusy !== null || busyAction !== null} onClick={() => void identifyCurrentSource()}>{sourceBusy === modDetails.mod.id ? "Checking…" : modDetails.nexus ? "Recheck source" : "Identify this mod"}</button></div>
           <p className="muted">Choose the Nexus file that matches your installed archive. Only the archive hash is sent to Nexus.</p>

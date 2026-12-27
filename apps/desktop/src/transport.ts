@@ -1,0 +1,411 @@
+import type { NexusUpdate } from "./NexusUpdateDetails.tsx";
+
+export type GameId = `steam:${string}` | `prism:${string}`;
+
+export type DaemonStatus = {
+  connected: boolean;
+  compatible: boolean;
+  daemonVersion: string;
+  apiVersion: number;
+  state: string;
+  socketPath: string;
+  databasePath: string;
+  error: string | null;
+};
+
+export type GameSummary = {
+  gameId: GameId;
+  capabilities: {
+    import: boolean;
+    manageMods: boolean;
+    prepare: boolean;
+    activate: boolean;
+    launch: boolean;
+    settings: boolean;
+    conflicts: boolean;
+    nexus: boolean;
+    loadOrder: boolean;
+  };
+  name: string;
+  platform: string;
+  installPath: string;
+  buildId: string;
+  runtime: string;
+  state: string;
+};
+
+export type SettingsDecision = { owner: string; name: string; state: string; reason: string };
+export type ModConfiguration = { id: string; name: string; createdAt: number; modCount: number; enabledCount: number };
+
+export type SessionSummary = {
+  gameId: string;
+  id: string;
+  generationId: string;
+  state: string;
+  mountRoot: string;
+  workerPid: number;
+  error: string;
+  present: boolean;
+  launchState: string;
+  launchOptions: string;
+  outputRoot: string;
+  reportJson: string;
+  reportPath: string;
+  reportSavedAt?: number;
+  currentPolicyVersion?: number;
+  startupProgress?: {
+    phase: "initializing" | "verifying" | "indexing" | "mounting";
+    completed: number;
+    total: number;
+    path: string;
+  } | null;
+};
+
+export type ConflictSummary = {
+  destination: string;
+  winnerModId: string;
+  providers: { modId: string; modName: string }[];
+};
+
+export type PreparationSummary = {
+  prepared: boolean;
+  generationId: string;
+  baselineId: string;
+  baselineIdentitySha256: string;
+  gameBuildId: string;
+  baselineFileCount: number;
+  baselineTotalSize: number;
+  entryCount: number;
+  state: string;
+  baselineCreated: boolean;
+};
+
+export type OperationSummary = {
+  id: string;
+  kind: string;
+  state: string;
+  completedUnits: number;
+  totalUnits: number;
+  message: string;
+  error: string;
+  resultId: string;
+  cancelRequested: boolean;
+};
+
+export type VerificationSummary = {
+  valid: boolean;
+  generationId: string;
+  entryCount: number;
+  checks: string[];
+  error: string;
+};
+
+export type ModMatch = {
+  modId: string;
+  modName: string;
+  version: string;
+  confidence: "certain" | "likely" | "possible";
+  reasons: string[];
+  sharedFiles: number;
+  addedFiles: number;
+  removedFiles: number;
+};
+
+export type DuplicateMod = { sourceModId: string; target: ModMatch };
+
+export type ModVersion = {
+  id: string;
+  archiveHash: string;
+  archiveFormat: string;
+  importedAt: number;
+  fileCount: number;
+  originalFilename: string;
+  archiveSize: number;
+  version: string;
+  versionFromFilename: boolean;
+  nexusFileId: number;
+  active: boolean;
+};
+
+export type ModSummary = {
+  id: string;
+  name: string;
+  enabled: boolean;
+  versionId: string;
+  archiveHash: string;
+  fileCount: number;
+  installedAt: number;
+  sourceVersion: string;
+  nexusModId: number;
+  archiveFormat: string;
+  nexusCategory: string;
+  nexusUpdate: NexusUpdate | null;
+  versionCount: number;
+  versionLabel: string;
+};
+
+export type NexusCandidate = {
+  gameDomain: string;
+  modId: number;
+  fileId: number;
+  modName: string;
+  fileName: string;
+  version: string;
+};
+
+export type NexusSource = {
+  md5: string;
+  checkedAt: number;
+  selectedFileId: number;
+  candidates: NexusCandidate[];
+};
+
+export type ModDetails = {
+  mod: ModSummary;
+  files: { sourcePath: string; destination: string; kind: string; contentSha256: string; size: number }[];
+  source: { kind: string; originalPath: string; originalFilename: string; archiveSize: number; importedAt: number } | null;
+  nexus: NexusSource | null;
+  versions: ModVersion[];
+};
+
+export type LibrarySnapshot = {
+  daemon: DaemonStatus;
+  integrationGameId: GameId;
+  games: GameSummary[];
+  mods: ModSummary[];
+  conflicts: ConflictSummary[];
+  preparation: PreparationSummary;
+  session: SessionSummary;
+  settings: SettingsDecision[];
+};
+
+export type ArchiveFilePreview = {
+  sourcePath: string;
+  destination: string;
+  kind: string;
+  size: number;
+  recognized: boolean;
+};
+
+export type ArchivePreview = {
+  archivePath: string;
+  suggestedName: string;
+  format: string;
+  sha256: string;
+  archiveSize: number;
+  unpackedSize: number;
+  entryCount: number;
+  recognizedCount: number;
+  files: ArchiveFilePreview[];
+  warnings: string[];
+  canImport: boolean;
+};
+
+export type RetainedFile = { path: string; category: string; owner: string; size: number; deleted: boolean };
+export type RetainedSession = {
+  id: string;
+  modifiedAt: number;
+  sealed: boolean;
+  gameBuild: string;
+  files: RetainedFile[];
+  totalFileCount: number;
+  error: string | null;
+};
+export type DesktopPreferences = {
+  preferences: { renderer: "auto" | "xwayland" | "native-wayland" };
+  configPath: string;
+  dataPath: string;
+  storePath: string;
+  archivesPath: string;
+  outputsPath: string;
+  steamRoots: string[];
+  effectiveBackend: string;
+};
+
+export type MinecraftInstance = {
+  gameId: GameId;
+  instanceId: string;
+  name: string;
+  instanceDirectory: string;
+  gameDirectory: string;
+  minecraftVersion: string;
+  loader: string;
+  loaderVersion: string;
+  javaOverride: string;
+  warnings: string[];
+  canImport: boolean;
+  canLaunch: boolean;
+  lastPlayed?: number;
+};
+
+export type ExternalMinecraftInstallation = Omit<MinecraftInstance, "gameId"> & { source: string };
+export type MinecraftEntry = MinecraftInstance | ExternalMinecraftInstallation;
+
+export type MinecraftSnapshot = {
+  instancesDirectory: string;
+  instances: MinecraftInstance[];
+  externalInstallations?: ExternalMinecraftInstallation[];
+  issues: { instanceId: string; detail: string }[];
+};
+
+export type MinecraftMod = {
+  legacyForge?: { kind: string; warnings: string[] };
+  bundled?: boolean;
+  id: string;
+  name: string;
+  version: string;
+  loader: string;
+  dependencies: { id: string; range: unknown; kind: string }[];
+};
+
+export type ModrinthVersion = {
+  projectId: string;
+  versionId: string;
+  projectTitle: string | null;
+  name: string;
+  versionNumber: string;
+  versionType: string;
+  datePublished: string;
+  gameVersions: string[];
+  loaders: string[];
+  fileName: string;
+  metadataWarning: string | null;
+};
+
+export type ModrinthSource = {
+  sha256: string;
+  sha512: string;
+  checkedAt: number;
+  attemptedAt: number;
+  version: ModrinthVersion | null;
+  error: string | null;
+};
+
+export type MinecraftWorkspaceSnapshot = {
+  inventory: {
+    jars: { path: string; filename: string; enabled: boolean; mods: MinecraftMod[]; issues: string[] }[];
+    issues: { owner: string; dependency: string; requirement: string; installed: string; severity: string; detail: string }[];
+  };
+  managedMods: { id: string; filename: string; kind: string; source: string; enabled: boolean; mods: MinecraftMod[] }[];
+  configurations: { id: string; name: string }[];
+  modrinthSources?: Record<string, ModrinthSource>;
+  prepared: boolean;
+  projectionRoots: string[];
+  session: {
+    id: string;
+    state: string;
+    detail: string;
+    visibilityConfirmed: boolean;
+    worker: { pid: number } | null;
+    game: { pid: number } | null;
+  } | null;
+  canLaunch: boolean;
+};
+
+export type DesktopCommandMap = {
+  library_snapshot: { args: undefined; result: LibrarySnapshot };
+  minecraft_library: { args: { instancesDirectory: string | null }; result: MinecraftSnapshot };
+  delete_minecraft_instance: { args: { instancesDirectory: string; instanceId: string; instanceDirectory: string }; result: void };
+  minecraft_workspace: {
+    args: { gameId: GameId; instancesDirectory: string; action: string } & Record<string, unknown>;
+    result: MinecraftWorkspaceSnapshot;
+  };
+  open_minecraft_modrinth_page: { args: { gameId: GameId; instancesDirectory: string; modId: string; version: boolean }; result: void };
+  discover_games: { args: undefined; result: GameSummary[] };
+  add_game: { args: { path: string }; result: GameSummary };
+  game_art: { args: { gameId: string; kind: string }; result: ArrayBuffer };
+  desktop_preferences: { args: undefined; result: DesktopPreferences };
+  save_desktop_preferences: { args: { preferences: { renderer: string } }; result: void };
+  retained_outputs: { args: { gameId: GameId }; result: RetainedSession[] };
+  preview_retained_file: { args: { gameId: GameId; sessionId: string; path: string }; result: { text: string; truncated: boolean } };
+  export_session_report: { args: { gameId: GameId; path: string }; result: void };
+  session_status: { args: { gameId: GameId }; result: SessionSummary };
+  activate_mods: { args: { gameId: GameId }; result: SessionSummary };
+  deactivate_mods: { args: { sessionId: string }; result: SessionSummary };
+  launch_modded: { args: { gameId: GameId; diagnosticLogging: boolean }; result: SessionSummary };
+  reset_owner_settings: { args: { gameId: GameId; owner: string }; result: void };
+  open_managed_folder: { args: { kind: string }; result: void };
+  preview_archive: {
+    args: { gameId: GameId; path: string; mappings?: { sourcePath: string; destination: string }[] };
+    result: ArchivePreview;
+  };
+  find_mod_matches: {
+    args: { gameId: GameId; archiveName?: string; destinations?: string[]; modId?: string };
+    result: ModMatch[];
+  };
+  find_duplicate_mods: { args: { gameId: GameId }; result: DuplicateMod[] };
+  start_import: {
+    args: {
+      gameId: GameId;
+      path: string;
+      expectedSha256: string;
+      name: string;
+      mappings: { sourcePath: string; destination: string }[];
+      updateModId: string | null;
+    };
+    result: OperationSummary;
+  };
+  prepare_mods: { args: { gameId: GameId }; result: OperationSummary };
+  identify_nexus_sources: { args: { gameId: GameId; refresh: boolean }; result: OperationSummary };
+  check_nexus_updates: { args: { gameId: GameId; refresh: boolean }; result: OperationSummary };
+  operation_status: { args: { operationId: string }; result: OperationSummary };
+  cancel_operation: { args: { operationId: string }; result: OperationSummary };
+  get_mod: { args: { modId: string }; result: ModDetails };
+  set_mod_enabled: { args: { modId: string; enabled: boolean }; result: ModSummary };
+  set_all_mods_enabled: { args: { gameId: GameId; enabled: boolean }; result: void };
+  rename_mod: { args: { modId: string; name: string }; result: ModSummary };
+  remove_mod: { args: { modId: string }; result: ModSummary };
+  set_mod_version: { args: { modId: string; versionId: string }; result: ModSummary };
+  delete_mod_version: { args: { modId: string; versionId: string }; result: ModSummary };
+  merge_mods: { args: { targetModId: string; sourceModId: string }; result: ModSummary };
+  mod_configurations: { args: { gameId: GameId }; result: ModConfiguration[] };
+  save_mod_configuration: { args: { gameId: GameId; name: string }; result: ModConfiguration };
+  apply_mod_configuration: { args: { gameId: GameId; configurationId: string }; result: void };
+  delete_mod_configuration: { args: { gameId: GameId; configurationId: string }; result: ModConfiguration[] };
+  set_conflict_winner: { args: { gameId: GameId; destination: string; winnerModId: string }; result: ConflictSummary };
+  verify_generation: { args: { gameId: GameId; generationId: string }; result: VerificationSummary };
+  identify_nexus_source: { args: { modId: string; refresh: boolean }; result: NexusSource };
+  select_nexus_source: { args: { modId: string; fileId: number }; result: NexusSource };
+  open_nexus_mod: { args: { modId: string; fileId: number }; result: void };
+  open_mod_nexus_page: { args: { modId: string }; result: void };
+  open_nexus_update: { args: { modId: string }; result: void };
+};
+
+export type DesktopCommandName = keyof DesktopCommandMap;
+
+export type StoragePort = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+export type DialogOpenOptions = {
+  directory?: boolean;
+  multiple?: boolean;
+  title?: string;
+  filters?: { name: string; extensions: string[] }[];
+};
+
+export type DialogSaveOptions = {
+  defaultPath?: string;
+  filters?: { name: string; extensions: string[] }[];
+};
+
+export type DialogConfirmOptions = {
+  title?: string;
+  kind?: "info" | "warning" | "error";
+  okLabel?: string;
+  cancelLabel?: string;
+};
+
+export type DialogPort = {
+  open(options: DialogOpenOptions): Promise<string | string[] | null>;
+  save(options: DialogSaveOptions): Promise<string | null>;
+  confirm(message: string, options?: DialogConfirmOptions): Promise<boolean>;
+};
+
+export type DesktopTransport = {
+  invoke<K extends DesktopCommandName>(
+    command: K,
+    ...args: DesktopCommandMap[K]["args"] extends undefined ? [] : [args: DesktopCommandMap[K]["args"]]
+  ): Promise<DesktopCommandMap[K]["result"]>;
+  storage: StoragePort;
+  sleep(ms: number): Promise<void>;
+  dialogs: DialogPort;
+};

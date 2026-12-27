@@ -1,4 +1,4 @@
-import type {MinecraftModRow} from './minecraft-mods.mjs';
+import type {MinecraftModRow} from './minecraft.ts';
 
 export function ModrinthDetails({row,locked,identifying,onIdentify,onOpen}:{
   row:MinecraftModRow;locked:boolean;identifying:boolean;onIdentify:()=>void;onOpen:(version:boolean)=>void;
