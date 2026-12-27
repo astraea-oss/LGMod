@@ -11,6 +11,7 @@ use std::{
 const LIMIT: u64 = 4 * 1024 * 1024;
 const MAX_AGE_SECONDS: u64 = 6 * 60 * 60;
 
+#[derive(Clone)]
 pub struct Api {
     client: reqwest::Client,
     endpoint: String,
@@ -57,6 +58,10 @@ pub struct Version {
     pub kind: String,
     #[serde(default)]
     pub release_time: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub sha1: String,
 }
 #[derive(Debug)]
 pub struct Catalog {

@@ -1,7 +1,7 @@
 //! Java runtime RPCs, and managed Temurin runtimes from the Adoptium API.
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use lgm_core::{
     java_runtime::{HOST_ARCHITECTURE, JavaRuntime, JavaRuntimes, Requirement, ScanLocations},
     paths::AppPaths,
@@ -20,7 +20,7 @@ const METADATA_LIMIT: u64 = 1 << 20;
 /// A JRE is about 60 MB.
 const ARCHIVE_LIMIT: u64 = 300 << 20;
 
-fn runtimes(paths: &AppPaths) -> Result<JavaRuntimes> {
+pub(crate) fn runtimes(paths: &AppPaths) -> Result<JavaRuntimes> {
     JavaRuntimes::new(paths, ScanLocations::of_this_system())
 }
 
@@ -108,6 +108,48 @@ pub fn start_download(
     .with_context(|| format!("Cannot start the Java {major} download"))
 }
 
+/// Waits until this Java version is installed, for work that cannot go on
+/// without it. Joins a download that is already running; cancelling stops only
+/// a download that was started here.
+pub async fn install(
+    paths: Arc<AppPaths>,
+    database: Arc<Database>,
+    source: Adoptium,
+    major: u32,
+    handle: &mut Handle,
+) -> Result<()> {
+    let owner = format!("lgmod:java-{major}");
+    let (id, ours) = match database.active_operation_of(KIND, &owner)? {
+        Some(running) => (running.id, false),
+        None => (
+            start_download(paths, database.clone(), source, major)?.id,
+            true,
+        ),
+    };
+    loop {
+        let current = database
+            .get_operation(&id)?
+            .context("The Java download is missing")?;
+        match current.state.as_str() {
+            "succeeded" => return Ok(()),
+            "failed" | "cancelled" => bail!("Java {major} was not installed: {}", current.message),
+            _ => {}
+        }
+        let progress = handle.tick(
+            current.completed_units,
+            current.total_units,
+            &current.message,
+        );
+        if let Err(error) = progress {
+            if ours {
+                let _ = database.request_operation_cancel(&id);
+            }
+            return Err(error);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn download(
     paths: Arc<AppPaths>,
     source: Adoptium,
@@ -147,6 +189,7 @@ async fn download(
 }
 
 /// The official Temurin builds.
+#[derive(Clone)]
 pub struct Adoptium {
     client: Client,
     endpoint: String,
@@ -171,6 +214,15 @@ impl Adoptium {
             ])?,
             endpoint: "https://api.adoptium.net".into(),
         })
+    }
+
+    /// A fixture server on this computer.
+    #[cfg(test)]
+    pub fn loopback(endpoint: &str) -> Self {
+        Self {
+            client: Client::loopback(),
+            endpoint: endpoint.into(),
+        }
     }
 
     async fn latest(&self, major: u32) -> Result<Build> {

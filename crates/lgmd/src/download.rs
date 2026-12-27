@@ -20,18 +20,40 @@ pub enum Checksum {
     Sha1(String),
     Sha256(String),
     Sha512(String),
+    /// The source publishes none. Only the caller can decide whether the file
+    /// is acceptable, and has to check it in some other way.
+    Unpublished,
 }
+
+/// The server answered, but not with the file.
+#[derive(Debug)]
+pub struct Refused {
+    host: String,
+    pub status: reqwest::StatusCode,
+}
+impl std::fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} returned HTTP {}; try again later",
+            self.host, self.status
+        )
+    }
+}
+impl std::error::Error for Refused {}
 
 enum Hasher {
     Sha1(sha1::Sha1),
     Sha256(sha2::Sha256),
     Sha512(sha2::Sha512),
+    None,
 }
 
 impl Checksum {
     fn value(&self) -> &str {
         match self {
             Self::Sha1(value) | Self::Sha256(value) | Self::Sha512(value) => value,
+            Self::Unpublished => "",
         }
     }
     fn hasher(&self) -> Result<Hasher> {
@@ -39,6 +61,7 @@ impl Checksum {
             Self::Sha1(_) => (40, Hasher::Sha1(Default::default())),
             Self::Sha256(_) => (64, Hasher::Sha256(Default::default())),
             Self::Sha512(_) => (128, Hasher::Sha512(Default::default())),
+            Self::Unpublished => (0, Hasher::None),
         };
         let value = self.value();
         ensure!(
@@ -55,6 +78,7 @@ impl Hasher {
             Self::Sha1(hasher) => hasher.update(bytes),
             Self::Sha256(hasher) => hasher.update(bytes),
             Self::Sha512(hasher) => hasher.update(bytes),
+            Self::None => {}
         }
     }
     fn hex(self) -> String {
@@ -62,6 +86,7 @@ impl Hasher {
             Self::Sha1(hasher) => format!("{:x}", hasher.finalize()),
             Self::Sha256(hasher) => format!("{:x}", hasher.finalize()),
             Self::Sha512(hasher) => format!("{:x}", hasher.finalize()),
+            Self::None => String::new(),
         }
     }
 }
@@ -144,11 +169,13 @@ impl Client {
             .await
             .map_err(reqwest::Error::without_url)
             .with_context(|| format!("Cannot download from {host}"))?;
-        ensure!(
-            response.status().is_success(),
-            "{host} returned HTTP {}; try again later",
-            response.status()
-        );
+        if !response.status().is_success() {
+            return Err(Refused {
+                host,
+                status: response.status(),
+            }
+            .into());
+        }
         Ok(response)
     }
 

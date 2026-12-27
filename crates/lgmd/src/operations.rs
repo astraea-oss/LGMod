@@ -27,6 +27,17 @@ pub struct Handle {
 }
 
 impl Handle {
+    #[cfg(test)]
+    pub fn fixture(database: Arc<Database>, owner: &str) -> Self {
+        let id = Uuid::new_v4().to_string();
+        database.create_operation(&id, "fixture", owner).unwrap();
+        Self {
+            database,
+            id,
+            written: None,
+        }
+    }
+
     /// Records progress now.
     pub fn report(&mut self, completed: u64, total: u64, message: &str) -> Result<()> {
         self.check()?;

@@ -1,6 +1,7 @@
 //! Independent multi-root Minecraft session. The monitor survives daemon restart.
 use crate::{
     manifest::{EntrySource, MANIFEST_VERSION, ProjectionEntry, ProjectionManifest},
+    minecraft_game::{self, Game},
     mountinfo::{identity_for, verify_lgm_mount},
     projection::ProjectionFs,
     reservation::ReservationStore,
@@ -9,6 +10,9 @@ use anyhow::{Context, Result, bail};
 use fs2::FileExt;
 use lgm_core::{
     baseline::hash_file,
+    credentials::Secret,
+    integration::LaunchMode,
+    minecraft_launch::DirectLaunch,
     minecraft_session::{self as runtime, Plan, Session},
 };
 use std::{
@@ -58,6 +62,9 @@ pub fn recover(plan: &Plan) -> Result<()> {
                 bail!("Mount remained after regular unmount; reservation retained");
             }
         }
+    }
+    if let Some(direct) = &plan.direct {
+        let _ = fs::remove_dir_all(&direct.natives_directory);
     }
     ReservationStore::open(&plan.reservation_dir)?.release(&plan.session_id, &plan.token)?;
     Ok(())
@@ -115,6 +122,167 @@ pub fn visibility(pid: u32, plan: &Plan) -> Result<bool> {
         })
     }))
 }
+/// Runs Java itself. Returns once the game and everything it started in this
+/// instance has ended.
+fn play(
+    plan: &Plan,
+    direct: &DirectLaunch,
+    token: &Secret,
+    state: &mut Session,
+    slot: &mut Option<Game>,
+    healthy: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    let directory = plan
+        .instance
+        .game_directory
+        .as_ref()
+        .context("Game directory missing")?;
+    direct.prepare_natives()?;
+    state.state = "launching".into();
+    state.launch_requested = true;
+    state.detail = "Starting Java".into();
+    publish(plan, state)?;
+    let game = match Game::start(plan, direct, token) {
+        Ok(game) => slot.insert(game),
+        Err(error) => {
+            // No game exists, so the session can clean up after itself.
+            state.launch_requested = false;
+            return Err(error);
+        }
+    };
+    let process = game.process()?;
+    state.game = Some(process.clone());
+    publish(plan, state)?;
+    minecraft_game::record_play(plan);
+    let started = Instant::now();
+    let mut checked: Option<Instant> = None;
+    while !game.poll(plan, state)? {
+        if !state.visibility_confirmed {
+            if visibility(process.pid, plan).unwrap_or(false) {
+                state.visibility_confirmed = true;
+                state.state = "running".into();
+                state.detail = "Minecraft is running".into();
+                publish(plan, state)?;
+            } else if started.elapsed() > Duration::from_secs(5) {
+                bail!("Java cannot see every expected projection mount");
+            }
+        }
+        if checked.is_none_or(|checked| checked.elapsed() >= Duration::from_secs(1)) {
+            healthy()?;
+            publish(plan, state)?;
+            checked = Some(Instant::now());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    publish(plan, state)?;
+    // A wrapper script may have left the real game behind.
+    while !runtime::java_processes(directory)?.is_empty() {
+        state.detail = "Waiting for another Java process of this instance to end".into();
+        healthy()?;
+        publish(plan, state)?;
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Ok(())
+}
+fn play_through_prism(
+    plan: &Plan,
+    state: &mut Session,
+    healthy: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    state.state = "launching".into();
+    state.launch_requested = true;
+    state.detail = "Waiting for Java to report the selected game directory".into();
+    publish(plan, state)?;
+    let log = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(plan.session_dir.join("prism-launch.log"))?;
+    let mut launcher = Command::new(
+        plan.prism_executable
+            .as_ref()
+            .context("Prism executable is missing from the plan")?,
+    )
+    .arg("--dir")
+    .arg(
+        plan.instance
+            .instance_directory
+            .parent()
+            .and_then(Path::parent)
+            .context("Invalid native Prism data root")?,
+    )
+    .arg("--launch")
+    .arg(&plan.instance.instance_id)
+    .stdin(Stdio::null())
+    .stdout(Stdio::from(log.try_clone()?))
+    .stderr(Stdio::from(log))
+    .spawn()?;
+    state.launcher = runtime::process(launcher.id()).ok();
+    publish(plan, state)?;
+    let started = Instant::now();
+    let mut observed_game = false;
+    let mut clear_since = None;
+    let mut metadata_mismatch_since = None;
+    loop {
+        let _ = launcher.try_wait();
+        if plan.session_dir.join("minecraft-recover.json").is_file() {
+            bail!("Pending Prism launch cancelled by an explicit recovery request");
+        }
+        healthy()?;
+        match plan.verify_metadata() {
+            Ok(()) => metadata_mismatch_since = None,
+            Err(error) => {
+                // Prism saves OverrideJavaLocation, JavaPath and
+                // AutomaticJava separately. Confirm a mismatch after its
+                // short write sequence settles, before adopting Java.
+                let since = metadata_mismatch_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_secs(1) {
+                    return Err(error).context("Instance changed during the session");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        }
+        let games = runtime::java_processes(
+            plan.instance
+                .game_directory
+                .as_ref()
+                .context("Game directory missing")?,
+        )?;
+        if games.len() > 1 {
+            bail!("Multiple Java processes claim this instance; lifetime is ambiguous");
+        }
+        if let Some(game) = games.first() {
+            clear_since = None;
+            if let Some(previous) = &state.game
+                && previous != game
+            {
+                bail!("Java game process changed unexpectedly; retain the view for recovery");
+            }
+            if !visibility(game.pid, plan)? {
+                bail!("Java cannot see every expected projection mount");
+            }
+            observed_game = true;
+            state.game = Some(game.clone());
+            state.visibility_confirmed = true;
+            state.state = "running".into();
+            state.detail = "Minecraft is running through Prism".into();
+        } else if observed_game {
+            // Allow process enumeration to settle; launcher exit is never the lifetime authority.
+            let clear = clear_since.get_or_insert_with(Instant::now);
+            if clear.elapsed() > Duration::from_secs(2) {
+                break;
+            }
+        } else if started.elapsed() > Duration::from_secs(120) {
+            bail!(
+                "No matching Java process was verified. Cancel the pending launch in Prism before recovery"
+            );
+        }
+        publish(plan, state)?;
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Ok(())
+}
 pub fn run(path: &Path, expected_hash: &str) -> Result<()> {
     if hash_file(path)? != expected_hash {
         bail!("Frozen Minecraft plan hash mismatch");
@@ -138,6 +306,11 @@ pub fn run(path: &Path, expected_hash: &str) -> Result<()> {
         ..Default::default()
     };
     publish(&plan, &mut state)?;
+    let access_token = match plan.launch_mode {
+        LaunchMode::MinecraftDirect => Some(minecraft_game::receive_token()),
+        _ => None,
+    };
+    let mut game = None;
     let mut mounts = Vec::new();
     let result = (|| -> Result<()> {
         plan.validate()?;
@@ -215,48 +388,7 @@ pub fn run(path: &Path, expected_hash: &str) -> Result<()> {
             mounts.push(std::mem::ManuallyDrop::new(session));
             verify_lgm_mount(&root.root, &plan.session_id, &plan.token)?;
         }
-        // Launch only after every root is serving and instance metadata is stable.
-        plan.verify_metadata()
-            .context("Instance changed during setup")?;
-        state.state = "launching".into();
-        state.launch_requested = true;
-        state.detail = "Waiting for Java to report the selected game directory".into();
-        publish(&plan, &mut state)?;
-        let log = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(plan.session_dir.join("prism-launch.log"))?;
-        let mut launcher = Command::new(
-            plan.prism_executable
-                .as_ref()
-                .context("Prism executable is missing from the plan")?,
-        )
-        .arg("--dir")
-        .arg(
-            plan.instance
-                .instance_directory
-                .parent()
-                .and_then(Path::parent)
-                .context("Invalid native Prism data root")?,
-        )
-        .arg("--launch")
-        .arg(&plan.instance.instance_id)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log.try_clone()?))
-        .stderr(Stdio::from(log))
-        .spawn()?;
-        state.launcher = runtime::process(launcher.id()).ok();
-        publish(&plan, &mut state)?;
-        let started = Instant::now();
-        let mut observed_game = false;
-        let mut clear_since = None;
-        let mut metadata_mismatch_since = None;
-        loop {
-            let _ = launcher.try_wait();
-            if plan.session_dir.join("minecraft-recover.json").is_file() {
-                bail!("Pending Prism launch cancelled by an explicit recovery request");
-            }
+        let healthy = || -> Result<()> {
             if mounts.iter().any(|mount| mount.guard.is_finished()) {
                 bail!(
                     "A Minecraft projection worker stopped serving; retain the session for recovery"
@@ -270,60 +402,23 @@ pub fn run(path: &Path, expected_hash: &str) -> Result<()> {
                     );
                 }
             }
-            match plan.verify_metadata() {
-                Ok(()) => metadata_mismatch_since = None,
-                Err(error) => {
-                    // Prism saves OverrideJavaLocation, JavaPath and
-                    // AutomaticJava separately. Confirm a mismatch after its
-                    // short write sequence settles, before adopting Java.
-                    let since = metadata_mismatch_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= Duration::from_secs(1) {
-                        return Err(error).context("Instance changed during the session");
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-            }
             for root in &plan.roots {
                 verify_lgm_mount(&root.root, &plan.session_id, &plan.token)?;
             }
-            let games = runtime::java_processes(
-                plan.instance
-                    .game_directory
+            Ok(())
+        };
+        // Launch only after every root is serving and instance metadata is stable.
+        plan.verify_metadata()
+            .context("Instance changed during setup")?;
+        match access_token {
+            Some(token) => {
+                let direct = plan
+                    .direct
                     .as_ref()
-                    .context("Game directory missing")?,
-            )?;
-            if games.len() > 1 {
-                bail!("Multiple Java processes claim this instance; lifetime is ambiguous");
+                    .context("The plan has no Java command")?;
+                play(&plan, direct, &token?, &mut state, &mut game, &healthy)?;
             }
-            if let Some(game) = games.first() {
-                clear_since = None;
-                if let Some(previous) = &state.game
-                    && previous != game
-                {
-                    bail!("Java game process changed unexpectedly; retain the view for recovery");
-                }
-                if !visibility(game.pid, &plan)? {
-                    bail!("Java cannot see every expected projection mount");
-                }
-                observed_game = true;
-                state.game = Some(game.clone());
-                state.visibility_confirmed = true;
-                state.state = "running".into();
-                state.detail = "Minecraft is running through Prism".into();
-            } else if observed_game {
-                // Allow process enumeration to settle; launcher exit is never the lifetime authority.
-                let clear = clear_since.get_or_insert_with(Instant::now);
-                if clear.elapsed() > Duration::from_secs(2) {
-                    break;
-                }
-            } else if started.elapsed() > Duration::from_secs(120) {
-                bail!(
-                    "No matching Java process was verified. Cancel the pending launch in Prism before recovery"
-                );
-            }
-            publish(&plan, &mut state)?;
-            std::thread::sleep(Duration::from_secs(1));
+            None => play_through_prism(&plan, &mut state, &healthy)?,
         }
         state.state = "draining".into();
         publish(&plan, &mut state)?;
@@ -337,7 +432,10 @@ pub fn run(path: &Path, expected_hash: &str) -> Result<()> {
             }
         }
         state.state = "finished".into();
-        state.detail="Minecraft exited; original mod/pack files are visible. Worlds and settings remain in the instance.".into();
+        state.detail = format!(
+            "{}; original mod/pack files are visible. Worlds and settings remain in the instance.",
+            minecraft_game::ending(&state)
+        );
         publish(&plan, &mut state)?;
         Ok(())
     })();
@@ -354,6 +452,10 @@ pub fn run(path: &Path, expected_hash: &str) -> Result<()> {
             // Keep healthy views serving until an explicit recovery request. No
             // lazy/forced unmount is permitted even when launch evidence is lost.
             loop {
+                // The game may still be running; its result is recorded all the same.
+                if let Some(game) = &mut game {
+                    let _ = game.poll(&plan, &mut state);
+                }
                 if plan.session_dir.join("minecraft-recover.json").is_file() {
                     match recover(&plan) {
                         Ok(()) => {

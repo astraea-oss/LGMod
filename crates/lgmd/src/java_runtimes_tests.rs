@@ -76,10 +76,7 @@ impl Fixture {
         );
     }
     fn start(&self, major: u32) -> Result<String> {
-        let source = Adoptium {
-            client: Client::loopback(),
-            endpoint: self.server.endpoint.clone(),
-        };
+        let source = Adoptium::loopback(&self.server.endpoint);
         start_download(
             self.service.paths.clone(),
             self.service.database.clone(),

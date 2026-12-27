@@ -1,7 +1,17 @@
-//! Live mod loader version lists for the instance pickers. Each loader's
-//! upstream client plugs in here; clients of the RPC need no change.
-use anyhow::Result;
-use lgm_core::{minecraft_instance::Loader, paths::AppPaths};
+//! Mod loaders: their version lists for the pickers, and their part of a
+//! launch. Each loader's upstream client plugs in here; everything that calls
+//! this module works for any loader.
+use crate::minecraft_install::Installer;
+use anyhow::{Result, bail};
+use lgm_core::{
+    java_runtime::JavaRuntime,
+    minecraft_instance::{Loader, ModLoader},
+    minecraft_profile::Profile,
+    paths::AppPaths,
+};
+
+/// The official servers loaders publish on, in addition to Mojang's.
+pub const HOSTS: &[&str] = &[];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoaderVersion {
@@ -19,5 +29,32 @@ pub async fn versions(
 ) -> Result<Option<Vec<LoaderVersion>>> {
     match loader {
         Loader::Fabric | Loader::Quilt | Loader::Forge | Loader::NeoForge => Ok(None),
+    }
+}
+
+/// Whether [`install`] supports this loader for this Minecraft version. Until
+/// it does, instances using it cannot be prepared or launched directly.
+pub fn supported(loader: Loader, _minecraft_version: &str) -> bool {
+    match loader {
+        Loader::Fabric | Loader::Quilt | Loader::Forge | Loader::NeoForge => false,
+    }
+}
+
+/// Returns the loader's own profile, which the caller merges onto `minecraft`
+/// and whose libraries it then downloads. Minecraft's jar and Java are already
+/// installed. Work a loader needs beyond that, such as running its installer,
+/// happens here, using the installer's downloads, cache and cancellation.
+///
+/// Runs before every launch, so finished work has to be recognised.
+pub async fn install(
+    _installer: &mut Installer,
+    loader: &ModLoader,
+    _minecraft: &Profile,
+    _java: &JavaRuntime,
+) -> Result<Profile> {
+    match loader.kind {
+        Loader::Fabric | Loader::Quilt | Loader::Forge | Loader::NeoForge => {
+            bail!("LGMod cannot launch {} instances yet", loader.kind.label())
+        }
     }
 }

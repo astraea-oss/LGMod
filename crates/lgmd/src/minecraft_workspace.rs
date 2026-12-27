@@ -1,20 +1,27 @@
 //! Minecraft Workspace operations. This module never invokes Steam hooks.
 use crate::database::Database;
-use crate::{minecraft::LaunchBackend, modrinth};
+use crate::{
+    accounts::LaunchCredentials,
+    minecraft::{self as instances, LaunchBackend},
+    minecraft_install::Installed,
+    minecraft_launch, modrinth,
+};
 use anyhow::{Context, Result, bail};
 use lgm_core::{
     baseline::{ObservedBaseline, hash_file},
+    credentials::Secret,
     game_id::GameId,
     integration::LaunchMode,
     minecraft::{self, Inventory, Jar, ModMetadata},
     minecraft_instance::{self, MinecraftInstance, Origin},
+    minecraft_launch::DirectLaunch,
     minecraft_native,
     minecraft_runtime::{self, RuntimeSettings},
     minecraft_session::{self as runtime, FileProjection, Plan, RootProjection, Session},
     paths::AppPaths,
     prism,
 };
-use lgm_proto::daemon::MinecraftWorkspaceRequest;
+use lgm_proto::daemon::{MinecraftWorkspaceRequest, StartMinecraftLaunchRequest};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -192,6 +199,8 @@ struct Snapshot {
     projection_roots: Vec<String>,
     session: Option<Session>,
     can_launch: bool,
+    /// The launch being prepared, so that a reopened window can follow it.
+    launch_operation: Option<String>,
     modrinth_sources: BTreeMap<String, modrinth::Source>,
     runtime_settings: RuntimeSettings,
     system_memory_mb: Option<u64>,
@@ -480,7 +489,7 @@ fn read_session(paths: &AppPaths, id: &str) -> Result<Session> {
             || runtime::now().saturating_sub(state.updated_at) > 20)
     {
         state.state = "recovery_required".into();
-        state.detail="Session monitor stopped reporting. Close this instance in Prism, cancel any pending launch, then recover. Captured data and reservations are retained.".into();
+        state.detail="Session monitor stopped reporting. Close this Minecraft instance, cancel any pending launch, then recover. Captured data and reservations are retained.".into();
     }
     Ok(state)
 }
@@ -748,6 +757,7 @@ fn prepare(
     }
     let (launch_mode, prism_executable) = match crate::minecraft::launch_backend(instance)? {
         LaunchBackend::Prism { executable } => (LaunchMode::Prism, Some(executable)),
+        LaunchBackend::Direct => (LaunchMode::MinecraftDirect, None),
     };
     let session_id = Uuid::new_v4().to_string();
     let session_dir = paths.sessions_dir.join(&session_id);
@@ -764,6 +774,7 @@ fn prepare(
         session_dir: session_dir.clone(),
         launch_mode,
         prism_executable,
+        direct: None,
     };
     plan.validate()?;
     let path = session_dir.join("minecraft-plan.json");
@@ -846,6 +857,7 @@ fn begin_session(
     paths: &AppPaths,
     instance: &MinecraftInstance,
     workspace: &mut Workspace,
+    direct: impl FnOnce(&Path) -> Result<Option<DirectLaunch>>,
 ) -> Result<(Plan, Session)> {
     let inventory = inventory(paths, instance, workspace)?;
     let mut plan = prepared_plan(paths, instance, workspace, &inventory)?;
@@ -860,6 +872,7 @@ fn begin_session(
     plan.session_id = Uuid::new_v4().to_string();
     plan.token = Uuid::new_v4().to_string();
     plan.session_dir = paths.sessions_dir.join(&plan.session_id);
+    plan.direct = direct(&plan.session_dir)?;
     fs::create_dir(&plan.session_dir)?;
     fs::set_permissions(&plan.session_dir, fs::Permissions::from_mode(0o700))?;
     let path = plan.session_dir.join("minecraft-plan.json");
@@ -876,6 +889,122 @@ fn begin_session(
     workspace.frozen_inventory = Some(inventory);
     Ok((plan, state))
 }
+/// Starts the process that owns this session from now on. It gets the account's
+/// token through its input, and nowhere else.
+fn start_worker(plan: &Plan, state: Session, token: Option<&Secret>) -> Result<()> {
+    let result = (|| -> Result<()> {
+        let worker = crate::worker_executable()?;
+        let log = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(plan.session_dir.join("minecraft-worker.log"))?;
+        let mut command = Command::new(worker);
+        command
+            .arg("--minecraft-session")
+            .arg(plan.session_dir.join("minecraft-plan.json"))
+            .arg(&state.plan_sha256)
+            .stdin(if token.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log));
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn()?;
+        // Dropping the pipe ends the input. A worker that got no token cleans
+        // up and reports that by itself.
+        if let (Some(token), Some(mut input)) = (token, child.stdin.take())
+            && let Err(error) = input.write_all(token.expose().as_bytes())
+        {
+            tracing::warn!(%error, "the session worker did not accept the sign-in");
+        }
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    })();
+    if let Err(error) = &result {
+        let state = Session {
+            state: "failed".into(),
+            detail: format!("Start Minecraft session worker: {error:#}"),
+            ..state
+        };
+        lgm_core::session_report::write_atomic(
+            &plan.session_dir.join("minecraft-state.json"),
+            &state,
+        )?;
+    }
+    result
+}
+
+/// Finds problems that would stop a launch before any time is spent on it.
+pub(crate) fn ready_to_launch(
+    paths: &AppPaths,
+    database: &Database,
+    request: &StartMinecraftLaunchRequest,
+) -> Result<MinecraftInstance> {
+    let _lock = lock()?;
+    let instance = instances::resolve(paths, &request.game_id, &request.instances_directory)?;
+    if !matches!(instances::launch_backend(&instance)?, LaunchBackend::Direct) {
+        bail!(
+            "This instance is launched through {}",
+            instance.origin().owner()
+        );
+    }
+    let workspace = load(database, &instance)?;
+    ensure_idle(paths, &instance, &workspace)?;
+    let inventory = inventory(paths, &instance, &workspace)?;
+    prepared_plan(paths, &instance, &workspace, &inventory)?;
+    Ok(instance)
+}
+
+/// Begins a session once everything is installed. Returns its identity.
+pub(crate) fn launch_direct(
+    paths: &AppPaths,
+    database: &Database,
+    request: &StartMinecraftLaunchRequest,
+    installed: &Installed,
+    credentials: &LaunchCredentials,
+) -> Result<String> {
+    let _lock = lock()?;
+    let instance = instances::resolve(paths, &request.game_id, &request.instances_directory)?;
+    let mut workspace = load(database, &instance)?;
+    ensure_idle(paths, &instance, &workspace)?;
+    let settings = runtime_settings(database, &instance)?;
+    let (plan, state) = begin_session(paths, &instance, &mut workspace, |directory| {
+        minecraft_launch::command(
+            paths,
+            &instance,
+            &settings,
+            installed,
+            credentials,
+            directory,
+        )
+        .map(Some)
+    })?;
+    // Persist intent before spawning, so daemon death cannot lose a launch.
+    save(database, &instance, &workspace)?;
+    start_worker(&plan, state, Some(&credentials.access_token))?;
+    Ok(plan.session_id)
+}
+
+pub(crate) fn has_session(database: &Database, game_id: &str, session_id: &str) -> Result<bool> {
+    let Some((_, json)) = database.minecraft_workspace(game_id)? else {
+        return Ok(false);
+    };
+    let workspace: Workspace = serde_json::from_str(&json)?;
+    Ok(workspace.sessions.iter().any(|id| id == session_id))
+}
+
 pub fn execute(
     paths: &AppPaths,
     database: &Database,
@@ -1031,50 +1160,13 @@ pub fn execute(
         }
         "prepare" => prepare(paths, &instance, &mut workspace, request.override_warnings)?,
         "launch" => {
-            let (plan, state) = begin_session(paths, &instance, &mut workspace)?;
+            if matches!(instances::launch_backend(&instance)?, LaunchBackend::Direct) {
+                bail!("LGMod starts this instance itself, which needs an account; use Play");
+            }
+            let (plan, state) = begin_session(paths, &instance, &mut workspace, |_| Ok(None))?;
             // Persist intent before spawning, so daemon death cannot lose a launch.
             save(database, &instance, &workspace)?;
-            let worker = crate::worker_executable()?;
-            let log = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(plan.session_dir.join("minecraft-worker.log"))?;
-            let mut command = Command::new(worker);
-            command
-                .arg("--minecraft-session")
-                .arg(plan.session_dir.join("minecraft-plan.json"))
-                .arg(&state.plan_sha256)
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(log.try_clone()?))
-                .stderr(Stdio::from(log));
-            unsafe {
-                command.pre_exec(|| {
-                    if libc::setsid() < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            match command.spawn() {
-                Ok(mut child) => {
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
-                }
-                Err(error) => {
-                    let state = Session {
-                        state: "failed".into(),
-                        detail: format!("Start Minecraft session worker: {error}"),
-                        ..state
-                    };
-                    lgm_core::session_report::write_atomic(
-                        &plan.session_dir.join("minecraft-state.json"),
-                        &state,
-                    )?;
-                    return Err(error.into());
-                }
-            }
+            start_worker(&plan, state, None)?;
         }
         "recover" => {
             let session = current_session(paths, &workspace)?.context("No session to recover")?;
@@ -1086,7 +1178,7 @@ pub fn execute(
             }
             if !request.override_warnings {
                 bail!(
-                    "Confirm the instance is closed in Prism and any pending launch is cancelled before recovery"
+                    "Confirm the instance is closed and any pending launch is cancelled before recovery"
                 );
             }
             let plan_path = paths
@@ -1173,6 +1265,9 @@ pub fn execute(
         projection_roots,
         session,
         can_launch: crate::minecraft::launch_backend(&instance).is_ok(),
+        launch_operation: database
+            .active_operation_of(minecraft_launch::KIND, instance.game_id.as_str())?
+            .map(|operation| operation.id),
         modrinth_sources,
         runtime_settings: runtime_settings(database, &instance)?,
         system_memory_mb: minecraft_runtime::system_memory_mb(),
@@ -1609,6 +1704,7 @@ pub(crate) mod tests {
             session_dir: session_dir.clone(),
             launch_mode: LaunchMode::Prism,
             prism_executable: Some(paths.data_dir.join("unused-prism-fixture")),
+            direct: None,
         };
         let path = session_dir.join("minecraft-plan.json");
         lgm_core::session_report::write_atomic(&path, &plan).unwrap();
@@ -1636,7 +1732,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let (instance, mut workspace) = prepared_fixture(paths, &instances);
-        let (plan, _) = begin_session(paths, &instance, &mut workspace).unwrap();
+        let (plan, _) = begin_session(paths, &instance, &mut workspace, |_| Ok(None)).unwrap();
         plan.session_dir
     }
 
@@ -1961,7 +2057,8 @@ pub(crate) mod tests {
                 true
             );
             ensure_idle(&paths, &instance, &workspace).unwrap();
-            let (plan, state) = begin_session(&paths, &instance, &mut workspace).unwrap();
+            let (plan, state) =
+                begin_session(&paths, &instance, &mut workspace, |_| Ok(None)).unwrap();
             assert_ne!(plan.session_id, previous.session_id);
             assert_ne!(plan.token, previous.token);
             assert_ne!(plan.session_dir, previous.session_dir);

@@ -30,6 +30,12 @@ service Lgmd {
   rpc ListMinecraftVersions(ListMinecraftVersionsRequest) returns (ListMinecraftVersionsReply);
   rpc ListMinecraftLoaderVersions(ListMinecraftLoaderVersionsRequest) returns (ListMinecraftLoaderVersionsReply);
   rpc MinecraftWorkspace(MinecraftWorkspaceRequest) returns (MinecraftWorkspaceReply);
+  // Installs what is missing and starts an instance without another launcher.
+  // UNAVAILABLE means the account could not be checked online, and only then may
+  // the user choose offline play.
+  rpc StartMinecraftLaunch(StartMinecraftLaunchRequest) returns (Operation);
+  rpc GetMinecraftLog(GetMinecraftLogRequest) returns (MinecraftLogExcerpt);
+  rpc GetMinecraftCrashReport(GetMinecraftCrashReportRequest) returns (MinecraftCrashReport);
   rpc ListJavaRuntimes(ListJavaRuntimesRequest) returns (ListJavaRuntimesReply);
   rpc ResolveJavaRuntime(ResolveJavaRuntimeRequest) returns (ResolveJavaRuntimeReply);
   // Downloads a managed runtime; the operation's result_id is its folder name.
@@ -101,6 +107,28 @@ message MinecraftWorkspaceRequest {
   bool override_warnings = 9;
 }
 message MinecraftWorkspaceReply { string workspace_json = 1; }
+// An empty account_id means the active account. The operation's result_id is the
+// session.
+message StartMinecraftLaunchRequest {
+  string game_id = 1;
+  string instances_directory = 2;
+  string account_id = 3;
+  bool offline = 4;
+}
+// Whole lines of a session's game output from a position on. Continue with the
+// reply's end; an unchanged end means there is nothing new. from_end ignores
+// the position and starts near the newest output.
+message GetMinecraftLogRequest {
+  string game_id = 1;
+  string session_id = 2;
+  uint64 position = 3;
+  bool from_end = 4;
+}
+// start is later than requested when older output was dropped.
+message MinecraftLogExcerpt { uint64 start = 1; uint64 end = 2; string text = 3; }
+// name is one of the session's crashReports.
+message GetMinecraftCrashReportRequest { string game_id = 1; string session_id = 2; string name = 3; }
+message MinecraftCrashReport { string text = 1; string path = 2; bool shortened = 3; }
 // Microsoft accounts for Minecraft. No message may carry a token or the
 // device code: clients only ever need the code the user types.
 message ListMinecraftAccountsRequest {}

@@ -1,7 +1,7 @@
 //! Finds Minecraft instances for RPCs. Discovery never registers a numeric
 //! Steam game or touches the mod registry, sessions, launcher accounts or game
 //! contents.
-use crate::{database::Database, minecraft_workspace};
+use crate::{database::Database, minecraft_loaders, minecraft_workspace};
 use anyhow::{Context, Result, bail};
 use lgm_core::{
     game_id::GameId,
@@ -49,7 +49,11 @@ pub fn resolve(paths: &AppPaths, game_id: &str, directory: &str) -> Result<Minec
 
 /// A launch backend that is usable right now.
 pub enum LaunchBackend {
-    Prism { executable: PathBuf },
+    Prism {
+        executable: PathBuf,
+    },
+    /// LGMod installs the game and starts Java itself.
+    Direct,
 }
 
 pub fn launch_backend(instance: &MinecraftInstance) -> Result<LaunchBackend> {
@@ -57,7 +61,14 @@ pub fn launch_backend(instance: &MinecraftInstance) -> Result<LaunchBackend> {
         LaunchMode::Prism => Ok(LaunchBackend::Prism {
             executable: prism_executable()?,
         }),
-        LaunchMode::MinecraftDirect => bail!("Direct Minecraft launch is not available yet"),
+        LaunchMode::MinecraftDirect => {
+            if let Some(loader) = &instance.loader
+                && !minecraft_loaders::supported(loader.kind, &instance.minecraft_version)
+            {
+                bail!("LGMod cannot launch {} instances yet", loader.kind.label());
+            }
+            Ok(LaunchBackend::Direct)
+        }
         LaunchMode::Steam | LaunchMode::Unavailable => bail!(
             "LGMod cannot launch {} instances yet",
             instance.origin().owner()

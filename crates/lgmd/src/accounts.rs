@@ -64,8 +64,9 @@ impl Default for Config {
 /// Everything the game needs to know about the player. Only `access_token`
 /// is secret; deliver it to the game without storing it anywhere.
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // Direct launch (#17) reads the token and client ID.
 pub struct LaunchCredentials {
+    /// LGMod's identity for the account, to ask for the same one again.
+    pub account_id: String,
     pub username: String,
     /// The player's UUID without dashes.
     pub profile_id: String,
@@ -334,6 +335,7 @@ impl Accounts {
 
 fn credentials(account: AccountRecord, access_token: Secret, play: Play) -> LaunchCredentials {
     LaunchCredentials {
+        account_id: account.id,
         username: account.username,
         profile_id: account.profile_id,
         access_token,

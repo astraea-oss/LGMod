@@ -1170,6 +1170,20 @@ impl Database {
             .collect()
     }
 
+    /// An owner runs at most one operation of a kind.
+    pub fn active_operation_of(&self, kind: &str, owner: &str) -> Result<Option<StoredOperation>> {
+        let id: Option<String> = self
+            .lock()?
+            .query_row(
+                "SELECT id FROM operations
+                 WHERE kind = ?1 AND game_app_id = ?2 AND state IN ('queued', 'running')",
+                [kind, owner],
+                |row| row.get(0),
+            )
+            .optional()?;
+        id.map_or(Ok(None), |id| self.get_operation(&id))
+    }
+
     pub fn update_operation_progress(
         &self,
         id: &str,

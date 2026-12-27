@@ -52,7 +52,9 @@ mod identity;
 mod java_runtimes;
 mod logging;
 mod minecraft;
+mod minecraft_install;
 mod minecraft_instances;
+mod minecraft_launch;
 mod minecraft_loaders;
 mod minecraft_versions;
 mod minecraft_workspace;
@@ -453,6 +455,50 @@ impl Lgmd for DaemonService {
         Ok(Response::new(
             self.accounts.check(request.into_inner()).await?,
         ))
+    }
+
+    async fn start_minecraft_launch(
+        &self,
+        request: Request<proto::StartMinecraftLaunchRequest>,
+    ) -> Result<Response<Operation>, Status> {
+        let upstream = minecraft_install::Upstream::official().map_err(precondition)?;
+        minecraft_launch::start(
+            self.paths.clone(),
+            self.database.clone(),
+            self.accounts.clone(),
+            upstream,
+            request.into_inner(),
+        )
+        .await
+        .map(|operation| Response::new(stored_operation_message(operation)))
+    }
+
+    async fn get_minecraft_log(
+        &self,
+        request: Request<proto::GetMinecraftLogRequest>,
+    ) -> Result<Response<proto::MinecraftLogExcerpt>, Status> {
+        let (paths, database) = (self.paths.clone(), self.database.clone());
+        tokio::task::spawn_blocking(move || {
+            minecraft_launch::log(&paths, &database, request.into_inner())
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+        .map(Response::new)
+        .map_err(precondition)
+    }
+
+    async fn get_minecraft_crash_report(
+        &self,
+        request: Request<proto::GetMinecraftCrashReportRequest>,
+    ) -> Result<Response<proto::MinecraftCrashReport>, Status> {
+        let (paths, database) = (self.paths.clone(), self.database.clone());
+        tokio::task::spawn_blocking(move || {
+            minecraft_launch::crash_report(&paths, &database, request.into_inner())
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+        .map(Response::new)
+        .map_err(precondition)
     }
 
     async fn list_java_runtimes(
@@ -3560,6 +3606,11 @@ async fn main() -> Result<()> {
     }
     if let Err(error) = java_runtimes::sweep(&paths) {
         tracing::warn!(%error, "interrupted Java downloads were not removed");
+    }
+    if let Err(error) =
+        lgm_core::minecraft_cache::Cache::open(&paths.data_dir).and_then(|cache| cache.sweep())
+    {
+        tracing::warn!(%error, "interrupted Minecraft downloads were not removed");
     }
     let listener = UnixListener::bind(&paths.socket)
         .with_context(|| format!("bind {}", paths.socket.display()))?;

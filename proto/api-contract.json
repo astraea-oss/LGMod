@@ -59,6 +59,101 @@
         "repeated": false
       }
     },
+    "StartMinecraftLaunchRequest": {
+      "1": {
+        "name": "game_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "instances_directory",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "account_id",
+        "type": "string",
+        "repeated": false
+      },
+      "4": {
+        "name": "offline",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "GetMinecraftLogRequest": {
+      "1": {
+        "name": "game_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "session_id",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "position",
+        "type": "uint64",
+        "repeated": false
+      },
+      "4": {
+        "name": "from_end",
+        "type": "bool",
+        "repeated": false
+      }
+    },
+    "MinecraftLogExcerpt": {
+      "1": {
+        "name": "start",
+        "type": "uint64",
+        "repeated": false
+      },
+      "2": {
+        "name": "end",
+        "type": "uint64",
+        "repeated": false
+      },
+      "3": {
+        "name": "text",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "GetMinecraftCrashReportRequest": {
+      "1": {
+        "name": "game_id",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "session_id",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "name",
+        "type": "string",
+        "repeated": false
+      }
+    },
+    "MinecraftCrashReport": {
+      "1": {
+        "name": "text",
+        "type": "string",
+        "repeated": false
+      },
+      "2": {
+        "name": "path",
+        "type": "string",
+        "repeated": false
+      },
+      "3": {
+        "name": "shortened",
+        "type": "bool",
+        "repeated": false
+      }
+    },
     "ListMinecraftAccountsRequest": {},
     "MinecraftAccount": {
       "1": {
@@ -2289,6 +2384,24 @@
     "MinecraftWorkspace": {
       "input": "MinecraftWorkspaceRequest",
       "output": "MinecraftWorkspaceReply",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "StartMinecraftLaunch": {
+      "input": "StartMinecraftLaunchRequest",
+      "output": "Operation",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "GetMinecraftLog": {
+      "input": "GetMinecraftLogRequest",
+      "output": "MinecraftLogExcerpt",
+      "clientStream": false,
+      "serverStream": false
+    },
+    "GetMinecraftCrashReport": {
+      "input": "GetMinecraftCrashReportRequest",
+      "output": "MinecraftCrashReport",
       "clientStream": false,
       "serverStream": false
     },

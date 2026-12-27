@@ -133,6 +133,7 @@ impl Fixture {
             session_dir: session,
             launch_mode: LaunchMode::Prism,
             prism_executable: Some(launcher),
+            direct: None,
         };
         Self {
             temp,

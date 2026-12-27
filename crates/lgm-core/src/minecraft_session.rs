@@ -1,6 +1,7 @@
 //! Frozen Minecraft session contract shared by daemon and independent worker.
 use crate::{
     baseline::ObservedBaseline, integration::LaunchMode, minecraft_instance::MinecraftInstance,
+    minecraft_launch::DirectLaunch,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,10 @@ pub struct Plan {
     /// Set only for Prism launches.
     #[serde(default)]
     pub prism_executable: Option<PathBuf>,
+    /// The Java command of one direct launch. Prepared templates have none: it
+    /// is chosen for every session, from settings that may change in between.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<DirectLaunch>,
 }
 /// Plans written before direct launches existed always used Prism.
 fn prism_launch() -> LaunchMode {
@@ -64,6 +69,12 @@ pub struct Session {
     pub launch_requested: bool,
     pub updated_at: u64,
     pub exit_code: Option<i32>,
+    /// Set instead of `exit_code` when a signal ended the game.
+    #[serde(default)]
+    pub exit_signal: Option<i32>,
+    /// Reports this session left behind, relative to the game directory.
+    #[serde(default)]
+    pub crash_reports: Vec<String>,
     pub plan_sha256: String,
 }
 pub fn now() -> u64 {
@@ -212,11 +223,24 @@ impl Plan {
         {
             bail!("Invalid Minecraft session identity");
         }
-        // Direct launch plans are refused until lgmfs can run Java itself.
-        if self.launch_mode != LaunchMode::Prism
-            || !self.instance.capabilities().can_launch_prism
-            || self.prism_executable.is_none()
-        {
+        let capabilities = self.instance.capabilities();
+        let supported = match self.launch_mode {
+            LaunchMode::Prism => {
+                capabilities.can_launch_prism
+                    && self.prism_executable.is_some()
+                    && self.direct.is_none()
+            }
+            LaunchMode::MinecraftDirect => {
+                capabilities.can_launch_direct
+                    && self.prism_executable.is_none()
+                    && self.direct.as_ref().is_none_or(|direct| {
+                        direct.java.is_absolute()
+                            && direct.natives_directory == self.session_dir.join("natives")
+                    })
+            }
+            LaunchMode::Steam | LaunchMode::Unavailable => false,
+        };
+        if !supported {
             bail!("This instance has no supported launch backend");
         }
         let game = self
@@ -297,6 +321,7 @@ mod tests {
             session_dir: temp.path().join("session"),
             launch_mode: LaunchMode::Prism,
             prism_executable: Some("/fixture/prism".into()),
+            direct: None,
         };
         (temp, plan)
     }
