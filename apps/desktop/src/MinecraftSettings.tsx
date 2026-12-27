@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { Help } from "./Help";
 import { JavaRuntimePicker } from "./JavaRuntimes";
 import { InstanceFields } from "./MinecraftInstanceForm";
 import { instanceOwner, runMinecraftWorkspaceAction, type MinecraftInstance, type Workspace } from "./minecraft.ts";
@@ -72,7 +73,7 @@ function LauncherForm({ instance, locked, transport, onSaved, snapshot, workspac
       <option value="direct">LGMod</option>
       <option value="prism">Prism</option>
     </select></label>
-    <p className="muted">LGMod starts the game itself, in the instance’s own folder and without Prism. Starting it through Prism needs Prism installed. After a change, prepare the loadout again.</p>
+    <Help about="About launchers">LGMod starts the game itself, in the instance’s own folder and without Prism. Starting it through Prism needs Prism installed. After a change, prepare the loadout again.</Help>
     {error && <p className="error-text" role="alert">{error}</p>}
     <div className="row"><button type="submit" className="button" disabled={locked || saving || choice === saved}>{saving ? "Saving…" : "Save launcher"}</button></div>
   </form>;
@@ -99,7 +100,7 @@ function RuntimeForm({ instance, locked, transport, onSaved, settings, fallback,
   };
   return <form className="mc-settings-form" aria-labelledby="mc-runtime-heading" onSubmit={(event) => void save(() => saveRuntimeSettings(transport, workspace, runtimeSettingsFrom(draft)))(event)}>
     <h2 id="mc-runtime-heading">Java and window</h2>
-    {instance.origin !== "native" && <p className="muted">These settings are stored in LGMod and apply when LGMod starts the game. {owner}’s own files stay unchanged.</p>}
+    {instance.origin !== "native" && <Help about="Where these settings are kept">These settings are stored in LGMod and apply when LGMod starts the game. {owner}’s own files stay unchanged.</Help>}
     {instance.origin !== "native" && inherited && <p className="muted">Where a setting is automatic, {owner}’s applies: {inherited}.</p>}
     <JavaRuntimePicker transport={transport} minecraftVersion={instance.minecraftVersion} value={draft.javaPath} disabled={disabled} onChange={(javaPath) => setDraft((current) => ({ ...current, javaPath }))} />
     {memory("minMemoryMb", "Minimum memory")}

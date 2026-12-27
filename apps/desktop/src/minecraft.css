@@ -86,7 +86,8 @@
 .mc-account-list strong,.mc-account-list small{display:block;overflow-wrap:anywhere}
 .mc-code{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
 .mc-code code{padding:8px 14px;border:1px solid var(--line-strong);border-radius:8px;font-size:22px;letter-spacing:.12em;user-select:all}
-.mc-client-id summary{cursor:pointer;color:var(--muted)}
+.mc-client-id summary,.mc-help summary{cursor:pointer;color:var(--muted)}
+.mc-help{font-size:12px}.mc-help p{margin:6px 0 0}
 .mc-client-id form{display:flex;align-items:flex-end;gap:10px;padding-top:10px}
 .mc-client-id .field{flex:1}
 .mc-crash{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:14px 0 0}

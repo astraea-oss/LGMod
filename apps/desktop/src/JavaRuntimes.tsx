@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Help } from "./Help";
 import { downloadJavaRuntime, downloadableJavaMajors, javaChoices, javaResolutionLabel, javaRuntimeLabel } from "./java-runtimes.ts";
 import { cancelOperation, isOperationActive, watchOperation } from "./operations.ts";
 import type { DesktopTransport, JavaResolution, JavaSnapshot, OperationSummary } from "./transport.ts";
@@ -56,7 +57,7 @@ export function JavaRuntimesCard({ transport }: { transport: DesktopTransport })
 
   const active = Object.values(downloads).filter(isOperationActive);
   return <section className="card"><div className="card-head"><strong>Java runtimes</strong></div>
-    <p className="muted">LGMod picks the Java that each Minecraft version needs. A runtime it downloads is used before one from your system.</p>
+    <Help about="How LGMod chooses Java">LGMod picks the Java that each Minecraft version needs. A runtime it downloads is used before one from your system.</Help>
     {snapshot?.runtimes.map(runtime => <div className="setting-row" key={runtime.executable}><div><strong>{javaRuntimeLabel(runtime)}</strong><small>{runtime.executable}{runtime.architecture !== snapshot.architecture ? ` · ${runtime.architecture} build, not usable here` : ""}</small></div></div>)}
     {snapshot && snapshot.runtimes.length === 0 && <p className="muted">No Java found on this system.</p>}
     {active.map(operation => <div className="import-progress" key={operation.id}><span>{operation.message}</span>

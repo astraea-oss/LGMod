@@ -50,7 +50,7 @@ export const instanceColumns: (InstanceColumn & { id: InstanceColumnId })[] = [
   { id: "loader", label: "Loader", width: 96, min: 75, max: 260 },
   { id: "lastPlayed", label: "Last played", width: 148, min: 100, max: 360 },
   { id: "state", label: "Status", width: 102, min: 80, max: 260 },
-  { id: "source", label: "Source", width: 94, min: 75, max: 260 },
+  { id: "source", label: "Origin", width: 94, min: 75, max: 260 },
   { id: "instanceId", label: "Instance ID", width: 140, min: 100, max: 600 },
   { id: "javaOverride", label: "Java", width: 160, min: 100, max: 900 },
 ];
