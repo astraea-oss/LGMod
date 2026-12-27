@@ -297,3 +297,124 @@ fn metadata_cannot_name_files_outside_the_cache() {
         "net/minecraft/client/1.20.1/client-1.20.1-mappings.txt"
     );
 }
+
+/// Loaders ship their own ASM and Mixin, so an older copy from Minecraft must
+/// not stay beside them.
+#[test]
+fn fabric_and_quilt_libraries_come_first_and_replace_minecrafts_versions() {
+    let mut minecraft: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../tests/fixtures/minecraft/1.21.1.json")).unwrap();
+    let listed = minecraft["libraries"].as_array_mut().unwrap();
+    listed.insert(0, serde_json::json!({"name": "org.ow2.asm:asm:9.6"}));
+    let minecraft = loader(minecraft);
+    let asm = "org/ow2/asm/asm/9.10.1/asm-9.10.1.jar";
+    let expected = [
+        (
+            mojang!("fabric-1.21.1"),
+            "net.fabricmc.loader.impl.launch.knot.KnotClient",
+            vec![
+                asm,
+                "org/ow2/asm/asm-analysis/9.10.1/asm-analysis-9.10.1.jar",
+                "org/ow2/asm/asm-commons/9.10.1/asm-commons-9.10.1.jar",
+                "org/ow2/asm/asm-tree/9.10.1/asm-tree-9.10.1.jar",
+                "org/ow2/asm/asm-util/9.10.1/asm-util-9.10.1.jar",
+                "net/fabricmc/sponge-mixin/0.17.5+mixin.0.8.7/sponge-mixin-0.17.5+mixin.0.8.7.jar",
+                "net/fabricmc/intermediary/1.21.1/intermediary-1.21.1.jar",
+                "net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar",
+            ],
+        ),
+        (
+            mojang!("quilt-1.21.1"),
+            "org.quiltmc.loader.impl.launch.knot.KnotClient",
+            vec![
+                "net/fabricmc/sponge-mixin/0.17.4+mixin.0.8.7/sponge-mixin-0.17.4+mixin.0.8.7.jar",
+                "org/quiltmc/quilt-json5/1.0.4+final/quilt-json5-1.0.4+final.jar",
+                asm,
+                "org/ow2/asm/asm-analysis/9.10.1/asm-analysis-9.10.1.jar",
+                "org/ow2/asm/asm-commons/9.10.1/asm-commons-9.10.1.jar",
+                "org/ow2/asm/asm-tree/9.10.1/asm-tree-9.10.1.jar",
+                "org/ow2/asm/asm-util/9.10.1/asm-util-9.10.1.jar",
+                "org/quiltmc/quilt-config/1.3.3/quilt-config-1.3.3.jar",
+                "org/quiltmc/quilt-loader/0.30.2/quilt-loader-0.30.2.jar",
+                "org/quiltmc/hashed/1.21.1/hashed-1.21.1.jar",
+                "net/fabricmc/intermediary/1.21.1/intermediary-1.21.1.jar",
+            ],
+        ),
+    ];
+    for (profile, main_class, mut libraries) in expected {
+        let needs = minecraft
+            .clone()
+            .merge(profile)
+            .unwrap()
+            .requirements(LINUX)
+            .unwrap();
+        assert_eq!(needs.main_class, main_class);
+        // Minecraft's own libraries follow, without its older ASM.
+        libraries.extend([
+            "com/mojang/brigadier/1.3.10/brigadier-1.3.10.jar",
+            "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar",
+            "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.jar",
+        ]);
+        assert_eq!(paths(&needs.libraries), libraries);
+    }
+}
+
+#[test]
+fn fabric_and_quilt_libraries_resolve_to_their_official_repositories() {
+    let libraries = |minecraft: Profile, profile| {
+        minecraft
+            .merge(profile)
+            .unwrap()
+            .requirements(LINUX)
+            .unwrap()
+            .libraries
+    };
+    let url = |libraries: &[Library], artifact: &str| {
+        let found = libraries
+            .iter()
+            .find(|l| l.path.to_str().unwrap().contains(artifact))?;
+        Some((found.urls.join(" "), found.sha1.clone(), found.size))
+    };
+    let fabric = libraries(mojang!("1.21.1"), mojang!("fabric-1.21.1"));
+    assert_eq!(
+        url(&fabric, "sponge-mixin").unwrap(),
+        (
+            "https://maven.fabricmc.net/net/fabricmc/sponge-mixin/0.17.5+mixin.0.8.7/sponge-mixin-0.17.5+mixin.0.8.7.jar".into(),
+            Some("0cef8519a91129d0c21fa03bb9378f0e8ca810e5".into()),
+            Some(1551593)
+        )
+    );
+    assert_eq!(
+        url(&fabric, "fabric-loader").unwrap(),
+        (
+            "https://maven.fabricmc.net/net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar"
+                .into(),
+            None,
+            None
+        )
+    );
+    let quilt = libraries(mojang!("1.21.1"), mojang!("quilt-1.21.1"));
+    for (artifact, expected) in [
+        (
+            "quilt-loader",
+            "https://maven.quiltmc.org/repository/release/org/quiltmc/quilt-loader/0.30.2/quilt-loader-0.30.2.jar",
+        ),
+        (
+            "org/quiltmc/hashed",
+            "https://maven.quiltmc.org/repository/release/org/quiltmc/hashed/1.21.1/hashed-1.21.1.jar",
+        ),
+        (
+            "intermediary",
+            "https://maven.fabricmc.net/net/fabricmc/intermediary/1.21.1/intermediary-1.21.1.jar",
+        ),
+    ] {
+        assert_eq!(url(&quilt, artifact).unwrap().0, expected);
+    }
+    // Minecraft 26 and later is not obfuscated, so nothing maps its names.
+    for profile in [mojang!("fabric-26.3"), mojang!("quilt-26.3")] {
+        let libraries = libraries(mojang!("26.3"), profile);
+        assert_eq!(url(&libraries, "intermediary"), None);
+        assert_eq!(url(&libraries, "hashed"), None);
+        assert!(url(&libraries, "-loader").is_some());
+    }
+}

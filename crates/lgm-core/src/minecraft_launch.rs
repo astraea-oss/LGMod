@@ -307,11 +307,14 @@ mod tests {
             }
         }
         fn command(&self, metadata: &[u8]) -> Result<DirectLaunch> {
+            self.launch(Profile::parse(metadata)?)
+        }
+        fn launch(&self, profile: Profile) -> Result<DirectLaunch> {
             // Paths with spaces must stay one argument.
             let data = self.temp.path().join("my data");
             crate::paths::secure_directory(&data).unwrap();
             let cache = Cache::open(&data).unwrap();
-            let requirements = Profile::parse(metadata)?.requirements(Environment {
+            let requirements = profile.requirements(Environment {
                 architecture: "x86_64",
                 custom_resolution: self.settings.window.is_some(),
             })?;
@@ -442,6 +445,58 @@ mod tests {
             ..Default::default()
         });
         assert!(!own.contains(&"-XX:+UseZGC".into()) && heap(&own).is_empty());
+    }
+
+    #[test]
+    fn fabric_and_quilt_start_minecraft_through_their_own_main_class() {
+        for (minecraft, loader, main_class, jar) in [
+            (
+                V1_21,
+                &include_bytes!("../tests/fixtures/minecraft/fabric-1.21.1.json")[..],
+                "net.fabricmc.loader.impl.launch.knot.KnotClient",
+                "/net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar",
+            ),
+            (
+                V26,
+                &include_bytes!("../tests/fixtures/minecraft/quilt-26.3.json")[..],
+                "org.quiltmc.loader.impl.launch.knot.KnotClient",
+                "/org/quiltmc/quilt-loader/0.30.2/quilt-loader-0.30.2.jar",
+            ),
+        ] {
+            let merged = Profile::parse(minecraft)
+                .unwrap()
+                .merge(Profile::parse(loader).unwrap())
+                .unwrap();
+            let fixture = Fixture::new(RuntimeSettings {
+                jvm_arguments: vec!["-Dplayer=yes".into()],
+                ..Default::default()
+            });
+            let launch = fixture.launch(merged).unwrap();
+            let jvm = &launch.jvm_arguments;
+            let class_path = value(jvm, "-cp").split(':').collect::<Vec<_>>();
+            assert!(class_path.iter().any(|entry| entry.ends_with(jar)));
+            // The loader finds Minecraft's jar on the class path.
+            assert!(
+                class_path
+                    .last()
+                    .unwrap()
+                    .contains("/com/mojang/minecraft/")
+            );
+            let position = |name: &str| jvm.iter().position(|a| a == name).unwrap();
+            assert!(position("-XX:-UseBASE64Intrinsics") > position("-cp"));
+            assert_eq!(jvm.last().unwrap(), "-Dplayer=yes");
+            if main_class.starts_with("net.fabricmc") {
+                // Fabric needs the spaces inside this argument.
+                let emulated = "-DFabricMcEmu= net.minecraft.client.main.Main ";
+                let file = argument_file(&launch.arguments(&Secret::new(TOKEN))).unwrap();
+                let file = String::from_utf8(file).unwrap();
+                assert!(file.contains(&format!("\n\"{emulated}\"\n")), "{file}");
+            }
+            let arguments = launch.arguments(&Secret::new(TOKEN));
+            let start = arguments.iter().position(|a| a == main_class).unwrap();
+            assert_eq!(arguments[start + 1], "--username");
+            assert!(!arguments.contains(&"net.minecraft.client.main.Main".into()));
+        }
     }
 
     #[test]
