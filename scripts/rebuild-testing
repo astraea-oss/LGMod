@@ -60,10 +60,11 @@ if [[ "$max_gb" =~ ^[0-9]+$ && "$max_gb" -gt 0 && ( -d "$target_root/debug" || -
   used_gb="$(( $(du -sk "$target_root" | cut -f 1) / 1024 / 1024 ))"
   if (( used_gb >= max_gb )); then
     in_use=""
-    for exe in /proc/[0-9]*/exe; do
-      target_exe="$(readlink "$exe" 2>/dev/null || true)"
+    # One readlink for all processes: one per process takes seconds. It fails
+    # for processes that ended or belong to others, and still prints the rest.
+    while IFS= read -r target_exe; do
       if [[ "$target_exe" == "$target_root/debug/"* || "$target_exe" == "$target_root/$build_target/debug/"* ]]; then in_use="$target_exe"; break; fi
-    done
+    done < <(readlink /proc/[0-9]*/exe 2>/dev/null || true)
     if [[ -n "$in_use" ]]; then
       echo "target/ is ${used_gb} GB (cap ${max_gb} GB), but $in_use is running; not pruning." >&2
     else
