@@ -2,7 +2,7 @@ import {useCallback,useEffect,useRef,useState,type ReactNode} from 'react';
 import {ModTable} from './ModTable';
 import {ModrinthDetails} from './ModrinthDetails';
 import {AnchoredMenu,DeleteModDialog,ModContextMenu,type ModMenuTarget} from './ModActions';
-import {instanceOwner,launcherLabel,minecraftModColumns,defaultMinecraftModColumns,normaliseMinecraftModColumns,minecraftModRows,selectMinecraftMods,runMinecraftWorkspaceAction,summariseSourceIdentification,openMinecraftModrinthPage,type MinecraftModRow,type MinecraftInstance,type MinecraftWorkspaceSnapshot} from './minecraft.ts';
+import {instanceOwner,launcherLabel,launcherSummary,minecraftModColumns,defaultMinecraftModColumns,normaliseMinecraftModColumns,minecraftModRows,selectMinecraftMods,runMinecraftWorkspaceAction,summariseSourceIdentification,openMinecraftModrinthPage,type MinecraftModRow,type MinecraftInstance,type MinecraftWorkspaceSnapshot} from './minecraft.ts';
 import {javaLabel} from './minecraft-instances.ts';
 import {MinecraftSettings} from './MinecraftSettings';
 import {MinecraftDownloads} from './MinecraftDownloads';
@@ -127,6 +127,7 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
         </AnchoredMenu>}
       </div>
     </div>
+    {!active&&!launching&&launcherSummary(snapshot)&&<p className="mc-launcher" role="status">{launcherSummary(snapshot)}</p>}
     {!active&&launchBlocker&&!busy&&<p className="blocker" role="status">{launchBlocker}</p>}
     {error&&<div className="mc-error" role="alert"><span>{error}</span></div>}
     {(identifying||sourceNotice)&&<div className="mc-source-notice" role="status"><span>{identifying?'Identifying Modrinth sources…':sourceNotice}</span>{!identifying&&<button className="button icon small ghost" aria-label="Dismiss identification result" onClick={()=>setSourceNotice('')}>×</button>}</div>}

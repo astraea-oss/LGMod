@@ -2,10 +2,10 @@
 //! names come from checked metadata only.
 use crate::paths::secure_directory;
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -163,9 +163,112 @@ impl Assets {
     }
 }
 
+/// One file that very old versions read from the game folder.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Resource {
+    pub source: PathBuf,
+    /// Below the game's `resources` folder.
+    pub name: String,
+}
+impl Assets {
+    pub fn resources(&self, cache: &Cache) -> Vec<Resource> {
+        self.objects
+            .iter()
+            .map(|(name, asset)| Resource {
+                source: cache.asset(&asset.hash),
+                name: name.clone(),
+            })
+            .collect()
+    }
+}
+/// Adds what is missing. Whatever is there already belongs to the player, even
+/// when it differs, and links are left to lead where they do.
+pub fn add_missing_resources(resources: &[Resource], root: &Path) -> Result<()> {
+    // False when something other than a plain folder is in the way.
+    let folder = |path: &Path| -> Result<bool> {
+        match path.symlink_metadata() {
+            Ok(metadata) => Ok(metadata.is_dir()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(path).with_context(|| format!("create {}", path.display()))?;
+                Ok(true)
+            }
+            Err(error) => Err(error.into()),
+        }
+    };
+    'files: for resource in resources {
+        crate::projection::validate_destination(&resource.name)?;
+        let mut directory = root.to_owned();
+        let mut parts = resource.name.split('/').collect::<Vec<_>>();
+        let name = parts.pop().context("Invalid asset name")?;
+        for part in [None].into_iter().chain(parts.into_iter().map(Some)) {
+            directory.extend(part);
+            if !folder(&directory)? {
+                continue 'files;
+            }
+        }
+        let target = directory.join(name);
+        if target.symlink_metadata().is_ok() {
+            continue;
+        }
+        let staging = directory.join(format!(".lgmod-{}", uuid::Uuid::new_v4()));
+        let added = fs::copy(&resource.source, &staging)
+            .and_then(|_| crate::minecraft_adopt::rename_new(&staging, &target));
+        if added.is_err() {
+            let _ = fs::remove_file(&staging);
+        }
+        match added {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                return Err(error).with_context(|| format!("add {}", target.display()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resources_never_replace_a_file_or_follow_a_link() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("object");
+        fs::write(&source, "mojang").unwrap();
+        let (root, outside) = (temp.path().join("resources"), temp.path().join("outside"));
+        fs::create_dir_all(root.join("sound")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(root.join("sound/own.ogg"), "the player's").unwrap();
+        symlink(&outside, root.join("music")).unwrap();
+        symlink(outside.join("target"), root.join("sound/link.ogg")).unwrap();
+        let resources = [
+            "sound/own.ogg",
+            "sound/link.ogg",
+            "sound/new/step.ogg",
+            "music/calm.ogg",
+            "top.ogg",
+        ]
+        .map(|name| Resource {
+            source: source.clone(),
+            name: name.into(),
+        });
+        for _ in 0..2 {
+            add_missing_resources(&resources, &root).unwrap();
+        }
+        let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
+        assert_eq!(read("sound/own.ogg"), "the player's");
+        assert_eq!(read("sound/new/step.ogg"), "mojang");
+        assert_eq!(read("top.ogg"), "mojang");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(root.join("sound")).unwrap().count(), 3);
+
+        // The whole folder may be a link too.
+        let linked = temp.path().join("linked");
+        symlink(&outside, &linked).unwrap();
+        add_missing_resources(&resources, &linked).unwrap();
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
 
     fn index(name: &str, extra: &str) -> Result<Assets> {
         Assets::parse(

@@ -94,13 +94,7 @@ impl Work<'_> {
         if let Some(problem) = minecraft_launcher_settings::direct_launch_problem(&instance)? {
             bail!(problem);
         }
-        if self
-            .database
-            .active_operation_of(minecraft_launch::KIND, instance.game_id.as_str())?
-            .is_some()
-        {
-            bail!("This instance is being started; wait for it or cancel it first");
-        }
+        minecraft_launch::ensure_none(self.database, instance.game_id.as_str())?;
         let directories = [instance.instance_directory.as_path(), game.as_path()];
         ensure_unused(self.paths, &workspace.sessions, directories, "adopting it")?;
         let runtime = launch_settings(self.database, &instance)?;

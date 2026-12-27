@@ -13,7 +13,7 @@ use lgm_core::{
 };
 use lgm_proto::daemon::{self as proto, ListMinecraftInstancesReply, ListPrismInstancesReply};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// An empty request selects the default folder.
 fn instances_directory(requested: &str) -> Result<PathBuf> {
@@ -73,11 +73,47 @@ impl LaunchBackend {
     }
 }
 
-/// Without a choice, LGMod starts everything it can, and leaves the rest to
-/// Prism where that is possible.
+/// What this computer and its user could start a game with.
+#[derive(Clone, Debug, Default)]
+pub struct Launchers {
+    /// The account a launch uses by default, with verified ownership.
+    signed_in: bool,
+    prism: Option<PathBuf>,
+}
+impl Launchers {
+    pub fn now(database: &Database) -> Result<Self> {
+        Ok(Self {
+            signed_in: database
+                .minecraft_accounts()?
+                .iter()
+                .any(|account| account.active && account.ownership_verified_at.is_some()),
+            prism: prism_executable(database),
+        })
+    }
+    /// Until someone can sign in to LGMod, Prism and its account keep working.
+    fn prefer_prism(&self, instance: &MinecraftInstance) -> bool {
+        !self.signed_in
+            && self.prism.is_some()
+            && instance.capabilities().can_launch_prism
+            && prism_can_find(instance)
+    }
+}
+/// Prism only knows instances in this folder of its data.
+pub fn prism_can_find(instance: &MinecraftInstance) -> bool {
+    instance
+        .instance_directory
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "instances")
+}
+
+/// Without a choice, LGMod starts everything it can. It leaves the rest to
+/// Prism where that is possible, and Prism's own instances while nobody is
+/// signed in to LGMod.
 pub fn launch_backend(
     instance: &MinecraftInstance,
     choice: Option<Launcher>,
+    launchers: &Launchers,
 ) -> Result<LaunchBackend> {
     let prism = || -> Result<LaunchBackend> {
         if !instance.capabilities().can_launch_prism {
@@ -87,16 +123,47 @@ pub fn launch_backend(
             );
         }
         Ok(LaunchBackend::Prism {
-            executable: prism_executable()?,
+            executable: launchers
+                .prism
+                .clone()
+                .context("Native prismlauncher is not available on PATH")?,
         })
     };
-    if choice == Some(Launcher::Prism) {
+    if choice == Some(Launcher::Prism) || choice.is_none() && launchers.prefer_prism(instance) {
         return prism();
     }
     match direct_problem(instance)? {
         None => Ok(LaunchBackend::Direct),
         Some(problem) if choice.is_none() => prism().map_err(|_| anyhow::anyhow!(problem)),
         Some(problem) => bail!(problem),
+    }
+}
+
+/// Why `launch_backend` answered that, for the user to read before playing.
+pub fn launcher_reason(
+    instance: &MinecraftInstance,
+    choice: Option<Launcher>,
+    launchers: &Launchers,
+    backend: &LaunchBackend,
+) -> String {
+    let sign_in = "Sign in to a Minecraft account in LGMod before playing";
+    match (backend, choice) {
+        (LaunchBackend::Prism { .. }, Some(_)) => "You chose Prism for this instance".into(),
+        (LaunchBackend::Prism { .. }, None) => match direct_problem(instance) {
+            Ok(Some(problem)) => problem,
+            _ => "No Minecraft account is signed in to LGMod, so Prism starts its own instance"
+                .into(),
+        },
+        (LaunchBackend::Direct, Some(_)) if launchers.signed_in => {
+            "You chose LGMod for this instance".into()
+        }
+        (LaunchBackend::Direct, Some(_)) => {
+            format!("You chose LGMod for this instance. {sign_in}")
+        }
+        (LaunchBackend::Direct, None) if launchers.signed_in => {
+            "LGMod starts it with your Minecraft account".into()
+        }
+        (LaunchBackend::Direct, None) => sign_in.into(),
     }
 }
 
@@ -112,14 +179,21 @@ fn direct_problem(instance: &MinecraftInstance) -> Result<Option<String>> {
     minecraft_launcher_settings::direct_launch_problem(instance)
 }
 
-fn prism_executable() -> Result<PathBuf> {
-    for directory in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-        let path = directory.join("prismlauncher");
-        if path.is_file() {
-            return Ok(path.canonicalize()?);
-        }
-    }
-    bail!("Native prismlauncher is not available on PATH")
+#[cfg(not(test))]
+fn search_path(_: &Database) -> Option<std::ffi::OsString> {
+    std::env::var_os("PATH")
+}
+/// Whether Prism is installed on this computer must not decide a test.
+#[cfg(test)]
+fn search_path(database: &Database) -> Option<std::ffi::OsString> {
+    Some(database.directory()?.join("bin").into())
+}
+fn prism_executable(database: &Database) -> Option<PathBuf> {
+    std::env::split_paths(&search_path(database)?)
+        .map(|directory| directory.join("prismlauncher"))
+        .find(|path| path.is_file())?
+        .canonicalize()
+        .ok()
 }
 
 /// Native instances first, then the external ones in one folder.
@@ -159,7 +233,7 @@ pub fn list_prism(directory: &str) -> Result<ListPrismInstancesReply> {
             .instances
             .into_iter()
             .map(|instance| {
-                let instance = summary(instance, None);
+                let instance = summary(instance, None, &Launchers::default());
                 proto::PrismInstance {
                     game_id: instance.game_id,
                     instance_id: instance.instance_id,
@@ -195,7 +269,8 @@ pub fn describe(database: &Database, instance: MinecraftInstance) -> proto::Mine
         .ok()
         .and_then(|settings| settings.java_path);
     let used = minecraft_workspace::launch_record(database, &instance).unwrap_or_default();
-    let mut summary = summary(instance, used.launcher);
+    let launchers = Launchers::now(database).unwrap_or_default();
+    let mut summary = summary(instance, used.launcher, &launchers);
     // Other launchers do not record what LGMod starts.
     summary.last_played = summary.last_played.max(used.last_played);
     if let Some(java) = java {
@@ -204,9 +279,15 @@ pub fn describe(database: &Database, instance: MinecraftInstance) -> proto::Mine
     summary
 }
 
-fn summary(instance: MinecraftInstance, launcher: Option<Launcher>) -> proto::MinecraftInstance {
+fn summary(
+    instance: MinecraftInstance,
+    launcher: Option<Launcher>,
+    launchers: &Launchers,
+) -> proto::MinecraftInstance {
     let ready = instance.game_directory.is_some() && instance.warnings.is_empty();
-    let backend = launch_backend(&instance, launcher).ok().filter(|_| ready);
+    let backend = launch_backend(&instance, launcher, launchers)
+        .ok()
+        .filter(|_| ready);
     let capabilities = instance.capabilities();
     let path = |path: Option<&PathBuf>| path.map(|p| p.display().to_string()).unwrap_or_default();
     proto::MinecraftInstance {

@@ -121,7 +121,7 @@ pub(crate) fn sync_filesystem(path: &Path) -> Result<()> {
     Ok(())
 }
 /// Never replaces anything, not even an empty folder.
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     let path = |path: &Path| CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other);
     let (from, to) = (path(from)?, path(to)?);
     if unsafe {

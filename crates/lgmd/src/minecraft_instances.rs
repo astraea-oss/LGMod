@@ -4,7 +4,7 @@ use crate::{
     database::Database,
     java_runtimes, minecraft,
     minecraft_install::Upstream,
-    minecraft_loaders,
+    minecraft_launch, minecraft_loaders,
     minecraft_versions::{self, Api},
     minecraft_workspace,
 };
@@ -96,6 +96,7 @@ pub async fn update(
         let _lock = minecraft_workspace::lock()?;
         let instance = minecraft::resolve(&paths, &request.game_id, "")?;
         let workspace = minecraft_workspace::load(&database, &instance)?;
+        minecraft_launch::ensure_none(&database, instance.game_id.as_str())?;
         minecraft_workspace::ensure_idle(&paths, &instance, &workspace)?;
         let instance = minecraft_native::edit(&instance, |manifest| {
             manifest.loader = requested_loader(
@@ -148,6 +149,7 @@ pub fn set_runtime_settings(
     }
     let _lock = minecraft_workspace::lock()?;
     minecraft_workspace::adoption::ensure_none(database, instance.game_id.as_str())?;
+    minecraft_launch::ensure_none(database, instance.game_id.as_str())?;
     let mut workspace = minecraft_workspace::load(database, &instance)?;
     minecraft_workspace::ensure_idle(paths, &instance, &workspace)?;
     if instance.origin() == Origin::Native {

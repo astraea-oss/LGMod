@@ -31,6 +31,14 @@ pub const KIND: &str = "minecraft_launch";
 const EXCERPT_LIMIT: u64 = 256 << 10;
 const REPORT_LIMIT: usize = 512 << 10;
 
+/// Nothing may change, adopt or delete an instance while it is being started.
+pub fn ensure_none(database: &Database, game_id: &str) -> Result<()> {
+    if database.active_operation_of(KIND, game_id)?.is_some() {
+        bail!("This instance is being started; wait for it or cancel it first");
+    }
+    Ok(())
+}
+
 /// Signing in happens before anything is downloaded, and its errors keep their
 /// status: `Unavailable` means the user may choose to play offline. LGMod never
 /// makes that choice itself.
@@ -59,8 +67,8 @@ pub async fn start(
         .launch_credentials(&request.account_id, play)
         .await?
         .account_id;
-    let owner = instance.game_id.to_string();
-    operations::start(database.clone(), KIND, &owner, move |handle| async move {
+    let (check_paths, check_database, target) = (paths.clone(), database.clone(), request.clone());
+    let work = move |handle| async move {
         let mut installer = Installer::new(paths.clone(), database.clone(), upstream, handle)?;
         let settings = minecraft_workspace::launch_settings(&database, &instance)?;
         let installed = installer
@@ -95,8 +103,17 @@ pub async fn start(
             result_id: session,
             message: "Minecraft is starting".into(),
         })
+    };
+    // Signing in took a while, so the instance is looked at again.
+    tokio::task::spawn_blocking(move || {
+        minecraft_workspace::reserve_launch(&check_paths, &check_database, &target, |owner| {
+            operations::start(check_database.clone(), KIND, owner, work)
+                .context("This instance is already being started")
+        })
     })
-    .map_err(|error| refused(error.context("This instance is already being started")))
+    .await
+    .map_err(|error| Status::internal(error.to_string()))?
+    .map_err(refused)
 }
 
 /// The exact command for one session. `installed` must still describe the
@@ -134,6 +151,7 @@ pub fn command(
         named_assets: &installed.named_assets,
         natives_directory: &session_directory.join("natives"),
         log_configuration: installed.log_configuration.as_deref(),
+        resources: &installed.resources,
     }
     .command()
 }

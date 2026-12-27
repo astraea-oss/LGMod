@@ -68,7 +68,7 @@ function LauncherForm({ instance, locked, transport, onSaved, snapshot, instance
   return <form className="mc-settings-form" aria-labelledby="mc-launcher-heading" onSubmit={(event) => void save(() => runMinecraftWorkspaceAction(transport, instance.gameId, instancesDirectory, "set_launcher", { name: choice }))(event)}>
     <h2 id="mc-launcher-heading">Launcher</h2>
     <label className="field"><span>Start this instance with</span><select value={choice} disabled={locked || saving} onChange={(event) => setChoice(event.target.value)}>
-      <option value="">Automatic — LGMod, or Prism where LGMod can’t</option>
+      <option value="">Automatic — LGMod, or Prism until you sign in</option>
       <option value="direct">LGMod</option>
       <option value="prism">Prism</option>
     </select></label>

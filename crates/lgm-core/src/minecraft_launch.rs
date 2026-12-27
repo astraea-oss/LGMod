@@ -5,7 +5,7 @@
 use crate::{
     credentials::Secret,
     extract::{Limits, Tree},
-    minecraft_cache::Cache,
+    minecraft_cache::{Cache, Resource},
     minecraft_profile::Requirements,
     minecraft_runtime::RuntimeSettings,
 };
@@ -33,6 +33,10 @@ pub struct DirectLaunch {
     /// Belongs to this session alone, so an interrupted extraction or a
     /// changed library never affects another launch.
     pub natives_directory: PathBuf,
+    /// For versions that read their assets from the game folder. The session
+    /// adds the missing ones, while it holds the instance's reservation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<Resource>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NativeJar {
@@ -63,6 +67,7 @@ pub struct Launch<'a> {
     pub natives_directory: &'a Path,
     /// For versions whose metadata names one.
     pub log_configuration: Option<&'a Path>,
+    pub resources: &'a [Resource],
 }
 
 fn text(path: &Path) -> Result<&str> {
@@ -175,6 +180,7 @@ impl Launch<'_> {
                 })
                 .collect(),
             natives_directory: self.natives_directory.to_owned(),
+            resources: self.resources.to_vec(),
         })
     }
 }
@@ -339,6 +345,7 @@ mod tests {
                     .as_ref()
                     .map(|logging| cache.log_configuration(&logging.id))
                     .as_deref(),
+                resources: &[],
             }
             .command()
         }

@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use lgm_core::{
     java_runtime::{JavaRuntime, Requirement},
     minecraft::plain_file,
-    minecraft_cache::{AssetLayout, Assets, Cache},
+    minecraft_cache::{AssetLayout, Assets, Cache, Resource},
     minecraft_instance::ModLoader,
     minecraft_log_filter::without_credentials,
     minecraft_profile::{Environment, Library, Profile, Requirements},
@@ -267,6 +267,8 @@ pub struct Installed {
     pub java_override: Option<PathBuf>,
     pub named_assets: PathBuf,
     pub log_configuration: Option<PathBuf>,
+    /// What the session has to add to `named_assets` in the game folder.
+    pub resources: Vec<Resource>,
 }
 
 /// One installation, with its progress and cancellation.
@@ -294,8 +296,7 @@ impl Installer {
         })
     }
 
-    /// `game_directory` only receives files for versions so old that they read
-    /// their assets from it.
+    /// Nothing is written to `game_directory`: only a session may do that.
     pub async fn install(
         &mut self,
         minecraft_version: &str,
@@ -364,7 +365,7 @@ impl Installer {
         }));
         self.files(files, "Downloading libraries and assets")
             .await?;
-        let named_assets = self
+        let (named_assets, resources) = self
             .name_assets(assets, &needs.asset_index.id, game_directory)
             .await?;
         Ok(Installed {
@@ -375,6 +376,7 @@ impl Installer {
             java_override,
             named_assets,
             log_configuration,
+            resources,
         })
     }
 
@@ -558,11 +560,14 @@ impl Installer {
         assets: Assets,
         index: &str,
         game_directory: &Path,
-    ) -> Result<PathBuf> {
+    ) -> Result<(PathBuf, Vec<Resource>)> {
         let root = match assets.layout() {
-            AssetLayout::Indexed => return Ok(self.cache.assets()),
+            AssetLayout::Indexed => return Ok((self.cache.assets(), vec![])),
             AssetLayout::Named => self.cache.named_assets(index),
-            AssetLayout::GameResources => game_directory.join("resources"),
+            AssetLayout::GameResources => {
+                let resources = assets.resources(&self.cache);
+                return Ok((game_directory.join("resources"), resources));
+            }
         };
         self.handle.report(0, 0, "Arranging assets")?;
         let (cache, handle, target) = (self.cache.clone(), self.handle.clone(), root.clone());
@@ -570,7 +575,7 @@ impl Installer {
             assets.lay_out(&cache, &target, &mut || handle.check())
         })
         .await??;
-        Ok(root)
+        Ok((root, vec![]))
     }
 }
 

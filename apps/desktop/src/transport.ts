@@ -337,6 +337,7 @@ export type MinecraftWorkspaceSnapshot = {
   // Who would start the game now, and what the user chose. Null is automatic.
   launcher?: MinecraftLauncher | null;
   launcherChoice?: MinecraftLauncher | null;
+  launcherReason?: string;
   launchProblem?: string | null;
   // What LGMod does differently from the instance's own launcher.
   launchNotes?: string[];

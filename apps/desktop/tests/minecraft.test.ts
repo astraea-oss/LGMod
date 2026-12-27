@@ -12,6 +12,7 @@ import {
   instanceState,
   lastPlayedLabel,
   launcherLabel,
+  launcherSummary,
   loadMinecraftLibrary,
   minecraftLibraryPreferenceKey,
   minecraftModColumns,
@@ -69,6 +70,10 @@ test("instances are labelled and gated by origin", () => {
   assert.deepEqual(all.map(instanceOwner), ["LGMod", "Prism", "CurseForge"]);
   assert.deepEqual(all.map(instanceState), ["Native", "External", "External"]);
   assert.deepEqual(["direct", "prism", null].map((launcher) => launcherLabel(launcher as "direct" | "prism" | null)), ["LGMod", "Prism", "Unavailable"]);
+  const launcherReason = "No Minecraft account is signed in to LGMod";
+  assert.equal(launcherSummary({ canLaunch: true, launcher: "prism", launcherReason }), `Starts with Prism: ${launcherReason}`);
+  assert.equal(launcherSummary({ canLaunch: false, launcher: null }), "");
+  assert.equal(launcherSummary(null), "");
 });
 
 test("Prism identities, not display names or bare numeric IDs, scope view state", () => {

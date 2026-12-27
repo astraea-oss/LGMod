@@ -432,10 +432,13 @@ async fn very_old_versions_find_their_assets_in_the_game_folder() {
         version["assetIndex"] = index;
     });
     let installed = world.install().await.unwrap();
-    let resources = world.temp.path().join("game/resources");
-    assert_eq!(installed.named_assets, resources);
-    assert_eq!(
-        fs::read(resources.join("sound/one.ogg")).unwrap(),
-        ASSET.as_bytes()
-    );
+    let game = world.temp.path().join("game");
+    assert_eq!(installed.named_assets, game.join("resources"));
+    // Only the session adds them, once nobody else can change the instance.
+    assert!(!game.exists());
+    let [resource] = &installed.resources[..] else {
+        panic!("{:?}", installed.resources)
+    };
+    assert_eq!(resource.name, "sound/one.ogg");
+    assert_eq!(fs::read(&resource.source).unwrap(), ASSET.as_bytes());
 }

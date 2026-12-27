@@ -2,7 +2,7 @@
 use crate::database::Database;
 use crate::{
     accounts::LaunchCredentials,
-    minecraft::{self as instances, LaunchBackend, Launcher},
+    minecraft::{self as instances, LaunchBackend, Launcher, Launchers},
     minecraft_install::Installed,
     minecraft_launch, modrinth,
 };
@@ -116,6 +116,7 @@ fn delete_instance_with(
         .context("Instance is no longer recognized; refresh the list")?;
     let game_directory = instance.game_directory.unwrap_or_else(|| directory.clone());
     adoption::ensure_none(database, instance.game_id.as_str())?;
+    minecraft_launch::ensure_none(database, instance.game_id.as_str())?;
     // Retain LGMod's stored archives/loadout for restoration from Trash, but
     // never move a folder while a current or interrupted session still owns it.
     let mut sessions = vec![];
@@ -209,6 +210,9 @@ pub(crate) struct Workspace {
     /// `None` lets LGMod decide.
     #[serde(default)]
     launcher: Option<Launcher>,
+    /// What could start it when this was read.
+    #[serde(skip)]
+    launchers: Launchers,
     /// External instances only, like `runtime`.
     #[serde(default)]
     last_played: u64,
@@ -248,6 +252,7 @@ struct Snapshot {
     /// The user's choice, and who would start the game now.
     launcher_choice: Option<Launcher>,
     launcher: Option<Launcher>,
+    launcher_reason: String,
     launch_problem: Option<String>,
     /// What LGMod does differently from the instance's own launcher.
     launch_notes: Vec<String>,
@@ -271,16 +276,17 @@ pub(crate) fn save(
     )
 }
 pub(crate) fn load(database: &Database, instance: &MinecraftInstance) -> Result<Workspace> {
+    let mut workspace = Workspace::default();
     if let Some((directory, json)) = database.minecraft_workspace(instance.game_id.as_str())? {
         if Path::new(&directory) != instance.instance_directory {
             bail!(
                 "This instance ID is registered at another data root; select its original folder to avoid mixing instance data"
             );
         }
-        Ok(serde_json::from_str(&json)?)
-    } else {
-        Ok(Workspace::default())
+        workspace = serde_json::from_str(&json)?;
     }
+    workspace.launchers = Launchers::now(database)?;
+    Ok(workspace)
 }
 
 /// LGMod's own overrides, wherever this origin stores them. Read again for every
@@ -560,7 +566,7 @@ fn automatic_java(instance: &MinecraftInstance, workspace: &Workspace) -> Result
         workspace.runtime.clone()
     };
     if !matches!(
-        instances::launch_backend(instance, workspace.launcher),
+        instances::launch_backend(instance, workspace.launcher, &workspace.launchers),
         Ok(LaunchBackend::Direct)
     ) || own.java_path.is_some()
         || instance.java_override.is_some()
@@ -796,15 +802,9 @@ fn prepare(
     if !instance.warnings.is_empty() {
         bail!("Resolve instance discovery warnings before preparing this instance");
     }
-    let backend = instances::launch_backend(instance, workspace.launcher)?;
+    let backend = instances::launch_backend(instance, workspace.launcher, &workspace.launchers)?;
     let direct = matches!(backend, LaunchBackend::Direct);
-    if !direct
-        && instance
-            .instance_directory
-            .parent()
-            .and_then(Path::file_name)
-            .is_none_or(|name| name != "instances")
-    {
+    if !direct && !instances::prism_can_find(instance) {
         bail!(
             "Launch requires a native Prism data root with an instances/ directory; this custom folder can still be inspected and imported"
         );
@@ -986,7 +986,7 @@ fn prepared_plan(
         bail!("Frozen plan belongs to another instance");
     }
     plan.validate()?;
-    if instances::launch_backend(instance, workspace.launcher)
+    if instances::launch_backend(instance, workspace.launcher, &workspace.launchers)
         .is_ok_and(|backend| backend.mode() != plan.launch_mode)
     {
         bail!("The launcher of this instance changed; prepare again");
@@ -1119,7 +1119,7 @@ pub(crate) fn ready_to_launch(
     adoption::ensure_none(database, instance.game_id.as_str())?;
     let workspace = load(database, &instance)?;
     if !matches!(
-        instances::launch_backend(&instance, workspace.launcher)?,
+        instances::launch_backend(&instance, workspace.launcher, &workspace.launchers)?,
         LaunchBackend::Direct
     ) {
         bail!(
@@ -1131,6 +1131,21 @@ pub(crate) fn ready_to_launch(
     let inventory = inventory(paths, &instance, &workspace)?;
     prepared_plan(paths, &instance, &workspace, &inventory)?;
     Ok(instance)
+}
+
+/// Records the launch Operation, which keeps every change away from the
+/// instance until the session does. `start` gets the instance's identity.
+pub(crate) fn reserve_launch<T>(
+    paths: &AppPaths,
+    database: &Database,
+    request: &StartMinecraftLaunchRequest,
+    start: impl FnOnce(&str) -> Result<T>,
+) -> Result<T> {
+    let _lock = lock()?;
+    let instance = instances::resolve(paths, &request.game_id, &request.instances_directory)?;
+    adoption::ensure_none(database, instance.game_id.as_str())?;
+    ensure_idle(paths, &instance, &load(database, &instance)?)?;
+    start(instance.game_id.as_str())
 }
 
 /// Begins a session once everything is installed. Returns its identity.
@@ -1185,6 +1200,7 @@ pub fn execute(
     let mut workspace = load(database, &instance)?;
     if request.action != "inspect" && request.action != "recover" {
         adoption::ensure_none(database, instance.game_id.as_str())?;
+        minecraft_launch::ensure_none(database, instance.game_id.as_str())?;
         ensure_idle(paths, &instance, &workspace)?;
     }
     match request.action.as_str() {
@@ -1334,7 +1350,7 @@ pub fn execute(
         "prepare" => prepare(paths, &instance, &mut workspace, request.override_warnings)?,
         "launch" => {
             if matches!(
-                instances::launch_backend(&instance, workspace.launcher)?,
+                instances::launch_backend(&instance, workspace.launcher, &workspace.launchers)?,
                 LaunchBackend::Direct
             ) {
                 bail!("LGMod starts this instance itself, which needs an account; use Play");
@@ -1453,7 +1469,7 @@ pub fn execute(
                 .then(|| (id, record.source.clone()))
         })
         .collect();
-    let backend = instances::launch_backend(&instance, workspace.launcher);
+    let backend = instances::launch_backend(&instance, workspace.launcher, &workspace.launchers);
     let launcher_settings = minecraft_launcher_settings::read(&instance)?;
     Ok(serde_json::to_string(&Snapshot {
         inventory,
@@ -1471,6 +1487,17 @@ pub fn execute(
             Ok(LaunchBackend::Prism { .. }) => Some(Launcher::Prism),
             Err(_) => None,
         },
+        launcher_reason: backend
+            .as_ref()
+            .map(|backend| {
+                instances::launcher_reason(
+                    &instance,
+                    workspace.launcher,
+                    &workspace.launchers,
+                    backend,
+                )
+            })
+            .unwrap_or_default(),
         launch_problem: backend.as_ref().err().map(|error| format!("{error:#}")),
         launch_notes: match &backend {
             Ok(LaunchBackend::Direct) => launcher_settings.notes,

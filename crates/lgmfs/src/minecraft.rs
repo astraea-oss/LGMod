@@ -13,6 +13,7 @@ use lgm_core::{
     baseline::hash_file,
     credentials::{Redactor, Secret},
     integration::LaunchMode,
+    minecraft_cache::add_missing_resources,
     minecraft_launch::DirectLaunch,
     minecraft_session::{self as runtime, Plan, Session},
 };
@@ -183,6 +184,8 @@ fn play(
         .as_ref()
         .context("Game directory missing")?;
     direct.prepare_natives()?;
+    add_missing_resources(&direct.resources, &directory.join("resources"))
+        .context("Cannot add the game's sounds")?;
     state.state = "launching".into();
     state.launch_requested = true;
     state.detail = "Starting Java".into();

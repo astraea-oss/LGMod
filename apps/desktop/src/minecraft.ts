@@ -72,6 +72,15 @@ export function instanceOwner(instance: Pick<MinecraftInstance, "origin">): stri
 export const launcherLabel = (launcher: MinecraftWorkspaceSnapshot["launcher"]): string =>
   launcher === "prism" ? "Prism" : launcher === "direct" ? "LGMod" : "Unavailable";
 
+/** Who will start the game and why, to read before pressing Play. */
+export function launcherSummary(
+  snapshot: Pick<MinecraftWorkspaceSnapshot, "canLaunch" | "launcher" | "launcherReason"> | null | undefined,
+): string {
+  if (!snapshot?.canLaunch || !snapshot.launcher) return "";
+  const starts = `Starts with ${launcherLabel(snapshot.launcher)}`;
+  return snapshot.launcherReason ? `${starts}: ${snapshot.launcherReason}` : starts;
+}
+
 export function instanceKey(instance: MinecraftInstance): string {
   // Names may repeat; different native data roots may also reuse folder IDs.
   // Discovery resolves the root before preferences are associated with it.

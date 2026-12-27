@@ -184,6 +184,7 @@ code, pre, .mono { font-family: var(--mono); }
 .action-bar { display: flex; align-items: center; gap: 10px; padding: 4px 30px 18px; }
 .game-meta { display: flex; gap: 18px; margin: 0 0 0 auto; color: var(--muted); font-size: 12px; }
 .game-meta dd { margin: 0; color: var(--text); font-family: var(--mono); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.mc-launcher { margin: -6px 30px 14px; color: var(--muted); font-size: 12px; }
 .blocker { display: flex; align-items: center; gap: 7px; margin: -6px 30px 14px; color: var(--amber); font-size: 12px; }
 .tab-row { position: sticky; top: 0; z-index: 3; display: flex; flex-wrap: nowrap; align-items: center; gap: 10px; min-height: 48px; padding: 0 30px 8px; border-bottom: 1px solid var(--line); background: rgba(6, 8, 7, .92); backdrop-filter: blur(10px); }
 .tab-row > * { flex-shrink: 0; }

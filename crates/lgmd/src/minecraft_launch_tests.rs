@@ -203,6 +203,141 @@ async fn an_instance_changed_during_the_download_is_not_started() {
 }
 
 #[tokio::test]
+async fn an_instance_being_started_cannot_be_changed_adopted_or_deleted() {
+    let world = World::new();
+    let service = &world.service;
+    let instance = instance(&world);
+    sign_in(&world, true);
+    act(service, &instance, "prepare").unwrap();
+    let id = instance.game_id.to_string();
+    let launch = service
+        .database
+        .create_operation("busy", KIND, &id)
+        .unwrap();
+    let expected = "being started";
+    let error = act(service, &instance, "enable_all").unwrap_err();
+    assert!(error.to_string().contains(expected), "{error:#}");
+    act(service, &instance, "inspect").unwrap();
+    for error in [
+        service
+            .update_minecraft_instance(Request::new(proto::UpdateMinecraftInstanceRequest {
+                game_id: id.clone(),
+                name: "Other".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err(),
+        service
+            .set_minecraft_runtime_settings(Request::new(
+                proto::SetMinecraftRuntimeSettingsRequest {
+                    game_id: id.clone(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_err(),
+        service
+            .delete_minecraft_instance(Request::new(proto::DeleteMinecraftInstanceRequest {
+                game_id: id.clone(),
+                instance_id: instance.instance_id.clone(),
+                instance_directory: instance.instance_directory.display().to_string(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(error.message().contains(expected), "{error}");
+    }
+    assert!(instance.instance_directory.is_dir());
+    service
+        .database
+        .fail_operation(&launch.id, "over", true)
+        .unwrap();
+
+    // The other way round, also when it began after the launch was checked.
+    let adoption = minecraft_workspace::adoption::KIND;
+    service
+        .database
+        .create_operation("adoption", adoption, &id)
+        .unwrap();
+    let error = play(&world, &instance, true).await.unwrap_err();
+    assert!(error.message().contains("being adopted"), "{error}");
+    let request = StartMinecraftLaunchRequest {
+        game_id: id,
+        ..Default::default()
+    };
+    let reserved = minecraft_workspace::reserve_launch(
+        &service.paths,
+        &service.database,
+        &request,
+        |_| -> Result<()> { panic!("started during an adoption") },
+    );
+    assert!(reserved.is_err());
+}
+
+#[tokio::test]
+async fn prism_starts_its_own_instances_until_someone_signs_in_to_lgmod() {
+    let world = World::new();
+    let service = &world.service;
+    let instances = world.temp.path().join("PrismLauncher/instances");
+    let instance = lgm_core::minecraft_instance::discover_external(&instances)
+        .unwrap()
+        .instances
+        .remove(0);
+    let look = || {
+        let snapshot = act(service, &instance, "inspect").unwrap();
+        let text = |key: &str| snapshot[key].as_str().unwrap_or_default().to_owned();
+        (
+            text("launcher"),
+            text("launcherReason"),
+            snapshot["prepared"] == true,
+        )
+    };
+    let choose = |name: &str| {
+        let choice = MinecraftWorkspaceRequest {
+            name: name.into(),
+            ..request(&instance, "set_launcher")
+        };
+        execute(&service.paths, &service.database, choice).unwrap();
+    };
+    // Without Prism, only LGMod can start it, and says what is missing.
+    let (launcher, reason, _) = look();
+    assert_eq!(launcher, "direct");
+    assert!(reason.contains("Sign in"), "{reason}");
+
+    let bin = service.database.directory().unwrap().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("prismlauncher"), "").unwrap();
+    let (launcher, reason, _) = look();
+    assert_eq!(launcher, "prism");
+    assert!(reason.contains("No Minecraft account"), "{reason}");
+    let listed = crate::minecraft::describe(&service.database, instance.clone());
+    assert_eq!(listed.launcher, "prism");
+
+    // Prepared for Prism by an explicit choice, as before the upgrade.
+    choose("prism");
+    act(service, &instance, "prepare").unwrap();
+    choose("");
+    assert!(look().2);
+
+    choose("direct");
+    let (launcher, reason, prepared) = look();
+    assert_eq!((launcher.as_str(), prepared), ("direct", false));
+    assert!(reason.contains("You chose LGMod"), "{reason}");
+    choose("");
+
+    // An account that may not play is no reason to leave Prism.
+    sign_in(&world, false);
+    assert_eq!(look().0, "prism");
+    sign_in(&world, true);
+    let (launcher, reason, _) = look();
+    assert_eq!(launcher, "direct");
+    assert!(reason.contains("your Minecraft account"), "{reason}");
+    choose("prism");
+    assert_eq!(look().0, "prism");
+}
+
+#[tokio::test]
 async fn output_is_only_readable_through_the_instance_it_belongs_to() {
     let world = World::new();
     let instance = instance(&world);

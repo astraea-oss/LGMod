@@ -3,6 +3,7 @@
 use lgm_core::{
     baseline::{ObservedBaseline, hash_file},
     integration::LaunchMode,
+    minecraft_cache::Resource,
     minecraft_launch::{ACCESS_TOKEN, DirectLaunch},
     minecraft_log::read_log,
     minecraft_native::{self, NewInstance},
@@ -114,6 +115,7 @@ impl Fixture {
             game_arguments: vec!["--accessToken".into(), ACCESS_TOKEN.into()],
             natives: vec![],
             natives_directory: session.join("natives"),
+            resources: vec![],
         };
         Self {
             plan: Plan {
@@ -380,8 +382,20 @@ fn an_external_instance_plays_in_place_and_keeps_none_of_the_mount_folders() {
         "cp mods/imported.jar config/seen.jar\nls -d resourcepacks shaderpacks > config/seen\n\
          echo changed > options.txt\nsleep 1\n",
     );
+    let sound = fixture.root.path().join("sound");
+    fs::write(&sound, "mojang").unwrap();
+    fs::create_dir(fixture.game().join("resources")).unwrap();
+    fs::write(fixture.game().join("resources/own.ogg"), "own").unwrap();
+    fixture.direct().resources = ["own.ogg", "sound/new.ogg"]
+        .map(|name| Resource {
+            source: sound.clone(),
+            name: name.into(),
+        })
+        .into();
     fixture.start();
     fixture.wait("finished");
+    assert_eq!(fixture.read("resources/own.ogg"), "own");
+    assert_eq!(fixture.read("resources/sound/new.ogg"), "mojang");
     assert_eq!(fixture.read("config/seen.jar"), "imported");
     assert_eq!(fixture.read("config/seen"), "resourcepacks\nshaderpacks\n");
     assert_eq!(fixture.read("options.txt"), "changed\n");

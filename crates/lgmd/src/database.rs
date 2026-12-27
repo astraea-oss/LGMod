@@ -306,6 +306,12 @@ impl Database {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    #[cfg(test)]
+    pub fn directory(&self) -> Option<std::path::PathBuf> {
+        let connection = self.lock().ok()?;
+        Some(Path::new(connection.path()?).parent()?.to_owned())
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let mut connection =
             Connection::open(path).with_context(|| format!("open database {}", path.display()))?;
