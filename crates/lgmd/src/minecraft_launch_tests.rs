@@ -345,6 +345,7 @@ async fn a_native_instance_plays_without_prism_on_old_forge_with_an_imported_mod
 /// The real game, for a person to watch on a private display: Mojang's demo
 /// mode, which needs no account. Only this test can start it. It uses the
 /// official servers and the ordinary install, projection and launch.
+/// Check that the title screen offers "Play Demo World"; if it does not, stop.
 ///
 /// ```sh
 /// env -u WAYLAND_DISPLAY DISPLAY=:97 LGMOD_LIVE_DEMO=1.21.1 \
@@ -352,7 +353,8 @@ async fn a_native_instance_plays_without_prism_on_old_forge_with_an_imported_mod
 /// ```
 ///
 /// `LGMOD_LIVE_FORGE` adds that Forge version and `LGMOD_LIVE_MOD` imports a
-/// jar. `LGMOD_LIVE_CRASH=1` ends with a crash of Java after its worker died.
+/// jar. Old Forge refuses demo mode and ends with "DEMO MODE DETECTED", which is
+/// as far as it can be checked here. `LGMOD_LIVE_CRASH=1` ends with a crash of Java after its worker died.
 #[tokio::test]
 #[ignore = "downloads and starts the real game; needs LGMOD_LIVE_DEMO and a private display"]
 async fn live_demo() {
@@ -371,6 +373,7 @@ async fn live_demo() {
     let service = DaemonService::fixture(paths, database);
     let loader = std::env::var("LGMOD_LIVE_FORGE")
         .ok()
+        .filter(|version| !version.is_empty())
         .map(|version| ModLoader {
             kind: Loader::Forge,
             version,
@@ -405,7 +408,9 @@ async fn live_demo() {
         .await
         .unwrap();
     println!("installed after {:?}", began.elapsed());
-    let demo = br#"{"id":"demo","arguments":{"game":["--demo"]}}"#;
+    // Old Forge silently drops an argument without a value when it is the last
+    // one, and the ordinary game starts. So something has to follow.
+    let demo = br#"{"id":"demo","arguments":{"game":["--demo","--width","854"]}}"#;
     installed.profile = installed
         .profile
         .merge(Profile::parse(demo).unwrap())
@@ -414,7 +419,8 @@ async fn live_demo() {
     let arguments = requirements(&installed.profile, false)
         .unwrap()
         .game_arguments;
-    assert!(arguments.contains(&"--demo".to_owned()));
+    let demo = arguments.iter().position(|a| a == "--demo").unwrap();
+    assert!(arguments[demo + 1].starts_with("--"));
     let token = "not-a-real-token-only-for-the-demo";
     let id = minecraft_workspace::launch_direct(
         &service.paths,

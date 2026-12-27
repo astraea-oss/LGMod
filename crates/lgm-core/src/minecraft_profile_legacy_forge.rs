@@ -24,6 +24,9 @@ pub struct LegacyForge {
     pub embedded: String,
     /// ...and its path in the library cache.
     pub path: String,
+    /// Up to 10.13.0.1208, Forge starts through LaunchWrapper 1.9, which stops
+    /// with an error on Java 8.
+    pub needs_java_7: bool,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +79,10 @@ impl LegacyForge {
         profile.inherits_from.get_or_insert(install.minecraft);
         let path = Coordinate::parse(&install.path)?.path();
         let mut found = false;
+        let needs_java_7 = libraries
+            .libraries
+            .iter()
+            .any(|library| library.entry.name == "net.minecraft:launchwrapper:1.9");
         profile.libraries = libraries
             .libraries
             .into_iter()
@@ -117,6 +124,7 @@ impl LegacyForge {
             profile,
             embedded: install.file_path,
             path,
+            needs_java_7,
         }))
     }
 }
@@ -218,6 +226,7 @@ mod tests {
     #[test]
     fn forges_own_jar_comes_from_the_installer_and_never_from_the_network() {
         let forge = parse(BUILD_2847).unwrap().unwrap();
+        assert!(!forge.needs_java_7);
         assert_eq!(forge.embedded, "forge-1.12.2-14.23.5.2847-universal.jar");
         assert_eq!(
             forge.path,
@@ -236,6 +245,7 @@ mod tests {
         assert!(error.to_string().contains("made for Minecraft 1.7.10"));
         // They list Minecraft's native libraries again, in the short form.
         let forge = parse(BUILD_1150).unwrap().unwrap();
+        assert!(forge.needs_java_7);
         let (_, natives) = forge.profile.resolve_libraries(LINUX).unwrap();
         assert_eq!(natives.len(), 1);
         assert!(natives[0].library.urls[0].starts_with("https://mojang.example/org/lwjgl/"));

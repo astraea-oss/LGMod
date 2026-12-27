@@ -182,6 +182,12 @@ async fn a_version_that_does_not_exist_or_fit_is_explained() {
     publish(&world, &format!("{MINECRAFT}-{VERSION}"), &other);
     let error = install(&world, VERSION).await.err().unwrap();
     assert!(error.to_string().contains("made for Minecraft 1.10.2"));
+
+    let mut first = description();
+    first["versionInfo"]["libraries"][1]["name"] = json!("net.minecraft:launchwrapper:1.9");
+    publish(&world, &format!("{MINECRAFT}-1.0"), &first);
+    let error = install(&world, "1.0").await.err().unwrap();
+    assert!(error.to_string().contains("does not work with Java 8"));
 }
 
 #[tokio::test]

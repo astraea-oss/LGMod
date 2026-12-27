@@ -7,7 +7,7 @@ use crate::{
     download::Refused,
     minecraft_install::{Check, File, Installer, hash_file, remember},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 pub use lgm_core::minecraft_profile::legacy_forge::Repositories;
 use lgm_core::{
     forge_installer::Archive,
@@ -88,13 +88,23 @@ pub async fn install(
     let unpacked =
         tokio::task::spawn_blocking(move || unpack(&target, &repositories, &cache)).await??;
     match unpacked {
-        Some(profile) => Ok(profile),
+        Some(forge) => {
+            ensure!(
+                !forge.needs_java_7 || java.major < 8,
+                "Forge {version} does not work with Java 8. Choose Forge 10.13.1.1210 or later"
+            );
+            Ok(forge.profile)
+        }
         None => installer::run(installer, loader, file, minecraft, java).await,
     }
 }
 
 /// `None` when the installer uses the newer format.
-fn unpack(installer: &Path, repositories: &Repositories, cache: &Cache) -> Result<Option<Profile>> {
+fn unpack(
+    installer: &Path,
+    repositories: &Repositories,
+    cache: &Cache,
+) -> Result<Option<LegacyForge>> {
     let mut archive = Archive::open(installer)?;
     let description = archive.read("install_profile.json", PROFILE_LIMIT)?;
     let Some(forge) = LegacyForge::parse(&description, repositories)? else {
@@ -114,7 +124,7 @@ fn unpack(installer: &Path, repositories: &Repositories, cache: &Cache) -> Resul
     }
     // Nobody publishes this file by itself, so its hash is known only here.
     remember(&target, &sha1)?;
-    Ok(Some(forge.profile))
+    Ok(Some(forge))
 }
 
 #[cfg(test)]
