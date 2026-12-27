@@ -30,6 +30,9 @@ pub trait Keyring: Send + Sync {
 
 pub struct DesktopKeyring;
 
+/// Stands in place of an account for the user's CurseForge API key.
+pub const CURSEFORGE_KEY: &str = "curseforge-api-key";
+
 /// Attributes are stored unencrypted, so they only hold the opaque id.
 fn attributes(account_id: &str) -> HashMap<&str, &str> {
     HashMap::from([
@@ -126,7 +129,11 @@ impl Keyring for DesktopKeyring {
         let service = connect().await?;
         let collection = default_collection(&service).await?;
         reply(collection.create_item(
-            "LGMod Minecraft account",
+            if account_id == CURSEFORGE_KEY {
+                "LGMod CurseForge API key"
+            } else {
+                "LGMod Minecraft account"
+            },
             attributes(account_id),
             token.expose().as_bytes(),
             true,

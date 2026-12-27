@@ -139,13 +139,16 @@ fn renewal(refresh: &str, rest: Vec<Response>) -> Vec<Response> {
 
 /// Stands in for the D-Bus service.
 #[derive(Clone, Default)]
-struct FakeKeyring {
+pub(crate) struct FakeKeyring {
     stored: Stored,
     missing: Arc<AtomicBool>,
     locked: Arc<AtomicBool>,
 }
 
 impl FakeKeyring {
+    pub(crate) fn missing(&self, missing: bool) {
+        self.missing.store(missing, Ordering::SeqCst);
+    }
     fn usable(&self) -> Result<(), KeyringError> {
         if self.missing.load(Ordering::SeqCst) {
             return Err(KeyringError::Unavailable(
@@ -249,7 +252,9 @@ impl Fixture {
             },
         )
         .unwrap();
-        DaemonService::new(Arc::new(self.paths.clone()), database, accounts)
+        let curseforge =
+            crate::curseforge::Keys::fixture(database.clone(), &self.paths.data_dir, None);
+        DaemonService::new(Arc::new(self.paths.clone()), database, accounts, curseforge)
     }
 
     /// Signs in and stops the daemon again.

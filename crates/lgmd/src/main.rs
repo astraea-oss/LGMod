@@ -46,6 +46,7 @@ use tonic::{Request, Response, Status, transport::Server};
 
 mod accounts;
 mod cleanup;
+mod curseforge;
 mod database;
 mod download;
 mod identity;
@@ -75,6 +76,7 @@ struct DaemonService {
     paths: Arc<AppPaths>,
     database: Arc<Database>,
     accounts: Arc<Accounts>,
+    curseforge: Arc<curseforge::Keys>,
     started_unix_seconds: u64,
 }
 
@@ -83,11 +85,17 @@ fn precondition(error: anyhow::Error) -> Status {
 }
 
 impl DaemonService {
-    fn new(paths: Arc<AppPaths>, database: Arc<Database>, accounts: Accounts) -> Self {
+    fn new(
+        paths: Arc<AppPaths>,
+        database: Arc<Database>,
+        accounts: Accounts,
+        curseforge: curseforge::Keys,
+    ) -> Self {
         Self {
             paths,
             database,
             accounts: Arc::new(accounts),
+            curseforge: Arc::new(curseforge),
             started_unix_seconds: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -100,7 +108,9 @@ impl DaemonService {
         let database = Arc::new(database);
         let accounts =
             Accounts::new(database.clone(), &paths.data_dir, Redactor::default()).unwrap();
-        Self::new(Arc::new(paths), database, accounts)
+        let curseforge =
+            curseforge::Keys::new(database.clone(), &paths.data_dir, Redactor::default());
+        Self::new(Arc::new(paths), database, accounts, curseforge)
     }
 }
 
@@ -489,30 +499,51 @@ impl Lgmd for DaemonService {
 
     async fn preview_minecraft_modpack(
         &self,
-        _request: Request<proto::PreviewMinecraftModpackRequest>,
+        request: Request<proto::PreviewMinecraftModpackRequest>,
     ) -> Result<Response<proto::MinecraftModpack>, Status> {
-        Err(Status::unimplemented("not yet"))
+        minecraft_workspace::modpack::preview(&self.curseforge, request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(precondition)
     }
 
     async fn start_minecraft_modpack_import(
         &self,
-        _request: Request<proto::StartMinecraftModpackImportRequest>,
+        request: Request<proto::StartMinecraftModpackImportRequest>,
     ) -> Result<Response<Operation>, Status> {
-        Err(Status::unimplemented("not yet"))
+        minecraft_workspace::modpack::Sources::official()
+            .and_then(|sources| {
+                minecraft_workspace::modpack::start(
+                    self.paths.clone(),
+                    self.database.clone(),
+                    self.curseforge.clone(),
+                    sources,
+                    request.into_inner(),
+                )
+            })
+            .map(|operation| Response::new(stored_operation_message(operation)))
+            .map_err(precondition)
     }
 
     async fn get_curse_forge_key(
         &self,
         _request: Request<proto::GetCurseForgeKeyRequest>,
     ) -> Result<Response<proto::CurseForgeKey>, Status> {
-        Err(Status::unimplemented("not yet"))
+        self.curseforge
+            .status()
+            .map(Response::new)
+            .map_err(precondition)
     }
 
     async fn set_curse_forge_key(
         &self,
-        _request: Request<proto::SetCurseForgeKeyRequest>,
+        request: Request<proto::SetCurseForgeKeyRequest>,
     ) -> Result<Response<proto::CurseForgeKey>, Status> {
-        Err(Status::unimplemented("not yet"))
+        self.curseforge
+            .set(request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(precondition)
     }
 
     async fn get_minecraft_log(
@@ -3657,11 +3688,17 @@ async fn main() -> Result<()> {
     if let Err(error) = minecraft_workspace::adoption::recover(&paths, &database) {
         tracing::warn!(%error, "interrupted adoptions were not checked");
     }
+    if let Err(error) = lgm_core::minecraft_native::clear_drafts(
+        &lgm_core::minecraft_native::instances_directory(&paths.data_dir),
+    ) {
+        tracing::warn!(%error, "interrupted modpack imports were not removed");
+    }
     let listener = UnixListener::bind(&paths.socket)
         .with_context(|| format!("bind {}", paths.socket.display()))?;
     fs::set_permissions(&paths.socket, fs::Permissions::from_mode(0o600))?;
-    let accounts = Accounts::new(database.clone(), &paths.data_dir, redactor)?;
-    let service = DaemonService::new(paths.clone(), database.clone(), accounts);
+    let accounts = Accounts::new(database.clone(), &paths.data_dir, redactor.clone())?;
+    let curseforge = curseforge::Keys::new(database.clone(), &paths.data_dir, redactor);
+    let service = DaemonService::new(paths.clone(), database.clone(), accounts, curseforge);
     let monitoring_paths = paths.clone();
     tokio::spawn(async move {
         loop {

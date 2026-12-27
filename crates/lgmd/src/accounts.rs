@@ -22,10 +22,10 @@ use uuid::Uuid;
 use crate::database::{AccountRecord, Database, Storage};
 
 mod error;
-mod keyring;
+pub(crate) mod keyring;
 mod microsoft;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tokens;
 
 pub use error::{AuthError, Problem};

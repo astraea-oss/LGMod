@@ -62,6 +62,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         23,
         include_str!("../migrations/0023_minecraft_accounts.sql"),
     ),
+    (24, include_str!("../migrations/0024_curseforge_key.sql")),
 ];
 
 #[derive(Clone, Debug)]
@@ -1949,7 +1950,7 @@ mod tests {
             }
         }
         // Existing version-12 installations have no explicit override column.
-        db.lock().unwrap().execute_batch("DELETE FROM import_sources WHERE version_id IN ('v-legacy','v-late'); DROP TRIGGER mod_versions_first_active; DROP INDEX mod_versions_mod_idx; ALTER TABLE mods DROP COLUMN active_version_id; ALTER TABLE mods DROP COLUMN display_name_override; DROP TABLE mod_configurations; DROP TABLE minecraft_workspaces; DROP TABLE nexus_updates; DROP TABLE minecraft_accounts; DROP TABLE minecraft_auth_settings; DELETE FROM schema_migrations WHERE version>=13;").unwrap();
+        db.lock().unwrap().execute_batch("DELETE FROM import_sources WHERE version_id IN ('v-legacy','v-late'); DROP TRIGGER mod_versions_first_active; DROP INDEX mod_versions_mod_idx; ALTER TABLE mods DROP COLUMN active_version_id; ALTER TABLE mods DROP COLUMN display_name_override; DROP TABLE mod_configurations; DROP TABLE minecraft_workspaces; DROP TABLE nexus_updates; DROP TABLE minecraft_accounts; DROP TABLE minecraft_auth_settings; DROP TABLE curseforge_settings; DELETE FROM schema_migrations WHERE version>=13;").unwrap();
         drop(db);
         let db = Database::open(&path).unwrap();
         let names: Vec<_> = db

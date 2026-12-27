@@ -18,6 +18,13 @@ impl Storage {
             Self::File => "file",
         }
     }
+    fn parse(value: &str) -> Self {
+        if value == "file" {
+            Self::File
+        } else {
+            Self::Keyring
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -38,11 +45,7 @@ fn record(row: &Row<'_>) -> rusqlite::Result<AccountRecord> {
         profile_id: row.get(1)?,
         username: row.get(2)?,
         client_id: row.get(3)?,
-        storage: if row.get::<_, String>(4)? == "file" {
-            Storage::File
-        } else {
-            Storage::Keyring
-        },
+        storage: Storage::parse(&row.get::<_, String>(4)?),
         active: row.get(5)?,
         ownership_verified_at: row.get(6)?,
     })
@@ -155,6 +158,31 @@ impl Database {
                 [client_id],
             )?,
             None => connection.execute("DELETE FROM minecraft_auth_settings", [])?,
+        };
+        Ok(())
+    }
+
+    /// `None` when the user saved no CurseForge API key.
+    pub fn curseforge_key_storage(&self) -> Result<Option<Storage>> {
+        self.lock()?
+            .query_row(
+                "SELECT key_storage FROM curseforge_settings WHERE id = 1",
+                [],
+                |row| Ok(Storage::parse(&row.get::<_, String>(0)?)),
+            )
+            .optional()
+            .context("read where the CurseForge API key is stored")
+    }
+
+    pub fn set_curseforge_key_storage(&self, storage: Option<Storage>) -> Result<()> {
+        let connection = self.lock()?;
+        match storage {
+            Some(storage) => connection.execute(
+                "INSERT INTO curseforge_settings (id, key_storage) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET key_storage = excluded.key_storage",
+                [storage.as_str()],
+            )?,
+            None => connection.execute("DELETE FROM curseforge_settings", [])?,
         };
         Ok(())
     }

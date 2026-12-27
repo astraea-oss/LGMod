@@ -148,6 +148,18 @@ struct ApiVersion {
 struct ApiFile {
     hashes: BTreeMap<String, String>,
     filename: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    size: u64,
+}
+
+/// Where Modrinth offers a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub url: String,
+    pub sha512: String,
+    pub size: u64,
 }
 
 fn parse_versions(
@@ -353,6 +365,41 @@ impl Api {
             }
         }
         Ok(versions)
+    }
+
+    /// Files with exactly these contents, by lowercase SHA-1. Hashes Modrinth
+    /// does not know are absent.
+    pub async fn find(&mut self, sha1: &[String]) -> Result<BTreeMap<String, Offer>> {
+        let mut found = BTreeMap::new();
+        for hashes in sha1.chunks(BATCH_SIZE) {
+            let request = self
+                .client
+                .post(format!("{}/version_files", self.endpoint))
+                .json(&serde_json::json!({"hashes": hashes, "algorithm": "sha1"}));
+            let versions: BTreeMap<String, ApiVersion> =
+                serde_json::from_slice(&self.read(request).await?)
+                    .context("Invalid Modrinth version response")?;
+            for (hash, version) in versions {
+                let file = version.files.into_iter().find(|file| {
+                    file.hashes
+                        .get("sha1")
+                        .is_some_and(|sha1| sha1.eq_ignore_ascii_case(&hash))
+                });
+                if let Some(mut file) = file
+                    && let Some(sha512) = file.hashes.remove("sha512")
+                {
+                    found.insert(
+                        hash.to_ascii_lowercase(),
+                        Offer {
+                            url: file.url,
+                            sha512,
+                            size: file.size,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(found)
     }
 }
 

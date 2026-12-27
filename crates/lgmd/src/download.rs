@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use lgm_core::credentials::Secret;
 use reqwest::{Response, Url, redirect};
 use sha2::Digest;
 
@@ -154,7 +155,20 @@ impl Client {
         })
     }
 
+    /// Whether this source may be asked for an address at all.
+    pub fn allows(&self, url: &str) -> bool {
+        Url::parse(url).is_ok_and(|url| self.hosts.allow(&url))
+    }
+
     async fn get(&self, url: &str) -> Result<Response> {
+        self.send(url, |url| self.http.get(url)).await
+    }
+
+    async fn send(
+        &self,
+        url: &str,
+        request: impl FnOnce(Url) -> reqwest::RequestBuilder,
+    ) -> Result<Response> {
         let url = Url::parse(url).context("The download address is not valid")?;
         let host = url.host_str().unwrap_or("unknown host").to_owned();
         ensure!(
@@ -162,9 +176,7 @@ impl Client {
             "Downloads from {host} are not allowed"
         );
         // Redirect targets carry signed addresses, which must not be recorded.
-        let response = self
-            .http
-            .get(url)
+        let response = request(url)
             .send()
             .await
             .map_err(reqwest::Error::without_url)
@@ -181,16 +193,27 @@ impl Client {
 
     /// A small document, such as version metadata.
     pub async fn bytes(&self, url: &str, limit: u64) -> Result<Vec<u8>> {
-        let mut response = self.get(url).await?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(interrupted)? {
-            ensure!(
-                (bytes.len() + chunk.len()) as u64 <= limit,
-                "The server's answer is too large"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(bytes)
+        bounded(self.get(url).await?, limit).await
+    }
+
+    /// Asks an API that needs a key. The key travels in a header, which is
+    /// marked so that nothing logs it.
+    pub async fn post(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+        (header, key): (&'static str, &Secret),
+        limit: u64,
+    ) -> Result<Vec<u8>> {
+        let mut value = reqwest::header::HeaderValue::from_str(key.expose())
+            .map_err(|_| anyhow::anyhow!("The API key is not valid"))?;
+        value.set_sensitive(true);
+        let response = self
+            .send(url, |url| {
+                self.http.post(url).header(header, value).json(body)
+            })
+            .await?;
+        bounded(response, limit).await
     }
 
     /// Downloads to `target`, which must not exist, and keeps it only when both
@@ -235,6 +258,18 @@ impl Client {
         partial.keep();
         Ok(())
     }
+}
+
+async fn bounded(mut response: Response, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(interrupted)? {
+        ensure!(
+            (bytes.len() + chunk.len()) as u64 <= limit,
+            "The server's answer is too large"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -352,7 +387,20 @@ pub mod tests {
                 _ => return,
             }
         }
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let head = bytes.windows(4).position(|end| end == b"\r\n\r\n").unwrap() + 4;
+        let text = String::from_utf8_lossy(&bytes[..head]).into_owned();
+        let body = text
+            .to_ascii_lowercase()
+            .split("content-length: ")
+            .nth(1)
+            .and_then(|rest| rest.split("\r\n").next()?.parse::<usize>().ok())
+            .unwrap_or(0);
+        while bytes.len() < head + body {
+            match socket.read(&mut buffer) {
+                Ok(count) if count > 0 => bytes.extend_from_slice(&buffer[..count]),
+                _ => return,
+            }
+        }
         let path = text.split(' ').nth(1).unwrap().to_owned();
         requests.lock().unwrap().push(path.clone());
         let (head, body, stall) = match replies.lock().unwrap().get(&path) {

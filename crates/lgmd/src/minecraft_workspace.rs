@@ -41,6 +41,10 @@ use uuid::Uuid;
 
 #[path = "minecraft_adoption.rs"]
 pub(crate) mod adoption;
+#[path = "minecraft_downloads.rs"]
+mod downloads;
+#[path = "minecraft_modpack.rs"]
+pub(crate) mod modpack;
 
 static WORKSPACE_LOCK: Mutex<()> = Mutex::new(());
 /// Serializes every change to workspaces and native instances. Never hold it
@@ -173,6 +177,9 @@ struct ManagedMod {
     sha256: String,
     enabled: bool,
     mods: Vec<ModMetadata>,
+    /// The user chose this file for an entry of a modpack that names no hash.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unverified: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -206,6 +213,12 @@ pub(crate) struct Workspace {
     /// External instances only, like `runtime`.
     #[serde(default)]
     last_played: u64,
+    /// Files of an imported modpack that only the user can download.
+    #[serde(default)]
+    manual_downloads: Vec<downloads::ManualDownload>,
+    /// The modpack's own list of its projects, while files are missing.
+    #[serde(default)]
+    manual_links: Vec<lgm_core::modpack::Link>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -240,6 +253,8 @@ struct Snapshot {
     /// What LGMod does differently from the instance's own launcher.
     launch_notes: Vec<String>,
     adoption_operation: Option<String>,
+    manual_downloads: Vec<downloads::ManualDownload>,
+    manual_links: Vec<lgm_core::modpack::Link>,
 }
 
 pub(crate) fn save(
@@ -634,11 +649,33 @@ fn import(
     {
         bail!("Mods require a .jar; resource/shader packs require a .zip");
     }
+    staged_copy(paths, path, |temporary| {
+        store_payload(
+            paths,
+            instance.loader.as_ref().map(|loader| loader.kind),
+            workspace,
+            temporary,
+            Payload {
+                filename,
+                kind,
+                enabled: true,
+                unverified: false,
+            },
+        )
+    })
+}
+
+/// Works on a private copy, so that what was checked is also what is used.
+fn staged_copy<T>(
+    paths: &AppPaths,
+    path: &Path,
+    work: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
     let mut source = minecraft::plain_file(path, minecraft::JAR_LIMIT)?;
     let temporary = paths
         .staging_dir
         .join(format!("minecraft-{}", Uuid::new_v4()));
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<T> {
         let mut destination = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -653,66 +690,94 @@ fn import(
         }
         destination.flush()?;
         destination.sync_all()?;
-        let mods = if kind == "mods" {
-            minecraft::inspect_jar_for_loader(&temporary, instance.loader.as_ref().map(|l| l.kind))?
-        } else {
-            let mut zip = zip::ZipArchive::new(fs::File::open(&temporary)?)?;
-            if zip.len() > 100_000 {
-                bail!("Too many pack entries");
-            }
-            let valid = if kind == "resourcepacks" {
-                zip.by_name("pack.mcmeta").is_ok()
-            } else {
-                let mut has_shaders = false;
-                for name in zip.file_names() {
-                    has_shaders |= name
-                        .context("decode shader archive entry name")?
-                        .starts_with("shaders/");
-                }
-                has_shaders
-            };
-            if !valid {
-                bail!("Archive is not a recognized {kind} pack");
-            }
-            vec![]
-        };
-        let sha256 = hash_file(&temporary)?;
-        if workspace
-            .mods
-            .iter()
-            .any(|m| m.sha256 == sha256 && m.kind == kind)
-        {
-            bail!("This payload is already imported in the instance");
-        }
-        let directory = paths.store_dir.join("minecraft").join(&sha256);
-        fs::create_dir_all(&directory)?;
-        let stored = directory.join("payload");
-        if stored.exists() {
-            if hash_file(&stored)? != sha256 {
-                bail!("Shared immutable payload is corrupt");
-            }
-        } else {
-            fs::rename(&temporary, &stored)?;
-            fs::set_permissions(&stored, fs::Permissions::from_mode(0o400))?;
-            fs::File::open(&directory)?.sync_all()?;
-        }
-        workspace.mods.push(ManagedMod {
-            id: Uuid::new_v4().to_string(),
-            filename,
-            kind: kind.into(),
-            source: stored,
-            sha256,
-            enabled: true,
-            mods,
-        });
-        workspace.prepared = None;
-        let _ = instance;
-        Ok(())
+        work(&temporary)
     })();
     if temporary.exists() {
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+/// Whether a readable archive is a resource pack or a shader pack.
+fn is_pack(path: &Path, kind: &str) -> Result<bool> {
+    let mut zip = zip::ZipArchive::new(fs::File::open(path)?)?;
+    if zip.len() > 100_000 {
+        bail!("Too many pack entries");
+    }
+    if kind == "resourcepacks" {
+        return Ok(zip.by_name("pack.mcmeta").is_ok());
+    }
+    let mut has_shaders = false;
+    for name in zip.file_names() {
+        has_shaders |= name
+            .context("decode shader archive entry name")?
+            .starts_with("shaders/");
+    }
+    Ok(has_shaders)
+}
+
+struct Payload<'a> {
+    filename: String,
+    kind: &'a str,
+    enabled: bool,
+    unverified: bool,
+}
+
+/// Checks a complete private file and takes it over into the shared store. When
+/// that fails, the file stays where it is.
+fn store_payload(
+    paths: &AppPaths,
+    loader: Option<lgm_core::minecraft_instance::Loader>,
+    workspace: &mut Workspace,
+    file: &Path,
+    payload: Payload<'_>,
+) -> Result<()> {
+    let Payload {
+        filename,
+        kind,
+        enabled,
+        unverified,
+    } = payload;
+    let mods = if kind == "mods" {
+        minecraft::inspect_jar_for_loader(file, loader)?
+    } else {
+        if !is_pack(file, kind)? {
+            bail!("Archive is not a recognized {kind} pack");
+        }
+        vec![]
+    };
+    let sha256 = hash_file(file)?;
+    if workspace
+        .mods
+        .iter()
+        .any(|m| m.sha256 == sha256 && m.kind == kind)
+    {
+        bail!("This payload is already imported in the instance");
+    }
+    let directory = paths.store_dir.join("minecraft").join(&sha256);
+    fs::create_dir_all(&directory)?;
+    let stored = directory.join("payload");
+    if stored.exists() {
+        if hash_file(&stored)? != sha256 {
+            bail!("Shared immutable payload is corrupt");
+        }
+    } else {
+        fs::rename(file, &stored)?;
+        fs::set_permissions(&stored, fs::Permissions::from_mode(0o400))?;
+        fs::File::open(&directory)?.sync_all()?;
+    }
+    workspace.mods.push(ManagedMod {
+        id: Uuid::new_v4().to_string(),
+        filename,
+        kind: kind.into(),
+        source: stored,
+        sha256,
+        enabled,
+        mods,
+        unverified,
+    });
+    workspace.prepared = None;
+    Ok(())
 }
 fn prepare(
     paths: &AppPaths,
@@ -721,6 +786,7 @@ fn prepare(
     override_warnings: bool,
 ) -> Result<()> {
     let owner = instance.origin().owner();
+    downloads::ensure_complete(workspace)?;
     let inventory = inventory(paths, instance, workspace)?;
     if inventory.issues.iter().any(|i| i.severity == "blocker") {
         bail!("Resolve missing dependencies, duplicate IDs and invalid metadata before preparing");
@@ -1125,6 +1191,8 @@ pub fn execute(
     match request.action.as_str() {
         "inspect" => {}
         "import" => import(paths, &instance, &mut workspace, &request)?,
+        "add_download" => downloads::add(paths, &instance, &mut workspace, &request)?,
+        "skip_download" => downloads::skip(&mut workspace, &request.mod_id)?,
         "enable" => {
             if let Some(m) = workspace.mods.iter_mut().find(|m| m.id == request.mod_id) {
                 m.enabled = request.enabled;
@@ -1383,6 +1451,8 @@ pub fn execute(
     Ok(serde_json::to_string(&Snapshot {
         inventory,
         managed_mods: workspace.mods,
+        manual_downloads: workspace.manual_downloads,
+        manual_links: workspace.manual_links,
         configurations: workspace.configurations,
         prepared,
         projection_roots,
