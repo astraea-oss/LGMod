@@ -76,7 +76,7 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
   const direct=snapshot?.launcher==='direct';
   const [adopting,setAdopting]=useState(false);
   const missingDownloads=(snapshot?.manualDownloads??[]).filter(download=>download.required).length;
-  const play=()=>{if(direct)void followLaunch(callbacks=>launchMinecraft(transport,{gameId:instance.gameId,instancesDirectory},callbacks));else void action('launch');};
+  const play=()=>{if(direct)void followLaunch(callbacks=>launchMinecraft(transport,{gameId:instance.gameId,instancesDirectory},callbacks));else void action('launch').then(started=>{if(!started)void action('inspect',{},true);});};
   const cancelLaunch=async()=>{if(!launch)return;try{await cancelOperation(transport,launch.id);}catch(failure){setError(String(failure));}};
   const progress=launch&&launchProgress(launch);
   const active=!!snapshot?.session&&!finished.has(snapshot.session.state);

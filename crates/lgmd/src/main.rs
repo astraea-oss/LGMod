@@ -3699,6 +3699,10 @@ async fn main() -> Result<()> {
     let accounts = Accounts::new(database.clone(), &paths.data_dir, redactor.clone())?;
     let curseforge = curseforge::Keys::new(database.clone(), &paths.data_dir, redactor);
     let service = DaemonService::new(paths.clone(), database.clone(), accounts, curseforge);
+    tokio::spawn(minecraft_workspace::abandoned::watch(
+        paths.clone(),
+        database.clone(),
+    ));
     let monitoring_paths = paths.clone();
     tokio::spawn(async move {
         loop {

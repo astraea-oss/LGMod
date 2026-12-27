@@ -222,6 +222,13 @@ impl Database {
             )
             .optional()?)
     }
+    pub fn minecraft_workspace_documents(&self) -> Result<Vec<String>> {
+        Ok(self
+            .lock()?
+            .prepare("SELECT document FROM minecraft_workspaces")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
     pub fn save_minecraft_workspace(
         &self,
         game_id: &str,

@@ -38,6 +38,8 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "minecraft_abandoned.rs"]
+pub(crate) mod abandoned;
 #[path = "minecraft_adoption.rs"]
 pub(crate) mod adoption;
 #[path = "minecraft_downloads.rs"]
@@ -595,6 +597,20 @@ fn read_session(paths: &AppPaths, id: &str) -> Result<Session> {
         state.detail="Session monitor stopped reporting. Close this Minecraft instance, cancel any pending launch, then recover. Captured data and reservations are retained.".into();
     }
     Ok(state)
+}
+/// The plan this session was started with, unchanged.
+fn session_plan(paths: &AppPaths, session: &Session) -> Result<Plan> {
+    let path = paths
+        .sessions_dir
+        .join(&session.id)
+        .join("minecraft-plan.json");
+    if hash_file(&path)? != session.plan_sha256 {
+        bail!("Recovery plan identity changed");
+    }
+    Ok(serde_json::from_reader(minecraft::plain_file(
+        &path,
+        32 * 1024 * 1024,
+    )?)?)
 }
 fn current_session(paths: &AppPaths, workspace: &Workspace) -> Result<Option<Session>> {
     workspace
@@ -1385,15 +1401,7 @@ pub fn execute(
                     "Confirm the instance is closed and any pending launch is cancelled before recovery"
                 );
             }
-            let plan_path = paths
-                .sessions_dir
-                .join(&session.id)
-                .join("minecraft-plan.json");
-            if hash_file(&plan_path)? != session.plan_sha256 {
-                bail!("Recovery plan identity changed");
-            }
-            let plan: Plan =
-                serde_json::from_reader(minecraft::plain_file(&plan_path, 32 * 1024 * 1024)?)?;
+            let plan = session_plan(paths, &session)?;
             if !runtime::java_processes(
                 plan.instance
                     .game_directory
@@ -1973,6 +1981,46 @@ pub(crate) mod tests {
             ),
         });
         (instance, workspace)
+    }
+
+    /// A direct launch whose worker died. Returns the game folder and the
+    /// session's state file.
+    pub fn interrupted_session(
+        paths: &AppPaths,
+        database: &Database,
+        instances: &Path,
+    ) -> (PathBuf, PathBuf) {
+        let (instance, mut workspace) = prepared_fixture(paths, instances);
+        let id = workspace.prepared.as_ref().unwrap().session_id.clone();
+        let path = paths.sessions_dir.join(&id).join("minecraft-plan.json");
+        let mut plan: Plan = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        plan.direct = Some(DirectLaunch {
+            java: "/fixture/java".into(),
+            java_major: 21,
+            jvm_arguments: vec![],
+            main_class: "Main".into(),
+            game_arguments: vec![],
+            natives: vec![],
+            natives_directory: plan.session_dir.join("natives"),
+            resources: vec![],
+        });
+        lgm_core::session_report::write_atomic(&path, &plan).unwrap();
+        let mut worker = Command::new("true").spawn().unwrap();
+        let process = runtime::process(worker.id()).unwrap();
+        worker.wait().unwrap();
+        let state = Session {
+            id: id.clone(),
+            state: "running".into(),
+            worker: Some(process),
+            plan_sha256: hash_file(&path).unwrap(),
+            updated_at: runtime::now(),
+            ..Default::default()
+        };
+        let file = plan.session_dir.join("minecraft-state.json");
+        lgm_core::session_report::write_atomic(&file, &state).unwrap();
+        workspace.sessions = vec![id];
+        save(database, &instance, &workspace).unwrap();
+        (instance.game_directory.unwrap(), file)
     }
 
     /// Freezes and starts a session below `root`; returns its directory.
