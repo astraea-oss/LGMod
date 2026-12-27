@@ -11,7 +11,7 @@ use lgm_core::{
 };
 use serde::{Deserialize, Serialize};
 
-mod fabric;
+pub(crate) mod fabric;
 mod metadata;
 
 /// The official servers loaders publish on, in addition to Mojang's.

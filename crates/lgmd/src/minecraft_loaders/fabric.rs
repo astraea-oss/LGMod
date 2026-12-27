@@ -178,4 +178,4 @@ fn order(version: &str) -> (Vec<u64>, bool, String, Vec<u64>, Vec<u64>) {
 
 #[cfg(test)]
 #[path = "fabric_tests.rs"]
-mod tests;
+pub(crate) mod tests;

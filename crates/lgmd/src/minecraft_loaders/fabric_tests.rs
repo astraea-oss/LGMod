@@ -147,7 +147,7 @@ fn chosen(kind: Loader, version: &str) -> ModLoader {
 }
 /// The recorded form of a profile: Fabric gives some libraries a hash, and
 /// Quilt gives none.
-fn publish_profile(world: &World, loader: &str, change: impl FnOnce(&mut Value)) {
+pub(crate) fn publish_profile(world: &World, loader: &str, change: impl FnOnce(&mut Value)) {
     let loader_jar = format!("/maven/example/{loader}-loader/1.0/{loader}-loader-1.0.jar");
     world.file(&loader_jar, jar(loader));
     world
