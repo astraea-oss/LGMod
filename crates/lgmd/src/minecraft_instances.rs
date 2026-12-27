@@ -134,6 +134,7 @@ pub fn set_runtime_settings(
 ) -> Result<proto::MinecraftRuntimeSettings> {
     let settings = settings(request.settings.unwrap_or_default())?;
     settings.validate()?;
+    settings.ensure_checked_output()?;
     let instance = minecraft::resolve(paths, &request.game_id, &request.instances_directory)?;
     // An unchanged path may have vanished since; that must not block other
     // edits. Inspecting Java is slow, so it happens before taking the lock.

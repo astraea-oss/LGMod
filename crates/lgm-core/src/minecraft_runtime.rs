@@ -44,7 +44,59 @@ const LAUNCH_OPTIONS: [&str; 7] = [
     "--source",
 ];
 
+/// Java writes these files itself, wherever it is told to. They can hold the
+/// command line or the game's memory, and with them the account's token, which
+/// LGMod only removes from the places it knows.
+fn writes_elsewhere(argument: &str) -> bool {
+    let name = argument.split('=').next().unwrap_or(argument);
+    match name {
+        "-XX:ErrorFile"
+        | "-XX:HeapDumpPath"
+        | "-XX:+HeapDumpOnOutOfMemoryError"
+        | "-XX:+HeapDumpBeforeFullGC"
+        | "-XX:+HeapDumpAfterFullGC"
+        | "-XX:LogFile"
+        | "-XX:+LogVMOutput"
+        | "-XX:StartFlightRecording"
+        | "-XX:FlightRecorderOptions"
+        // These read more options from a file.
+        | "-XX:Flags"
+        | "-XX:VMOptionsFile" => true,
+        _ if name.starts_with("-XX:StartFlightRecording:")
+            || name.starts_with("-XX:FlightRecorderOptions:")
+            || name.starts_with("-Xloggc:") =>
+        {
+            true
+        }
+        // -Xlog:<what>:<where>:..., on the console without <where>.
+        _ if argument.starts_with("-Xlog:") => {
+            let place = argument.split(':').nth(2).unwrap_or_default();
+            !matches!(place, "" | "stdout" | "stderr")
+        }
+        _ => false,
+    }
+}
+
+/// The first argument that would make Java write reports to a place where
+/// LGMod does not remove the account's token.
+pub fn unchecked_output(arguments: &[String]) -> Option<&str> {
+    arguments
+        .iter()
+        .map(String::as_str)
+        .find(|argument| writes_elsewhere(argument))
+}
+
 impl RuntimeSettings {
+    /// Apart from [`Self::validate`], so that an instance that already has such
+    /// an argument can still be opened and changed.
+    pub fn ensure_checked_output(&self) -> Result<()> {
+        if let Some(argument) = unchecked_output(&self.jvm_arguments) {
+            bail!(
+                "Remove the JVM argument {argument}: Java would write a file that can contain your sign-in token, where LGMod does not remove it"
+            );
+        }
+        Ok(())
+    }
     pub fn validate(&self) -> Result<()> {
         if let Some(java) = &self.java_path
             && (!java.is_absolute()
@@ -160,6 +212,35 @@ mod tests {
             ..Default::default()
         }
         .validate()
+        .unwrap();
+    }
+
+    #[test]
+    fn java_may_not_write_reports_where_nobody_removes_the_token() {
+        for refused in [
+            "-XX:ErrorFile=/tmp/hs.log",
+            "-XX:HeapDumpPath=/tmp",
+            "-XX:+HeapDumpOnOutOfMemoryError",
+            "-XX:StartFlightRecording",
+            "-XX:StartFlightRecording:filename=/tmp/x.jfr",
+            "-XX:Flags=/tmp/flags",
+            "-Xloggc:/tmp/gc.log",
+            "-Xlog:all:file=/tmp/all.log",
+            "-Xlog:gc:gc.log",
+        ] {
+            let settings = arguments(&["-XX:+UseG1GC", refused]);
+            settings.validate().unwrap();
+            let error = settings.ensure_checked_output().unwrap_err().to_string();
+            assert!(error.contains(refused), "{error}");
+        }
+        arguments(&[
+            "-XX:+UseZGC",
+            "-Xlog:gc*",
+            "-Xlog:gc:stderr:time",
+            "-XX:-HeapDumpOnOutOfMemoryError",
+            "-Dmod.log=/tmp/x",
+        ])
+        .ensure_checked_output()
         .unwrap();
     }
 

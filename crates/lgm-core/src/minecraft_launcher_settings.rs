@@ -3,7 +3,7 @@
 //! which of them it leaves out.
 use crate::{
     minecraft_instance::{MinecraftInstance, Origin},
-    minecraft_runtime::{RuntimeSettings, WindowSize},
+    minecraft_runtime::{RuntimeSettings, WindowSize, unchecked_output},
     prism,
 };
 use anyhow::{Result, bail};
@@ -145,9 +145,20 @@ fn from_prism(text: &str) -> LauncherSettings {
             Ok(())
         });
     }
+    let mut refused = Vec::new();
     if on("OverrideJavaArgs") && !get("JvmArgs").is_empty() {
+        let kept = arguments(get("JvmArgs")).map(|mut arguments| {
+            while let Some(argument) = unchecked_output(&arguments).map(str::to_owned) {
+                arguments.retain(|kept| *kept != argument);
+                refused.push(argument);
+            }
+            arguments
+        });
         adopt("The Java arguments", &|runtime| {
-            runtime.jvm_arguments = arguments(get("JvmArgs"))?;
+            runtime.jvm_arguments = match &kept {
+                Ok(arguments) => arguments.clone(),
+                Err(error) => bail!("{error:#}"),
+            };
             Ok(())
         });
     }
@@ -161,6 +172,12 @@ fn from_prism(text: &str) -> LauncherSettings {
             }
             Ok(())
         });
+    }
+    if !refused.is_empty() {
+        settings.notes.push(format!(
+            "LGMod leaves out {} set in Prism: Java would write a file that can contain your sign-in token",
+            refused.join(", ")
+        ));
     }
     if on("OverrideCommands") {
         let commands: Vec<_> = [
@@ -273,6 +290,17 @@ mod tests {
             }
         );
         assert_eq!(settings.notes.len(), 2, "{:?}", settings.notes);
+    }
+
+    #[test]
+    fn java_reports_that_prism_sends_elsewhere_stay_in_the_game_folder() {
+        let settings = from_prism(
+            "[General]\nOverrideJavaArgs=true\n\
+             JvmArgs=-XX:+UseZGC -XX:ErrorFile=/tmp/a.log -Da=b\n",
+        );
+        assert_eq!(settings.runtime.jvm_arguments, ["-XX:+UseZGC", "-Da=b"]);
+        assert_eq!(settings.notes.len(), 1);
+        assert!(settings.notes[0].contains("-XX:ErrorFile=/tmp/a.log"));
     }
 
     #[test]
