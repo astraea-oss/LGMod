@@ -248,6 +248,41 @@ async fn an_installed_version_starts_without_a_connection() {
 }
 
 #[tokio::test]
+async fn saved_metadata_is_only_used_when_it_was_verified() {
+    let world = World::new();
+    world.install().await.unwrap();
+    let saved = world.cache().version(VERSION);
+    let original = fs::read_to_string(&saved).unwrap();
+    let altered = original.replace("example.Main", "example.Evil");
+    world
+        .server
+        .reply("/version.json", Reply::ok("not the same"));
+
+    // Mojang's hash is known, but the file cannot be downloaded again.
+    fs::write(&saved, &altered).unwrap();
+    let error = world.install().await.err().unwrap();
+    assert!(
+        format!("{error:#}").contains("published checksum"),
+        "{error:#}"
+    );
+
+    // Nothing answers, and the version list is gone.
+    let offline = async || {
+        let mut installer = world.installer();
+        installer.upstream.client = Client::new(&[]).unwrap();
+        let game = world.temp.path().join("game");
+        installer.install(VERSION, None, None, &game).await
+    };
+    fs::remove_file(minecraft_versions::catalog_file(&world.service.paths)).unwrap();
+    assert!(offline().await.is_err());
+    fs::write(&saved, &original).unwrap();
+    offline().await.unwrap();
+    // Saved by something that did not record what it verified.
+    fs::remove_file(remembered(&saved)).unwrap();
+    assert!(offline().await.is_err());
+}
+
+#[tokio::test]
 async fn a_file_that_does_not_match_never_reaches_the_cache() {
     let world = World::new();
     world

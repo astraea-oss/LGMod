@@ -104,6 +104,15 @@ fn valid_sha1(text: &str) -> Option<String> {
     (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| hash.to_ascii_lowercase())
 }
+/// What [`remember`] saved for this file.
+fn recorded_sha1(target: &Path) -> Option<String> {
+    let mut text = String::new();
+    plain_file(&remembered(target), 1024)
+        .ok()?
+        .read_to_string(&mut text)
+        .ok()?;
+    valid_sha1(&text)
+}
 pub fn hash_file(path: &Path) -> Result<String> {
     let mut file = plain_file(path, u64::MAX)?;
     let mut hasher = Sha1::new();
@@ -122,14 +131,7 @@ pub fn remember(target: &Path, sha1: &str) -> Result<()> {
 
 impl File {
     pub fn expected_sha1(&self) -> Option<String> {
-        self.sha1.clone().or_else(|| {
-            let mut text = String::new();
-            plain_file(&remembered(&self.target), 1024)
-                .ok()?
-                .read_to_string(&mut text)
-                .ok()?;
-            valid_sha1(&text)
-        })
+        self.sha1.clone().or_else(|| recorded_sha1(&self.target))
     }
     pub fn present(&self) -> bool {
         let Ok(metadata) = self.target.symlink_metadata() else {
@@ -434,20 +436,28 @@ impl Installer {
                 let file = File {
                     target: target.clone(),
                     urls: vec![version.url],
-                    sha1: Some(version.sha1),
+                    sha1: Some(version.sha1.clone()),
                     size: None,
                     check: Check::Contents,
                 };
-                self.files(vec![file], "Downloading version metadata").await
+                match self.files(vec![file], "Downloading version metadata").await {
+                    Ok(()) => remember(&target, &version.sha1),
+                    failed => failed,
+                }
             }
             Err(error) => Err(error),
         };
         self.handle.check()?;
-        let profile = read(&target).and_then(|bytes| Profile::parse(&bytes));
-        let profile = match (current, profile) {
-            (Ok(()), profile) => profile?,
-            (Err(_), Ok(saved)) => saved,
-            (Err(error), Err(_)) => return Err(error),
+        // It names the hashes of everything else, so without Mojang's current
+        // one it must still be exactly what was verified when it was saved.
+        let verified = recorded_sha1(&target);
+        let saved = read(&target).ok().filter(|bytes| {
+            verified.as_deref() == Some(format!("{:x}", Sha1::digest(bytes)).as_str())
+        });
+        let profile = match (current, saved) {
+            (_, Some(saved)) => Profile::parse(&saved)?,
+            (Err(error), None) => return Err(error),
+            (Ok(()), None) => bail!("The saved metadata of Minecraft {id} changed; try again"),
         };
         ensure!(
             profile.id() == id,
