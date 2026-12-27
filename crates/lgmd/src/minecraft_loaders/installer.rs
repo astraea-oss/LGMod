@@ -505,4 +505,4 @@ fn publish(
 
 #[cfg(test)]
 #[path = "installer_tests.rs"]
-mod tests;
+pub(crate) mod tests;

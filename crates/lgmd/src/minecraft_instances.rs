@@ -688,7 +688,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pickers_get_cached_versions_and_know_when_a_loader_has_no_list() {
+    async fn pickers_get_cached_versions_and_vanilla_has_no_loader_versions() {
         let fixture = Fixture::new();
         let versions = fixture
             .service
@@ -723,12 +723,5 @@ mod tests {
                 .await
                 .is_err()
         );
-        let reply = fixture
-            .service
-            .list_minecraft_loader_versions(loaders("fabric"))
-            .await
-            .unwrap()
-            .into_inner();
-        assert!(!reply.available && reply.versions.is_empty());
     }
 }

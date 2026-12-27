@@ -1,14 +1,16 @@
 //! Forge and NeoForge, whose installers share one format.
-use super::{LoaderVersion, installer};
+use super::{LoaderVersion, installer, metadata};
 use crate::minecraft_install::{Installer, Upstream};
 use anyhow::{Context, Result, bail};
 use lgm_core::{
     java_runtime::JavaRuntime,
+    minecraft_cache::Cache,
     minecraft_instance::{Loader, ModLoader},
     minecraft_profile::{Library, Profile},
+    paths::AppPaths,
 };
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 /// Where the projects publish, or a fixture standing in for them.
 #[derive(Clone)]
@@ -49,8 +51,10 @@ fn plain<'a>(version: &'a str, minecraft: &str) -> &'a str {
 }
 
 const LIST_LIMIT: u64 = 4 << 20;
+const LIST_AGE: Duration = Duration::from_secs(30 * 60);
 
 pub async fn versions(
+    paths: &AppPaths,
     upstream: &Upstream,
     loader: Loader,
     minecraft: &str,
@@ -71,18 +75,25 @@ pub async fn versions(
             }
         ),
     };
-    let unusable = || format!("Cannot read {}'s version list", loader.label());
-    let bytes = upstream
-        .client
-        .bytes(&url, LIST_LIMIT)
-        .await
-        .with_context(unusable)?;
-    if loader == Loader::Forge {
-        forge_versions(&bytes, minecraft)
+    let cache = Cache::open(&paths.data_dir)?;
+    let folder = if loader == Loader::Forge {
+        "forge"
     } else {
-        neoforge_versions(&bytes, minecraft)
-    }
-    .with_context(unusable)
+        "neoforge"
+    };
+    let file = metadata::file(&cache, folder, minecraft, "versions")?;
+    let parse = |bytes: &[u8]| Ok(serde_json::from_slice(bytes)?);
+    metadata::cached(&cache, &file, LIST_LIMIT, LIST_AGE, parse, async {
+        let bytes = upstream.client.bytes(&url, LIST_LIMIT).await?;
+        let versions = if loader == Loader::Forge {
+            forge_versions(&bytes, minecraft)
+        } else {
+            neoforge_versions(&bytes, minecraft)
+        }?;
+        Ok(serde_json::to_vec(&versions)?)
+    })
+    .await
+    .with_context(|| format!("Cannot read {}'s version list", loader.label()))
 }
 
 /// By Minecraft version, oldest first.
@@ -219,14 +230,21 @@ pub async fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{download::tests::Reply, minecraft_install::tests::World, minecraft_loaders};
+    use crate::{download::tests::Reply, minecraft_install::tests::World, minecraft_instances};
+    use lgm_proto::daemon::ListMinecraftLoaderVersionsRequest;
 
     async fn listed(world: &World, loader: Loader, minecraft: &str) -> Vec<String> {
+        let request = ListMinecraftLoaderVersionsRequest {
+            loader: loader.label().into(),
+            minecraft_version: minecraft.into(),
+        };
         let paths = &world.service.paths;
-        minecraft_loaders::versions(paths, &world.upstream(), loader, minecraft)
+        let reply = minecraft_instances::list_loader_versions(paths, &world.upstream(), request)
             .await
-            .unwrap()
-            .expect("a live list")
+            .unwrap();
+        assert!(reply.available);
+        reply
+            .versions
             .into_iter()
             .map(|v| v.version + if v.stable { "" } else { " beta" })
             .collect()
