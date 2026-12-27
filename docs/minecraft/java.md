@@ -1,8 +1,9 @@
 # Java runtimes
 
 LGMod finds the Java installed on the system and can download Temurin runtimes
-of its own. Direct launch does not exist yet, so nothing runs on them today;
-Prism still selects Java for the instances it launches.
+of its own. Instances LGMod [launches itself](direct-launch.md) run on them, and
+a missing runtime is downloaded as part of the launch. Prism selects Java for
+the instances it launches.
 
 ## Which version
 

@@ -176,10 +176,10 @@ were removed afterwards.
   session plans load unchanged. Each origin states whether LGMod can edit
   metadata, launch directly, launch through Prism, or adopt the instance.
 - CurseForge instances have a full workspace: mods can be inspected, imported,
-  toggled and saved in configurations. They cannot be prepared or launched yet,
-  because only the Prism backend exists. `minecraftinstance.json` is never written.
-- `minecraft:<id>` identities are reserved for native instances. Storage for them
-  and direct launch are not implemented yet.
+  toggled and saved in configurations. They cannot be prepared or launched,
+  because no backend handles them. `minecraftinstance.json` is never written.
+- `minecraft:<id>` identities belong to [native instances](native-instances.md),
+  which LGMod [starts itself](direct-launch.md).
 - Schema 20 widens `minecraft_workspaces` to all three namespaces and copies
   existing records unchanged. API 21 adds `ListMinecraftInstances`;
   `ListPrismInstances` still returns Prism instances only.

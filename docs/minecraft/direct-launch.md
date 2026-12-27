@@ -1,0 +1,90 @@
+# Direct launch
+
+LGMod starts its own (native) Minecraft Instances without another launcher. It
+downloads the game from Mojang, mounts the loadout and runs `java`. Vanilla
+instances work today; instances with a loader are refused with a message until
+that loader is supported. Prism instances still start through Prism.
+
+A launch needs a signed-in [Minecraft Account](accounts.md) whose ownership was
+verified. If Microsoft cannot be reached, LGMod asks whether to play offline. It
+never decides that by itself.
+
+```bash
+lgm minecraft minecraft:<id> prepare
+lgm minecraft minecraft:<id> launch               # the active account
+lgm minecraft minecraft:<id> launch --account <account-id> --offline
+```
+
+Mojang publishes the Linux files for x86_64 only. On other computers a launch
+stops with that reason before it downloads anything.
+
+## What a launch does
+
+1. Checks the account.
+2. Downloads what is missing, as a cancellable Operation: version metadata, the
+   [Java Runtime](java.md), the client, libraries and assets.
+3. Freezes the loadout, reserves the files and starts the session worker
+   (`lgmfs`), which mounts the loadout, starts Java and waits for it.
+
+The worker is a process of its own. The game and its session continue when the
+daemon stops or restarts. When the game ends, the worker unmounts, releases the
+reservations and records the exit code, or the signal that ended the game.
+
+If only the worker dies, the game keeps running, but its mods can no longer be
+read. The session then needs recovery, which waits until the game is closed. The
+exit code is not known in that case, and the log ends where the worker died.
+
+## Shared files
+
+`$XDG_DATA_HOME/lgmod/minecraft/` holds one copy of every file for all instances:
+
+- `libraries/`: Maven layout. The client is
+  `libraries/com/mojang/minecraft/<version>/<version>.jar`.
+- `assets/`: `indexes/`, `objects/` and `log_configs/`. Versions up to 1.7.2
+  also get the named copies they expect.
+- `meta/`: version metadata.
+- `runtimes/`: Java.
+
+Each file is checked against its published SHA-1 (and size) before a rename puts
+it there. Metadata without a SHA-1 is covered by Maven's `.sha1` file or, when
+there is none, by an HTTPS download from an official host whose own hash is then
+remembered. Later launches compare the size only; delete a damaged file to have
+it downloaded again.
+
+## Java arguments
+
+Mojang's suggested JVM options apply unless the instance has its own JVM
+arguments. Then come memory, logging, the version's and the loader's arguments,
+and last the instance's own, which therefore win.
+
+## The access token
+
+The game needs the account's access token as an argument. It is never written to
+disk, to the session plan, to an environment variable or to a log:
+
+- The daemon passes it to the worker through a pipe.
+- Java 9 and later read all arguments from an anonymous file in memory.
+- **Java 8 (Minecraft up to 1.16.5) cannot do that.** The token is then part of
+  the command line, as with other launchers. Other users of the computer can
+  read it there while the game runs, unless `/proc` is mounted with `hidepid`.
+- The worker replaces the token in everything the game prints, and in the log
+  files and crash reports the game itself writes.
+
+If the worker died first, a later crash report is not rewritten on disk. LGMod
+still removes credentials it recognises when it shows the report.
+
+## Game log and crash reports
+
+The **Output** tab follows the game log, shows how the game ended and lists its
+crash reports (`crash-reports/` and the JVM's `hs_err_pid*.log`). The log is in
+the session's folder, in at most two parts of 8 MiB each, so a very long log
+loses its beginning. Games started by another launcher have no log here.
+
+## Checking with the real game
+
+`live_demo` in `crates/lgmd/src/minecraft_launch_tests.rs` starts Mojang's demo,
+which needs no account. It is compiled into tests only and must be asked for.
+Run it on a private X display (such as Xvfb), never on the desktop.
+
+Checked this way with software rendering: 1.12.2 (Java 8) and 1.21.1 (Java 21)
+reached their menus, 26.3 (Java 25) its loading screen.

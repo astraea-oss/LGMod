@@ -27,7 +27,7 @@ every origin. Unset means automatic. Native instances keep them in
 document, and their launcher files are never written.
 
 Launches through Prism use Prism's settings. LGMod's settings take effect with
-direct launches.
+[direct launches](direct-launch.md).
 
 `-Xms`/`-Xmx`, class path, `-jar`, module and `@file` arguments are refused,
 because memory has its own settings and the launch supplies the rest.

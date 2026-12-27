@@ -74,7 +74,8 @@ and their real-game evidence boundary. The remaining milestones are tracked in
 The current M1 smoke test and supported archive layouts are documented in
 [`docs/m1/README.md`](docs/m1/README.md).
 
-Active next-game work is [Minecraft through native Prism](docs/minecraft/README.md).
+Active next-game work is [Minecraft](docs/minecraft/README.md), through native
+Prism or [started by LGMod itself](docs/minecraft/direct-launch.md).
 `target/debug/lgm prism-instances` performs read-only instance discovery. The
 Minecraft branch adds a real desktop instance hub plus namespaced registry
 ownership, four-loader jar/dependency inventory, local mod/pack imports, saved
