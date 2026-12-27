@@ -43,7 +43,7 @@ exit code is not known in that case, and the log ends where the worker died.
 - `libraries/`: Maven layout. The client is
   `libraries/com/mojang/minecraft/<version>/<version>.jar`.
 - `assets/`: `indexes/`, `objects/` and `log_configs/`. Versions up to 1.7.2
-  also get the named copies they expect.
+  also get the named copies they expect, those before 1.6 in the game folder.
 - `meta/`: version metadata, and what mod loaders publish.
 - `runtimes/`: Java.
 
@@ -53,30 +53,53 @@ there is none, by an HTTPS download from an official host whose own hash is then
 remembered. Later launches check the SHA-1 again and replace a damaged file. For
 assets, thousands of sounds and pictures, they compare the size only.
 
+Without a connection, saved version metadata is used only when it is still exactly
+what was verified when it was downloaded.
+
 ## Java arguments
 
 Mojang's suggested JVM options apply unless the instance has its own JVM
 arguments. Then come memory, logging, the version's and the loader's arguments,
 and last the instance's own, which therefore win.
 
+Arguments that make Java write reports elsewhere are refused, and left out with a
+note when they come from Prism: `-XX:ErrorFile`, heap dumps, flight recordings,
+`-Xloggc` and `-Xlog` with a file, and options that read more options from a file.
+Such files can contain the account's token.
+
 ## The access token
 
-The game needs the account's access token as an argument. It is never written to
-disk, to the session plan, to an environment variable or to a log:
+The game needs the account's access token as an argument. LGMod itself never
+writes it to disk: not to the session plan, the database, an environment variable
+or its own log of the game.
 
 - The daemon passes it to the worker through a pipe.
 - Java 9 and later read all arguments from an anonymous file in memory.
 - **Java 8 (Minecraft up to 1.16.5) cannot do that.** The token is then part of
   the command line, as with other launchers. Other users of the computer can
   read it there while the game runs, unless `/proc` is mounted with `hidepid`.
-- The worker replaces the token in everything the game prints, and in the log
-  files and crash reports the game itself writes.
+- The worker replaces the token in everything the game prints, before saving it.
 
-If the worker died first, the token died with it. Recovering the session then
-checks the logs and crash reports written since it began, and removes
-credentials by where they stand, such as after `--accessToken`. Until the session
-is recovered, a crash report of Java can hold the token on disk. LGMod also
-removes credentials it recognises whenever it shows a report.
+**The game and Java can write it to disk themselves**, in the instance's `logs/`,
+`crash-reports/` and `hs_err_pid*.log`. Minecraft 26.3 does when Realms refuses
+the token. LGMod limits that in two ways:
+
+1. Mojang's log configuration is replaced by the same one with a filter that
+   leaves out credentials it recognises by their form or place. Loaders with a
+   configuration of their own, and one LGMod does not know, are not filtered.
+2. When the game has ended, the worker removes the token from every log and report
+   written since the session began, also from logs packed as `.log.gz`. Until then,
+   what got past the filter is on disk. A file that is open is never rewritten.
+
+What could not be checked is named in the session's result: files behind a link,
+damaged ones, those over 4 GB of text, and those a program still has open. Core
+dumps and files that mods write elsewhere are not checked.
+
+If the worker died first, the token died with it. Once the game has ended too, the
+daemon checks the same files, at its start and every 20 seconds, and removes
+credentials by where they stand, such as after `--accessToken`. Only unmounting
+waits for the user to recover the session. LGMod also removes credentials it
+recognises whenever it shows a report.
 
 ## Game log and crash reports
 
@@ -99,6 +122,12 @@ With loaders, these reached a menu or the welcome screen: Fabric 0.20.1 and Quil
 0.20.1 without mods on 26.3; Forge on 1.13.2 (Java 8), 1.21.1, and 1.20.1 with
 Just Enough Items; NeoForge on 1.21.1 with Jade. Forge on 1.16.5 (Java 8) and
 NeoForge on 26.3 were stopped at their loading screens.
+
+`LGMOD_LIVE_EXTERNAL=prism` or `=curseforge` plays a fixture of that launcher's
+instances in place. Checked with Prism (Fabric on 1.21.1,
+Fabric API in the instance and Placeholder API added by LGMod) and CurseForge
+(26.3 without a loader): both reached the welcome screen, and the launcher's
+metadata and the instance's own mods stayed unchanged.
 
 `LGMOD_LIVE_MODPACK=<file>` imports a modpack first and starts the instance made
 from it. Fabulously Optimized 6.5.0 (`.mrpack`, Fabric on 1.21.1) reached the demo

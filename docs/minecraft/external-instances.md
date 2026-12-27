@@ -12,16 +12,30 @@ never written. LGMod reads from them:
 - the Minecraft and loader version,
 - Java, memory, JVM arguments and window size, where the user set none in LGMod.
 
-**Settings → Launcher** offers Prism for Prism's own instances. By default LGMod
-starts them itself, and uses Prism only where it cannot: for an instance with
-components that LGMod does not know, for example.
+**Settings → Launcher** chooses who starts Prism's own instances. Automatic means:
+
+- Prism, while no account with verified ownership is signed in to LGMod and
+  `prismlauncher` is installed. Prism then uses its own account, and loadouts
+  prepared for it keep working.
+- Prism, where LGMod cannot start the instance itself: when a component was
+  customized in Prism, for example.
+- LGMod otherwise.
+
+An explicit choice always wins. The workspace says above Play who will start the
+game and why. A loadout is prepared for one launcher, so prepare it again after
+the launcher changed, also when signing in to LGMod changed it.
 
 The Overview lists what differs from the instance's launcher. In particular,
 LGMod never runs Prism's custom commands.
 
 A loadout needs the folders `mods/`, `resourcepacks/` and `shaderpacks/` to mount
 over. If one is missing, the session creates it empty and removes it afterwards,
-unless something else is in it by then.
+unless something else is in it by then. Versions before 1.6 read their sounds from
+the game folder's `resources/`; the session adds missing ones and never replaces
+or follows anything that is there.
+
+An instance cannot be changed, adopted or deleted while it is being started, and
+not started while one of those is running.
 
 ```bash
 lgm minecraft prism:<folder> set_launcher --name prism   # or direct, or ""

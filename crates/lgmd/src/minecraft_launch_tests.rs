@@ -773,6 +773,74 @@ async fn imported(service: &DaemonService, path: String) -> MinecraftInstance {
     crate::minecraft::resolve(&service.paths, &done.result_id.unwrap(), "").unwrap()
 }
 
+/// An instance as the other launcher keeps it: one mod folder with the player's
+/// own jars, and no folders for packs.
+fn external(
+    root: &Path,
+    launcher: &str,
+    version: &str,
+    loader: Option<&ModLoader>,
+) -> MinecraftInstance {
+    let instances = root.join("Other/instances");
+    let directory = instances.join("demo");
+    let game = match launcher {
+        "prism" => {
+            let mut components = vec![json!({"uid": "net.minecraft", "version": version})];
+            if let Some(loader) = loader {
+                assert_eq!(loader.kind, Loader::Fabric);
+                components
+                    .push(json!({"uid": "net.fabricmc.fabric-loader", "version": loader.version}));
+            }
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("instance.cfg"), "[General]\nname=Demo\n").unwrap();
+            fs::write(
+                directory.join("mmc-pack.json"),
+                json!({"formatVersion": 1, "components": components}).to_string(),
+            )
+            .unwrap();
+            directory.join(".minecraft")
+        }
+        "curseforge" => {
+            let mut metadata = json!({"gameTypeID": 432, "name": "Demo", "gameVersion": version});
+            if let Some(loader) = loader {
+                assert_eq!(loader.kind, Loader::Fabric);
+                metadata["baseModLoader"] = json!({
+                    "name": format!("fabric-{}-{version}", loader.version),
+                    "minecraftVersion": version,
+                });
+            }
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(
+                directory.join("minecraftinstance.json"),
+                metadata.to_string(),
+            )
+            .unwrap();
+            directory
+        }
+        other => panic!("unknown launcher {other}"),
+    };
+    fs::create_dir_all(game.join("mods")).unwrap();
+    let own = std::env::var_os("LGMOD_LIVE_OWN_MODS").unwrap_or_default();
+    for jar in std::env::split_paths(&own).filter(|jar| !jar.as_os_str().is_empty()) {
+        fs::copy(&jar, game.join("mods").join(jar.file_name().unwrap())).unwrap();
+    }
+    let instance = lgm_core::minecraft_instance::discover_external(&instances)
+        .unwrap()
+        .instances
+        .remove(0);
+    assert_eq!(instance.loader.as_ref(), loader);
+    instance
+}
+/// Every file with its contents, to see that a launch left it alone.
+fn contents(directory: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_file())
+        .map(|path| (path.clone(), fs::read(path).unwrap()))
+        .collect()
+}
+
 /// The real game, for a person to watch on a private display: Mojang's demo
 /// mode, which needs no account. Only this test can start it. It uses the
 /// official servers and the ordinary install, projection and launch.
@@ -787,6 +855,8 @@ async fn imported(service: &DaemonService, path: String) -> MinecraftInstance {
 /// jars of that many mods, separated by colons.
 /// `LGMOD_LIVE_MODPACK=/some/pack.mrpack` imports that modpack instead of
 /// creating an instance of `LGMOD_LIVE_DEMO`.
+/// `LGMOD_LIVE_EXTERNAL=prism` or `=curseforge` plays an instance of that
+/// launcher in place: a fixture in a temporary folder, never a real one.
 /// Old Forge (until 1.12.2) refuses demo mode and ends with "DEMO MODE DETECTED",
 /// which is as far as it can be checked here.
 ///
@@ -797,7 +867,7 @@ async fn live_demo() {
     use lgm_core::{credentials::Secret, minecraft_profile::Profile};
     let root = PathBuf::from(std::env::var("LGMOD_LIVE_DATA").unwrap());
     assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
-    let (_temp, mut paths, database, _) = crate::minecraft_workspace::tests::setup();
+    let (temp, mut paths, database, _) = crate::minecraft_workspace::tests::setup();
     // Kept between runs, so that a second one shows what a later launch costs.
     lgm_core::paths::secure_directory(&root).unwrap();
     paths.data_dir = root;
@@ -812,16 +882,22 @@ async fn live_demo() {
                     version: version.into(),
                 }
             });
-            minecraft_native::create(
-                &minecraft_native::instances_directory(&service.paths.data_dir),
-                &NewInstance {
-                    name: "Demo".into(),
-                    minecraft_version: std::env::var("LGMOD_LIVE_DEMO").unwrap(),
-                    loader,
-                },
-                |_| Ok(true),
-            )
-            .unwrap()
+            let minecraft_version = std::env::var("LGMOD_LIVE_DEMO").unwrap();
+            match std::env::var("LGMOD_LIVE_EXTERNAL") {
+                Ok(launcher) => {
+                    external(temp.path(), &launcher, &minecraft_version, loader.as_ref())
+                }
+                Err(_) => minecraft_native::create(
+                    &minecraft_native::instances_directory(&service.paths.data_dir),
+                    &NewInstance {
+                        name: "Demo".into(),
+                        minecraft_version,
+                        loader,
+                    },
+                    |_| Ok(true),
+                )
+                .unwrap(),
+            }
         }
     };
     let (version, loader) = (instance.minecraft_version.clone(), instance.loader.clone());
@@ -830,6 +906,12 @@ async fn live_demo() {
         let snapshot = import_jar(&service, &instance, &jar);
         println!("{}: {:#}", jar.display(), snapshot["inventory"]["issues"]);
     }
+    let in_place = instance.origin() != lgm_core::minecraft_instance::Origin::Native;
+    let folders = [
+        instance.instance_directory.clone(),
+        instance.game_directory.as_ref().unwrap().join("mods"),
+    ];
+    let before = folders.each_ref().map(|folder| contents(folder));
     prepare_reviewed(&service, &instance);
     let handle = operations::Handle::fixture(service.database.clone(), instance.game_id.as_str());
     let mut installer = Installer::new(
@@ -859,12 +941,14 @@ async fn live_demo() {
         .game_arguments;
     let demo = arguments.iter().position(|a| a == "--demo").unwrap();
     assert!(arguments[demo + 1].starts_with("--"));
-    let token = "not-a-real-token-only-for-the-demo";
+    // Formed like a real one, to see whether the log configuration knows it.
+    let token = "eyJub3QiOiJyZWFsIn0.eyJvbmx5IjoiZm9yIHRoZSBkZW1vIn0.bm90LWEtcmVhbC10b2tlbg";
     let id = minecraft_workspace::launch_direct(
         &service.paths,
         &service.database,
         &StartMinecraftLaunchRequest {
             game_id: instance.game_id.to_string(),
+            instances_directory: instances_directory(&instance),
             ..Default::default()
         },
         &installed,
@@ -894,6 +978,16 @@ async fn live_demo() {
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+    // Before the session cleans it: what the game itself wrote.
+    let latest = || {
+        let bytes = fs::read(game.join("logs/latest.log")).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    println!(
+        "while playing: token in latest.log {}, filtered {}",
+        latest().contains(token),
+        latest().matches("[redacted]").count()
+    );
     if std::env::var_os("LGMOD_LIVE_CRASH").is_some() {
         let worker = running["worker"]["pid"].as_i64().unwrap() as i32;
         unsafe { libc::kill(worker, libc::SIGKILL) };
@@ -923,6 +1017,19 @@ async fn live_demo() {
     let text = read_log(&directory, Some(0), 1 << 20).unwrap().text;
     println!("{text}");
     assert!(!text.contains(token));
-    let latest = fs::read(game.join("logs/latest.log")).unwrap_or_default();
-    assert!(!String::from_utf8_lossy(&latest).contains(token));
+    assert!(!latest().contains(token));
+    if in_place {
+        let after = folders.each_ref().map(|folder| contents(folder));
+        for (path, bytes) in before.iter().flatten() {
+            assert!(
+                after.iter().any(|folder| folder.get(path) == Some(bytes)),
+                "{path:?}"
+            );
+        }
+        assert_eq!(before[1].len(), after[1].len());
+        for folder in ["resourcepacks", "shaderpacks"] {
+            println!("{folder} left: {}", game.join(folder).exists());
+        }
+        println!("played in place in {}", game.display());
+    }
 }

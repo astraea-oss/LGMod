@@ -58,8 +58,17 @@ lgm minecraft minecraft:<id> skip_download --mod-id 123-456
 **Settings → CurseForge API key**, or `lgm curseforge-key set < key.txt`. Keys come
 from [CurseForge for Studios](https://console.curseforge.com/). The key is stored
 in the desktop keyring or, if the user agrees, in an owner-only file.
-`LGMOD_CURSEFORGE_API_KEY` takes precedence over both. It is sent to
-`api.curseforge.com` only, never shown again, and removed from logs.
+It is sent to `api.curseforge.com` only, never shown again, and removed from logs.
+
+The environment variable `LGMOD_CURSEFORGE_API_KEY` of the daemon takes precedence
+over a stored key. It is meant for development and for systems without a keyring:
+like every environment variable, other programs of the same user can read it.
+
+### Memory
+
+A CurseForge modpack can recommend an amount of memory (`recommendedRam`). LGMod
+sets it as the new instance's maximum memory, if the computer has more than that.
+It can be changed in the instance's settings like any other value.
 
 ## Checking with a real modpack
 

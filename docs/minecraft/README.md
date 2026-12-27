@@ -1,4 +1,4 @@
-# LGM Minecraft — native Prism integration
+# LGM Minecraft
 
 Minecraft is the active next integration, within LGMod (not a second launcher).
 The [CP77 compatibility checkpoint](../m2/frame-generation-compatibility.md) is
@@ -179,8 +179,9 @@ were removed afterwards.
   session plans load unchanged. Each origin states whether LGMod can edit
   metadata, launch directly, launch through Prism, or adopt the instance.
 - CurseForge instances have a full workspace: mods can be inspected, imported,
-  toggled and saved in configurations. They cannot be prepared or launched,
-  because no backend handles them. `minecraftinstance.json` is never written.
+  toggled, saved in configurations, prepared and [played in
+  place](external-instances.md). LGMod starts them itself; Prism cannot.
+  `minecraftinstance.json` is never written.
 - `minecraft:<id>` identities belong to [native instances](native-instances.md),
   which LGMod [starts itself](direct-launch.md).
 - Schema 20 widens `minecraft_workspaces` to all three namespaces and copies
@@ -212,6 +213,7 @@ were removed afterwards.
   override. Optional dependencies and declared incompatibilities are distinguished.
   Native instances compare a mod's Java requirement with the Java LGMod will
   choose. On Quilt, a required Fabric Loader is a warning, not a missing mod.
+  What LGMod deliberately accepts is listed [below](#looser-metadata-checks).
   Complex Quilt dependency alternatives need review, not an invented success.
 - **Refresh Minecraft versions** retrieves Mojang's public version manifest only,
   without sending instance data. Snapshot ordering uses that cached manifest;
@@ -244,10 +246,28 @@ were removed afterwards.
   a live or uncertain session. These are named mod selections, not full isolated
   settings profiles.
 
+### Looser metadata checks
+
+Real modpacks were blocked by errors that the loaders themselves do not raise. So
+for every Minecraft instance, also those of Prism:
+
+- `fabric.mod.json` may contain raw line breaks and other control characters in
+  its texts, as Fabric Loader allows.
+- A version bound such as `<0.6.0-` is understood: it excludes the pre-releases of
+  0.6.0 too.
+- A `breaks` entry that cannot be decided, because a version is not comparable, is
+  a warning to review. One that certainly applies still blocks preparation.
+- On Forge and NeoForge, a jar without a mod descriptor is accepted when it says
+  that it is a library, or provides a service of the loader.
+- On Quilt, a required `fabricloader` that is not installed is a warning. Quilt
+  provides it, but in a version LGMod only learns when the game runs.
+
+Warnings still need the player's explicit approval when preparing.
+
 ## Prism projection and Play (implemented)
 
-This describes instances that are set to start through Prism. By default LGMod
-[starts them itself](external-instances.md).
+This describes Prism's instances while Prism starts them: by the user's choice,
+or automatically while [no account is signed in](external-instances.md).
 
 - One independent `lgmfs --minecraft-session` process owns a session's mounts
   and lifetime monitor. It reserves the full instance before mounting the existing
