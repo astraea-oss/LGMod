@@ -8,7 +8,10 @@ use std::{
     path::PathBuf,
 };
 
-const MOJANG_LIBRARIES: &str = "https://libraries.minecraft.net/";
+#[path = "minecraft_profile_legacy_forge.rs"]
+pub mod legacy_forge;
+
+pub const MOJANG_LIBRARIES: &str = "https://libraries.minecraft.net/";
 /// Far above the largest official file, to stop absurd metadata early.
 const FILE_LIMIT: u64 = 1 << 30;
 
@@ -105,6 +108,9 @@ struct LibraryEntry {
     downloads: Option<LibraryDownloads>,
     /// A Maven repository, used by loaders instead of `downloads`.
     url: Option<String>,
+    /// More repositories, for when that one does not have the file.
+    #[serde(skip)]
+    mirrors: Vec<String>,
     sha1: Option<String>,
     size: Option<u64>,
     /// Which classifier holds shared libraries to unpack, by system name.
@@ -590,11 +596,10 @@ impl LibraryEntry {
             let repository = self.url.as_deref().unwrap_or(MOJANG_LIBRARIES);
             return Ok(Library {
                 path: coordinate.path().into(),
-                urls: vec![format!(
-                    "{}/{}",
-                    repository.trim_end_matches('/'),
-                    coordinate.path()
-                )],
+                urls: std::iter::once(repository)
+                    .chain(self.mirrors.iter().map(String::as_str))
+                    .map(|base| format!("{}/{}", base.trim_end_matches('/'), coordinate.path()))
+                    .collect(),
                 sha1: self.sha1.clone(),
                 size: self.size,
             });

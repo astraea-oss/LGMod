@@ -322,8 +322,11 @@ fn java_8_gets_plain_arguments_because_it_has_no_argument_files() {
 fn a_crash_keeps_its_exact_exit_code_and_its_reports_without_the_token() {
     let mut fixture = Fixture::new(&format!(
         "echo 'java_command: Main --accessToken {TOKEN} end' > hs_err_pid42.log\n\
+         echo 'java_command: Main --accessToken {}' > hs_err_pid43.log\n\
          echo 'crashed with {TOKEN}' > crash-reports/crash-now-client.txt\n\
-         echo unrelated > crash-reports/notes.md\nexit 255\n"
+         echo unrelated > crash-reports/notes.md\nexit 255\n",
+        // Java 8 cuts long lines, and with them the token.
+        &TOKEN[..20]
     ));
     let old = fixture.game().join("crash-reports/crash-old-client.txt");
     fs::write(&old, "from an earlier session").unwrap();
@@ -338,7 +341,11 @@ fn a_crash_keeps_its_exact_exit_code_and_its_reports_without_the_token() {
     assert_eq!(finished.exit_code, Some(255));
     assert_eq!(
         finished.crash_reports,
-        ["crash-reports/crash-now-client.txt", "hs_err_pid42.log"]
+        [
+            "crash-reports/crash-now-client.txt",
+            "hs_err_pid42.log",
+            "hs_err_pid43.log"
+        ]
     );
     assert!(finished.detail.contains("exit code 255"));
     assert_eq!(
@@ -346,6 +353,11 @@ fn a_crash_keeps_its_exact_exit_code_and_its_reports_without_the_token() {
         "crashed with [redacted]\n"
     );
     assert!(fixture.read("hs_err_pid42.log").contains("[redacted] end"));
+    assert!(
+        fixture
+            .read("hs_err_pid43.log")
+            .ends_with("--accessToken [redacted]\n")
+    );
     fixture.assert_token_saved_nowhere(&["config/game.sh"]);
     fixture.assert_released();
 }
@@ -408,6 +420,57 @@ fn a_dead_worker_leaves_the_game_running_and_recovery_waits_for_it() {
         std::thread::sleep(Duration::from_millis(20));
     }
     lgmfs::minecraft::recover(&fixture.plan).unwrap();
+    fixture.assert_released();
+}
+
+/// Nobody knows the token any more then, so it is recognised by where it stands.
+#[test]
+#[ignore = "requires /dev/fuse, fusermount3 and cc; isolated fixture only"]
+fn recovery_removes_the_token_from_reports_written_after_the_worker_died() {
+    let mut fixture = Fixture::new(
+        r#"
+while [ ! -e config/crash ]; do sleep 0.05; done
+token=$(printf '%s' "$ARGUMENTS" | sed -n '/accessToken/{n;p}')
+echo "java_command: Main --username Steve --accessToken $token --userType msa" > hs_err_pid42.log
+echo "Session ID is token:$token:uuid" > logs/latest.log
+echo "[--accessToken, $token]" > crash-reports/crash-now-client.txt
+printf 'caf\351\naccessToken=%s\n' "$token" > logs/latin1.log
+"#,
+    );
+    fixture.direct().java_major = 8;
+    let earlier = fixture.game().join("hs_err_pid1.log");
+    fs::write(&earlier, "--accessToken belongs-to-an-earlier-session").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&earlier)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    fixture.start();
+    let game = fixture.wait("running").game.unwrap();
+    let mut worker = fixture.worker.take().unwrap();
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+    fs::write(fixture.game().join("config/crash"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while runtime::alive(&game) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(fixture.read("hs_err_pid42.log").contains(TOKEN));
+
+    lgmfs::minecraft::recover(&fixture.plan).unwrap();
+    fixture.assert_token_saved_nowhere(&[]);
+    assert_eq!(
+        fixture.read("hs_err_pid42.log"),
+        "java_command: Main --username Steve --accessToken [redacted] --userType msa\n"
+    );
+    // The rest of a file in another encoding stays as it was.
+    assert_eq!(
+        fs::read(fixture.game().join("logs/latin1.log")).unwrap(),
+        b"caf\xe9\naccessToken=[redacted]\n"
+    );
+    assert!(fixture.read("hs_err_pid1.log").contains("earlier-session"));
     fixture.assert_released();
 }
 

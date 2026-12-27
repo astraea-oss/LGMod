@@ -1,9 +1,9 @@
 //! The Java process of a direct launch: how it receives the account's token,
 //! what it prints, and how it ended.
+use crate::minecraft_reports;
 use anyhow::{Context, Result, ensure};
 use lgm_core::{
-    credentials::{REDACTED, Redactor, Secret},
-    minecraft::plain_file,
+    credentials::{Redactor, Secret},
     minecraft_instance::Origin,
     minecraft_launch::{DirectLaunch, argument_file},
     minecraft_log::{LogText, LogWriter},
@@ -11,16 +11,12 @@ use lgm_core::{
     minecraft_session::{self as runtime, Plan, Process, Session},
 };
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::File,
     io::{BufRead, BufReader, PipeReader, Read, Seek, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::{
-            fs::{OpenOptionsExt, PermissionsExt},
-            process::{CommandExt, ExitStatusExt},
-        },
+        unix::process::{CommandExt, ExitStatusExt},
     },
-    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{Receiver, RecvTimeoutError, channel},
     time::{Duration, SystemTime},
@@ -29,9 +25,6 @@ use std::{
 /// Minecraft tokens are about 2 KB.
 const TOKEN_LIMIT: u64 = 64 << 10;
 const LINE_LIMIT: u64 = 256 << 10;
-/// Files the game wrote that are checked for the token afterwards.
-const SCRUB_LIMIT: u64 = 64 << 20;
-const MAX_CRASH_REPORTS: usize = 20;
 
 /// The daemon writes the token to this process's input and closes it. It is
 /// never an argument, an environment variable or a file.
@@ -70,7 +63,6 @@ pub struct Game {
     child: Child,
     started: SystemTime,
     redactor: Redactor,
-    token: Secret,
     output: Receiver<()>,
     ended: bool,
 }
@@ -131,7 +123,6 @@ impl Game {
             child,
             started,
             redactor,
-            token: token.clone(),
             output,
             ended: false,
         })
@@ -161,99 +152,9 @@ impl Game {
             .game_directory
             .as_ref()
             .context("Game directory missing")?;
-        state.crash_reports = self.crash_reports(game);
-        for report in &state.crash_reports {
-            self.scrub(&game.join(report));
-        }
-        // Old versions write the session token to their own log.
-        for log in self.written_since(&game.join("logs"), |name| name.ends_with(".log")) {
-            self.scrub(&log);
-        }
+        state.crash_reports = minecraft_reports::crash_reports(game, self.started);
+        minecraft_reports::redact(game, self.started, &self.redactor);
         Ok(true)
-    }
-
-    fn crash_reports(&self, game: &Path) -> Vec<String> {
-        let mut found = self.written_since(&game.join("crash-reports"), |name| {
-            name.starts_with("crash-") && name.ends_with(".txt")
-        });
-        found.extend(self.written_since(game, |name| {
-            name.starts_with("hs_err_pid") && name.ends_with(".log")
-        }));
-        found
-            .iter()
-            .filter_map(|path| Some(path.strip_prefix(game).ok()?.to_str()?.to_owned()))
-            .take(MAX_CRASH_REPORTS)
-            .collect()
-    }
-
-    /// Plain files this session wrote directly in a plain folder.
-    fn written_since(&self, directory: &Path, wanted: impl Fn(&str) -> bool) -> Vec<PathBuf> {
-        // File times come from a coarser clock than the start time.
-        let since = self.started - Duration::from_secs(1);
-        if !directory.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-            return vec![];
-        }
-        let mut found = fs::read_dir(directory)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_str().is_some_and(&wanted))
-            .filter(|entry| {
-                entry.metadata().is_ok_and(|metadata| {
-                    metadata.is_file() && metadata.modified().is_ok_and(|time| time >= since)
-                })
-            })
-            .map(|entry| entry.path())
-            .collect::<Vec<_>>();
-        found.sort();
-        found
-    }
-
-    /// Removes the token from a file the game wrote. Failing to is reported,
-    /// but must not turn a finished game into a broken session.
-    fn scrub(&self, path: &Path) {
-        if let Err(error) = self.try_scrub(path) {
-            eprintln!("cannot check {} for the token: {error:#}", path.display());
-        }
-    }
-    fn try_scrub(&self, path: &Path) -> Result<()> {
-        // Placeholders for offline play are not secret and match too much.
-        if self.redactor.redact(self.token.expose()) != REDACTED {
-            return Ok(());
-        }
-        let mut file = plain_file(path, SCRUB_LIMIT)?;
-        let mode = file.metadata()?.permissions().mode();
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let secret = self.token.expose().as_bytes();
-        let mut cleaned = Vec::with_capacity(bytes.len());
-        let mut rest = bytes.as_slice();
-        while let Some(at) = rest.windows(secret.len()).position(|part| part == secret) {
-            cleaned.extend_from_slice(&rest[..at]);
-            cleaned.extend_from_slice(REDACTED.as_bytes());
-            rest = &rest[at + secret.len()..];
-        }
-        if cleaned.is_empty() {
-            return Ok(());
-        }
-        cleaned.extend_from_slice(rest);
-        let name = path.file_name().context("Invalid log name")?;
-        let temporary = path.with_file_name(format!(".{}.lgmod", name.to_string_lossy()));
-        let result = (|| -> Result<()> {
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)?;
-            output.write_all(&cleaned)?;
-            output.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
-            fs::rename(&temporary, path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
     }
 }
 

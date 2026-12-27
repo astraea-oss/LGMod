@@ -71,8 +71,11 @@ disk, to the session plan, to an environment variable or to a log:
 - The worker replaces the token in everything the game prints, and in the log
   files and crash reports the game itself writes.
 
-If the worker died first, a later crash report is not rewritten on disk. LGMod
-still removes credentials it recognises when it shows the report.
+If the worker died first, the token died with it. Recovering the session then
+checks the logs and crash reports written since it began, and removes
+credentials by where they stand, such as after `--accessToken`. Until the session
+is recovered, a crash report of Java can hold the token on disk. LGMod also
+removes credentials it recognises whenever it shows a report.
 
 ## Game log and crash reports
 
@@ -95,3 +98,8 @@ With loaders, these reached a menu or the welcome screen: Fabric 0.20.1 and Quil
 0.20.1 without mods on 26.3; Forge on 1.13.2 (Java 8), 1.21.1, and 1.20.1 with
 Just Enough Items; NeoForge on 1.21.1 with Jade. Forge on 1.16.5 (Java 8) and
 NeoForge on 26.3 were stopped at their loading screens.
+
+Forge up to 1.12.2 refuses demo mode ("DEMO MODE DETECTED") once the game's
+window is open, so its title screen cannot be checked without an account. It also
+drops `--demo` without a word when that is the last argument, and then starts the
+ordinary game: always look for "Play Demo World".

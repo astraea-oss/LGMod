@@ -6,7 +6,7 @@ use anyhow::Result;
 use lgm_core::{
     java_runtime::JavaRuntime,
     minecraft_instance::{Loader, ModLoader},
-    minecraft_profile::Profile,
+    minecraft_profile::{MOJANG_LIBRARIES, Profile},
     paths::AppPaths,
 };
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) mod fabric;
 pub(crate) mod forge;
 pub(crate) mod installer;
+pub(crate) mod legacy_forge;
 mod metadata;
 mod process;
 
@@ -26,6 +27,7 @@ pub const HOSTS: &[&str] = &[
     "files.minecraftforge.net",
     "maven.minecraftforge.net",
     "maven.neoforged.net",
+    "repo1.maven.org",
 ];
 
 /// Where each loader describes its versions, or a fixture standing in for it.
@@ -34,6 +36,8 @@ pub struct Servers {
     pub fabric: String,
     pub quilt: String,
     pub installers: forge::Repositories,
+    /// Forge's repository and the two others that its old versions need.
+    pub legacy_forge: legacy_forge::Repositories,
 }
 impl Servers {
     pub fn official() -> Self {
@@ -41,6 +45,11 @@ impl Servers {
             fabric: "https://meta.fabricmc.net/v2/versions/loader".into(),
             quilt: "https://meta.quiltmc.org/v3/versions/loader".into(),
             installers: forge::Repositories::official(),
+            legacy_forge: legacy_forge::Repositories {
+                forge: "https://maven.minecraftforge.net/".into(),
+                mojang: MOJANG_LIBRARIES.into(),
+                central: "https://repo1.maven.org/maven2/".into(),
+            },
         }
     }
     #[cfg(test)]
@@ -49,6 +58,11 @@ impl Servers {
             fabric: format!("{endpoint}/fabric"),
             quilt: format!("{endpoint}/quilt"),
             installers: forge::Repositories::loopback(endpoint),
+            legacy_forge: legacy_forge::Repositories {
+                forge: format!("{endpoint}/forge/"),
+                mojang: format!("{endpoint}/mojang/"),
+                central: format!("{endpoint}/central/"),
+            },
         }
     }
 }
@@ -87,9 +101,10 @@ pub async fn versions(
 pub fn supported(loader: Loader, minecraft_version: &str) -> bool {
     match loader {
         // Both only publish profiles for Minecraft versions they support.
-        Loader::Fabric | Loader::Quilt => true,
-        Loader::NeoForge => true,
-        Loader::Forge => forge::supported(minecraft_version),
+        Loader::Fabric | Loader::Quilt | Loader::NeoForge => true,
+        Loader::Forge => {
+            legacy_forge::covers(minecraft_version) || forge::supported(minecraft_version)
+        }
     }
 }
 
@@ -107,6 +122,9 @@ pub async fn install(
 ) -> Result<Profile> {
     match loader.kind {
         Loader::Fabric | Loader::Quilt => fabric::profile(installer, loader, minecraft).await,
+        Loader::Forge if legacy_forge::covers(minecraft.id()) => {
+            legacy_forge::install(installer, loader, minecraft, java).await
+        }
         Loader::Forge | Loader::NeoForge => {
             forge::install(installer, loader, minecraft, java).await
         }

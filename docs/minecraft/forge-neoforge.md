@@ -1,9 +1,10 @@
 # Forge and NeoForge
 
-Native instances with NeoForge, or with Forge for Minecraft 1.13 and later,
-start [directly](direct-launch.md). LGMod only contacts the projects' own servers
-and Mojang's: `maven.minecraftforge.net`, `files.minecraftforge.net` and
-`maven.neoforged.net`.
+Native instances with NeoForge, or with Forge for Minecraft 1.7.10 to 1.12.2 and
+1.13 and later, start [directly](direct-launch.md). LGMod only contacts the
+projects' own servers and Mojang's: `maven.minecraftforge.net`,
+`files.minecraftforge.net` and `maven.neoforged.net`. Old Forge can also need
+Maven Central (`repo1.maven.org`).
 
 Forge asks not to automate its download, because the ads on its download page pay
 for its development. LGMod does it anyway, and links to
@@ -54,3 +55,22 @@ step downloads it on its own, from Mojang, and its result is checked.
 The main class and all arguments come from the installer's `version.json`, which
 is merged onto Mojang's version. LGMod makes no assumption about how a loader
 starts.
+
+## Forge for 1.7.10 to 1.12.2
+
+These versions change the game while it starts, through LaunchWrapper, and need
+Java 8. LGMod selects it by itself; a Java chosen for the instance still wins,
+and newer ones do not work.
+
+LGMod only reads the installer, it runs nothing. Up to build 14.23.5.2847 the
+installer has an older format: Forge's own jar is taken out of it, and the
+libraries it names are downloaded. Their SHA-1 comes from the installer, else from
+the repository, else from the first download. A library that one server lacks, or
+has with other contents, is taken from the next: Forge's, Mojang's, Maven Central.
+Builds from 14.23.5.2851 on use the newer format described above, without steps.
+
+Forge 10.13.0.1208 and earlier for 1.7.10 stop with an error on Java 8. LGMod says
+so before it starts the game.
+
+How LGMod reads old mods is described in
+[Legacy Forge inspection](legacy-forge.md).

@@ -2,6 +2,7 @@
 use crate::{
     manifest::{EntrySource, MANIFEST_VERSION, ProjectionEntry, ProjectionManifest},
     minecraft_game::{self, Game},
+    minecraft_reports,
     mountinfo::{identity_for, verify_lgm_mount},
     projection::ProjectionFs,
     reservation::ReservationStore,
@@ -42,6 +43,7 @@ pub fn recover(plan: &Plan) -> Result<()> {
     {
         bail!("Minecraft is still running");
     }
+    minecraft_reports::redact_after_worker(plan);
     for root in plan.roots.iter().rev() {
         if identity_for(&root.root)?.is_some() {
             verify_lgm_mount(&root.root, &plan.session_id, &plan.token)?;
