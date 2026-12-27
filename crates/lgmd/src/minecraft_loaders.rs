@@ -12,7 +12,7 @@ use lgm_core::{
 
 mod forge;
 mod installer;
-mod legacy_forge;
+pub mod legacy_forge;
 mod process;
 
 /// The official servers loaders publish on, in addition to Mojang's.

@@ -50,13 +50,35 @@ fn act(service: &DaemonService, instance: &MinecraftInstance, action: &str) -> R
         &service.paths,
         &service.database,
         MinecraftWorkspaceRequest {
-            game_id: instance.game_id.to_string(),
-            action: action.into(),
             override_warnings: action == "recover",
-            ..Default::default()
+            ..request(instance, action)
         },
     )?;
     Ok(serde_json::from_str(&reply)?)
+}
+fn request(instance: &MinecraftInstance, action: &str) -> MinecraftWorkspaceRequest {
+    MinecraftWorkspaceRequest {
+        game_id: instance.game_id.to_string(),
+        action: action.into(),
+        ..Default::default()
+    }
+}
+fn import(service: &DaemonService, instance: &MinecraftInstance, jar: &Path) -> Value {
+    let request = MinecraftWorkspaceRequest {
+        path: jar.display().to_string(),
+        payload_kind: "mods".into(),
+        ..request(instance, "import")
+    };
+    let reply = execute(&service.paths, &service.database, request).unwrap();
+    serde_json::from_str(&reply).unwrap()
+}
+/// As after reading the warnings, which mods without version ranges cause.
+fn prepare_reviewed(service: &DaemonService, instance: &MinecraftInstance) {
+    let request = MinecraftWorkspaceRequest {
+        override_warnings: true,
+        ..request(instance, "prepare")
+    };
+    execute(&service.paths, &service.database, request).unwrap();
 }
 #[allow(clippy::result_large_err)]
 async fn play(
@@ -266,6 +288,60 @@ exit 3
     assert_eq!(snapshot["prepared"], true);
 }
 
+/// The same with old Forge, whose mods LGMod inspects and projects.
+#[tokio::test]
+#[ignore = "requires /dev/fuse, fusermount3, cc and a built lgmfs; isolated fixture only"]
+async fn a_native_instance_plays_without_prism_on_old_forge_with_an_imported_mod() {
+    use crate::minecraft_loaders::legacy_forge::tests as forge;
+    let world = World::new();
+    let full = format!("{}-{}", forge::MINECRAFT, forge::VERSION);
+    forge::publish(&world, &full, &forge::description());
+    let instance = minecraft_native::create(
+        &minecraft_native::instances_directory(&world.service.paths.data_dir),
+        &NewInstance {
+            name: "Old Forge".into(),
+            minecraft_version: forge::MINECRAFT.into(),
+            loader: Some(forge::loader(forge::VERSION)),
+        },
+        |_| Ok(true),
+    )
+    .unwrap();
+    let game = instance.game_directory.clone().unwrap();
+    fs::create_dir_all(game.join("config")).unwrap();
+    fs::write(
+        game.join("config/game.sh"),
+        "cat \"$ARGUMENT_FILE\" > config/arguments\nls mods > config/mods\nsleep 1\n",
+    )
+    .unwrap();
+    let mod_jar = world.temp.path().join("legacy.jar");
+    let description = br#"[{"modid":"legacy","name":"Legacy","version":"1.0"}]"#;
+    fs::write(&mod_jar, forge::archive(&[("mcmod.info", description)])).unwrap();
+    let snapshot = import(&world.service, &instance, &mod_jar);
+    assert_eq!(
+        snapshot["inventory"]["jars"][0]["mods"][0]["name"],
+        "Legacy"
+    );
+    sign_in(&world, true);
+    prepare_reviewed(&world.service, &instance);
+    let operation = play(&world, &instance, true).await.unwrap();
+    let operation = finished(&world.service, &operation.id).await;
+    assert_eq!(operation.state, "succeeded", "{operation:?}");
+    session(&world.service, &instance, "finished").await;
+    let mods = fs::read_to_string(game.join("config/mods")).unwrap();
+    assert_eq!(mods, "legacy.jar\n");
+    assert_eq!(fs::read_dir(game.join("mods")).unwrap().count(), 0);
+    let arguments = fs::read_to_string(game.join("config/arguments")).unwrap();
+    for expected in [
+        "\"net.minecraft.launchwrapper.Launch\"\n\"--username\"\n\"Steve\"\n",
+        "\"--tweakClass\"\n\"example.FMLTweaker\"\n",
+        "/forge-1.12.2-14.23.5.2847.jar:",
+        "/1.12.2.jar\"\n",
+    ] {
+        assert!(arguments.contains(expected), "{expected}: {arguments}");
+    }
+    assert_eq!(arguments.matches("--username").count(), 1);
+}
+
 /// The real game, for a person to watch on a private display: Mojang's demo
 /// mode, which needs no account. Only this test can start it. It uses the
 /// official servers and the ordinary install, projection and launch.
@@ -274,10 +350,17 @@ exit 3
 /// env -u WAYLAND_DISPLAY DISPLAY=:97 LGMOD_LIVE_DEMO=1.21.1 \
 ///   LGMOD_LIVE_DATA=/some/folder cargo test -p lgmd live_demo -- --ignored --nocapture
 /// ```
+///
+/// `LGMOD_LIVE_FORGE` adds that Forge version and `LGMOD_LIVE_MOD` imports a
+/// jar. `LGMOD_LIVE_CRASH=1` ends with a crash of Java after its worker died.
 #[tokio::test]
 #[ignore = "downloads and starts the real game; needs LGMOD_LIVE_DEMO and a private display"]
 async fn live_demo() {
-    use lgm_core::{credentials::Secret, minecraft_profile::Profile};
+    use lgm_core::{
+        credentials::Secret,
+        minecraft_instance::{Loader, ModLoader},
+        minecraft_profile::Profile,
+    };
     let version = std::env::var("LGMOD_LIVE_DEMO").unwrap();
     let root = PathBuf::from(std::env::var("LGMOD_LIVE_DATA").unwrap());
     assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
@@ -286,17 +369,27 @@ async fn live_demo() {
     lgm_core::paths::secure_directory(&root).unwrap();
     paths.data_dir = root;
     let service = DaemonService::fixture(paths, database);
+    let loader = std::env::var("LGMOD_LIVE_FORGE")
+        .ok()
+        .map(|version| ModLoader {
+            kind: Loader::Forge,
+            version,
+        });
     let instance = minecraft_native::create(
         &minecraft_native::instances_directory(&service.paths.data_dir),
         &NewInstance {
             name: "Demo".into(),
             minecraft_version: version.clone(),
-            loader: None,
+            loader: loader.clone(),
         },
         |_| Ok(true),
     )
     .unwrap();
-    act(&service, &instance, "prepare").unwrap();
+    if let Some(jar) = std::env::var_os("LGMOD_LIVE_MOD") {
+        let snapshot = import(&service, &instance, Path::new(&jar));
+        println!("mods {:#}", snapshot["inventory"]["jars"][0]["mods"]);
+    }
+    prepare_reviewed(&service, &instance);
     let handle = operations::Handle::fixture(service.database.clone(), instance.game_id.as_str());
     let mut installer = Installer::new(
         service.paths.clone(),
@@ -308,7 +401,7 @@ async fn live_demo() {
     let began = std::time::Instant::now();
     let game = instance.game_directory.clone().unwrap();
     let mut installed = installer
-        .install(&version, None, None, &game)
+        .install(&version, loader.as_ref(), None, &game)
         .await
         .unwrap();
     println!("installed after {:?}", began.elapsed());
@@ -356,6 +449,29 @@ async fn live_demo() {
             break;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    if std::env::var_os("LGMOD_LIVE_CRASH").is_some() {
+        let worker = running["worker"]["pid"].as_i64().unwrap() as i32;
+        unsafe { libc::kill(worker, libc::SIGKILL) };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        unsafe { libc::kill(pid, libc::SIGSEGV) };
+        while !runtime::java_processes(&game).unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let report = fs::read_dir(&game)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.display().to_string().contains("hs_err_pid"))
+            .unwrap();
+        let read = || String::from_utf8_lossy(&fs::read(&report).unwrap()).into_owned();
+        assert!(read().contains(token));
+        let recovered = act(&service, &instance, "recover").unwrap();
+        println!("{:#}", recovered["session"]);
+        let text = read();
+        assert!(!text.contains(token));
+        let command = text.lines().find(|line| line.starts_with("java_command:"));
+        println!("{}", command.unwrap());
+        return;
     }
     unsafe { libc::kill(pid, libc::SIGTERM) };
     let ended = session(&service, &instance, "finished").await;

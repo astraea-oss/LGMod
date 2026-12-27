@@ -10,8 +10,8 @@ use lgm_core::minecraft_instance::{Loader, ModLoader};
 use serde_json::{Value, json};
 use std::io::Write;
 
-const MINECRAFT: &str = "1.12.2";
-const VERSION: &str = "14.23.5.2847";
+pub(crate) const MINECRAFT: &str = "1.12.2";
+pub(crate) const VERSION: &str = "14.23.5.2847";
 const WRAPPER: &str = "net/minecraft/launchwrapper/1.12/launchwrapper-1.12.jar";
 const CONFIG: &str = "com/typesafe/config/1.2.1/config-1.2.1.jar";
 
@@ -35,7 +35,7 @@ pub(crate) fn description() -> Value {
         },
     })
 }
-fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+pub(crate) fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (name, bytes) in entries {
         zip.start_file(*name, zip::write::SimpleFileOptions::default())
