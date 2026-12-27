@@ -18,6 +18,7 @@ const MANIFEST: &str = "instance.json";
 const MANIFEST_LIMIT: u64 = 1024 * 1024;
 const FORMAT: u32 = 1;
 const STAGING_PREFIX: &str = ".creating-";
+const DRAFT_PREFIX: &str = ".importing-";
 /// Folders that sessions project mods and packs into.
 pub const PAYLOAD_FOLDERS: [&str; 3] = ["mods", "resourcepacks", "shaderpacks"];
 
@@ -94,31 +95,44 @@ fn new_id(name: &str) -> String {
     format!("{slug}-{}", &suffix[..8])
 }
 
-/// `is_free` rejects identities that LGMod already used, because their saved
-/// loadout outlives deleted files. Callers serialize creation.
-pub fn create(
-    root: &Path,
-    request: &NewInstance,
-    mut is_free: impl FnMut(&str) -> Result<bool>,
-) -> Result<MinecraftInstance> {
-    let mut manifest = Manifest {
-        format: FORMAT,
-        id: String::new(),
-        uuid: Uuid::new_v4().to_string(),
-        name: request.name.trim().to_owned(),
-        minecraft_version: request.minecraft_version.clone(),
-        loader: request.loader.clone(),
-        created_at: now(),
-        last_played: 0,
-        runtime: RuntimeSettings::default(),
-    };
-    manifest.validate()?;
+impl Manifest {
+    /// Without an identity until [`choose_id`] picks one.
+    pub(crate) fn new(request: &NewInstance, runtime: RuntimeSettings) -> Result<Self> {
+        let manifest = Self {
+            format: FORMAT,
+            id: String::new(),
+            uuid: Uuid::new_v4().to_string(),
+            name: request.name.trim().to_owned(),
+            minecraft_version: request.minecraft_version.clone(),
+            loader: request.loader.clone(),
+            created_at: now(),
+            last_played: 0,
+            runtime,
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+    pub(crate) fn write(&self, directory: &Path) -> Result<()> {
+        crate::session_report::write_atomic(&directory.join(MANIFEST), self)
+    }
+}
+
+/// Creates the private folder that holds every native instance.
+pub(crate) fn secure_root(root: &Path) -> Result<PathBuf> {
     crate::paths::secure_directory(root.parent().context("Invalid instances folder")?)?;
     crate::paths::secure_directory(root)?;
-    let root = root.canonicalize()?;
-    clear_interrupted(&root)?;
-    manifest.id = (0..32)
-        .map(|_| new_id(&manifest.name))
+    Ok(root.canonicalize()?)
+}
+
+/// `is_free` rejects identities that LGMod already used, because their saved
+/// loadout outlives deleted files.
+pub(crate) fn choose_id(
+    root: &Path,
+    name: &str,
+    is_free: &mut dyn FnMut(&str) -> Result<bool>,
+) -> Result<String> {
+    (0..32)
+        .map(|_| new_id(name))
         .find_map(|id| {
             if root.join(&id).symlink_metadata().is_ok() {
                 return None;
@@ -129,38 +143,99 @@ pub fn create(
                 Err(error) => Some(Err(error)),
             }
         })
-        .context("Could not choose an unused instance identity")??;
-    let staging = root.join(format!("{STAGING_PREFIX}{}", Uuid::new_v4()));
-    let directory = root.join(&manifest.id);
-    let result = (|| -> Result<()> {
-        crate::paths::secure_directory(&staging)?;
-        let game = staging.join("minecraft");
-        fs::create_dir(&game)?;
-        ensure_payload_folders(&game)?;
-        crate::session_report::write_atomic(&staging.join(MANIFEST), &manifest)?;
-        fs::rename(&staging, &directory)?;
-        fs::File::open(&root)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&staging);
+        .context("Could not choose an unused instance identity")?
+}
+
+/// An instance whose game folder is filled before anything can see it. Dropping
+/// it unpublished removes it; [`clear_drafts`] removes what a crash left.
+pub struct Draft {
+    root: PathBuf,
+    staging: PathBuf,
+    manifest: Manifest,
+}
+
+impl Draft {
+    pub fn create(root: &Path, request: &NewInstance, runtime: RuntimeSettings) -> Result<Self> {
+        Self::staged(root, DRAFT_PREFIX, request, runtime)
     }
-    result.context("Could not create the instance folder")?;
-    read_instance(&directory, &manifest.id)
+
+    fn staged(
+        root: &Path,
+        prefix: &str,
+        request: &NewInstance,
+        runtime: RuntimeSettings,
+    ) -> Result<Self> {
+        let manifest = Manifest::new(request, runtime)?;
+        let root = secure_root(root)?;
+        let draft = Self {
+            staging: root.join(format!("{prefix}{}", Uuid::new_v4())),
+            root,
+            manifest,
+        };
+        crate::paths::secure_directory(&draft.staging)?;
+        fs::create_dir(draft.game_directory())?;
+        ensure_payload_folders(&draft.game_directory())?;
+        Ok(draft)
+    }
+
+    pub fn game_directory(&self) -> PathBuf {
+        self.staging.join("minecraft")
+    }
+
+    /// Makes the instance visible in one step. `register` runs just before,
+    /// with the identity and the final folder; its failure leaves nothing.
+    /// Callers serialize publishing.
+    pub fn publish(
+        mut self,
+        mut is_free: impl FnMut(&str) -> Result<bool>,
+        register: impl FnOnce(&GameId, &Path) -> Result<()>,
+    ) -> Result<MinecraftInstance> {
+        self.manifest.id = choose_id(&self.root, &self.manifest.name, &mut is_free)?;
+        let directory = self.root.join(&self.manifest.id);
+        self.manifest.write(&self.staging)?;
+        crate::minecraft_adopt::sync_filesystem(&self.staging)?;
+        register(&GameId::minecraft(&self.manifest.id)?, &directory)?;
+        fs::rename(&self.staging, &directory)?;
+        fs::File::open(&self.root)?.sync_all()?;
+        read_instance(&directory, &self.manifest.id)
+    }
+}
+
+impl Drop for Draft {
+    /// Once published, the staging folder no longer exists.
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.staging);
+    }
+}
+
+/// Callers serialize creation.
+pub fn create(
+    root: &Path,
+    request: &NewInstance,
+    is_free: impl FnMut(&str) -> Result<bool>,
+) -> Result<MinecraftInstance> {
+    Manifest::new(request, RuntimeSettings::default())?;
+    clear_prefix(&secure_root(root)?, STAGING_PREFIX)?;
+    Draft::staged(root, STAGING_PREFIX, request, RuntimeSettings::default())
+        .and_then(|draft| draft.publish(is_free, |_, _| Ok(())))
+        .context("Could not create the instance folder")
 }
 
 /// Creation publishes by renaming, so a leftover staging folder is never an instance.
-fn clear_interrupted(root: &Path) -> Result<()> {
+fn clear_prefix(root: &Path, prefix: &str) -> Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(STAGING_PREFIX)
-            && entry.file_type()?.is_dir()
-        {
+        if entry.file_name().to_string_lossy().starts_with(prefix) && entry.file_type()?.is_dir() {
             fs::remove_dir_all(entry.path())?;
         }
+    }
+    Ok(())
+}
+
+/// Removes unfinished drafts. Only for when none can be in use, at daemon start.
+pub fn clear_drafts(root: &Path) -> Result<()> {
+    if root.try_exists()? {
+        clear_prefix(root, DRAFT_PREFIX)?;
     }
     Ok(())
 }

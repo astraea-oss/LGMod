@@ -11,6 +11,7 @@ pub mod game_library;
 pub mod integration;
 pub mod java_runtime;
 pub mod minecraft;
+pub mod minecraft_adopt;
 pub mod minecraft_cache;
 pub mod minecraft_discovery;
 pub mod minecraft_instance;
