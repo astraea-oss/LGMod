@@ -58,6 +58,7 @@ fn act(service: &DaemonService, instance: &MinecraftInstance, action: &str) -> R
     )?;
     Ok(serde_json::from_str(&reply)?)
 }
+#[allow(clippy::result_large_err)]
 async fn play(
     world: &World,
     instance: &MinecraftInstance,

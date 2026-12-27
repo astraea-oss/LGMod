@@ -34,6 +34,7 @@ const REPORT_LIMIT: usize = 512 << 10;
 /// Signing in happens before anything is downloaded, and its errors keep their
 /// status: `Unavailable` means the user may choose to play offline. LGMod never
 /// makes that choice itself.
+#[allow(clippy::result_large_err)]
 pub async fn start(
     paths: Arc<AppPaths>,
     database: Arc<Database>,
