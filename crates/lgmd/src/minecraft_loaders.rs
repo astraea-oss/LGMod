@@ -6,12 +6,42 @@ use anyhow::{Result, bail};
 use lgm_core::{
     java_runtime::JavaRuntime,
     minecraft_instance::{Loader, ModLoader},
-    minecraft_profile::Profile,
+    minecraft_profile::{MOJANG_LIBRARIES, Profile, legacy_forge::Repositories},
     paths::AppPaths,
 };
 
+mod legacy_forge;
+
 /// The official servers loaders publish on, in addition to Mojang's.
-pub const HOSTS: &[&str] = &[];
+pub const HOSTS: &[&str] = &["maven.minecraftforge.net", "repo1.maven.org"];
+
+/// Where each loader publishes its files, or a fixture standing in for it.
+#[derive(Clone)]
+pub struct Servers {
+    /// Forge's own Maven repository, and the two that old versions also need.
+    pub forge: Repositories,
+}
+impl Servers {
+    pub fn official() -> Self {
+        Self {
+            forge: Repositories {
+                forge: "https://maven.minecraftforge.net/".into(),
+                mojang: MOJANG_LIBRARIES.into(),
+                central: "https://repo1.maven.org/maven2/".into(),
+            },
+        }
+    }
+    #[cfg(test)]
+    pub fn loopback(endpoint: &str) -> Self {
+        Self {
+            forge: Repositories {
+                forge: format!("{endpoint}/forge/"),
+                mojang: format!("{endpoint}/mojang/"),
+                central: format!("{endpoint}/central/"),
+            },
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoaderVersion {
@@ -34,9 +64,10 @@ pub async fn versions(
 
 /// Whether [`install`] supports this loader for this Minecraft version. Until
 /// it does, instances using it cannot be prepared or launched directly.
-pub fn supported(loader: Loader, _minecraft_version: &str) -> bool {
+pub fn supported(loader: Loader, minecraft_version: &str) -> bool {
     match loader {
-        Loader::Fabric | Loader::Quilt | Loader::Forge | Loader::NeoForge => false,
+        Loader::Forge => legacy_forge::covers(minecraft_version),
+        Loader::Fabric | Loader::Quilt | Loader::NeoForge => false,
     }
 }
 
@@ -47,12 +78,15 @@ pub fn supported(loader: Loader, _minecraft_version: &str) -> bool {
 ///
 /// Runs before every launch, so finished work has to be recognised.
 pub async fn install(
-    _installer: &mut Installer,
+    installer: &mut Installer,
     loader: &ModLoader,
-    _minecraft: &Profile,
+    minecraft: &Profile,
     _java: &JavaRuntime,
 ) -> Result<Profile> {
     match loader.kind {
+        Loader::Forge if legacy_forge::covers(minecraft.id()) => {
+            legacy_forge::install(installer, &loader.version, minecraft.id()).await
+        }
         Loader::Fabric | Loader::Quilt | Loader::Forge | Loader::NeoForge => {
             bail!("LGMod cannot launch {} instances yet", loader.kind.label())
         }

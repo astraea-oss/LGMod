@@ -58,6 +58,7 @@ pub struct Upstream {
     /// Where asset objects are, by hash.
     pub assets: String,
     pub java: Adoptium,
+    pub loaders: minecraft_loaders::Servers,
 }
 impl Upstream {
     pub fn official() -> Result<Self> {
@@ -67,6 +68,7 @@ impl Upstream {
             versions: Api::new()?,
             assets: "https://resources.download.minecraft.net".into(),
             java: Adoptium::new()?,
+            loaders: minecraft_loaders::Servers::official(),
         })
     }
 }
@@ -101,7 +103,7 @@ fn valid_sha1(text: &str) -> Option<String> {
     (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| hash.to_ascii_lowercase())
 }
-fn hash_file(path: &Path) -> Result<String> {
+pub fn hash_file(path: &Path) -> Result<String> {
     let mut file = plain_file(path, u64::MAX)?;
     let mut hasher = Sha1::new();
     std::io::copy(&mut file, &mut hasher)?;

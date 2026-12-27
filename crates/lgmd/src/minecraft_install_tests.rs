@@ -32,10 +32,10 @@ int main(int count, char **arguments) {
 }
 "#;
 
-fn sha1(bytes: &[u8]) -> String {
+pub(crate) fn sha1(bytes: &[u8]) -> String {
     format!("{:x}", Sha1::digest(bytes))
 }
-fn jar(content: &str) -> Vec<u8> {
+pub(crate) fn jar(content: &str) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     zip.start_file("content", zip::write::SimpleFileOptions::default())
         .unwrap();
@@ -68,6 +68,9 @@ impl World {
         json!({"url": url, "sha1": sha1, "size": size})
     }
     pub fn publish(&self, change: impl FnOnce(&mut Value)) {
+        self.publish_version(VERSION, change);
+    }
+    pub fn publish_version(&self, id: &str, change: impl FnOnce(&mut Value)) {
         let asset = sha1(ASSET.as_bytes());
         self.file(&format!("/assets/{}/{asset}", &asset[..2]), ASSET);
         let entry = json!({"hash": asset, "size": ASSET.len()});
@@ -81,7 +84,7 @@ impl World {
         let mut logging = self.file("/log.xml", "<Configuration/>");
         logging["id"] = json!("client.xml");
         let mut version = json!({
-            "id": VERSION, "type": "release", "mainClass": "example.Main",
+            "id": id, "type": "release", "mainClass": "example.Main",
             "javaVersion": {"majorVersion": JAVA_MAJOR},
             "assetIndex": index,
             "downloads": {"client": self.file("/client.jar", jar("client"))},
@@ -94,7 +97,7 @@ impl World {
         });
         change(&mut version);
         let version = self.file("/version.json", version.to_string());
-        let catalog = json!({"versions": [{"id": VERSION, "type": "release",
+        let catalog = json!({"versions": [{"id": id, "type": "release",
             "url": version["url"], "sha1": version["sha1"]}]});
         fs::write(
             minecraft_versions::catalog_file(&self.service.paths),
@@ -135,9 +138,10 @@ impl World {
             versions: Api::at("http://127.0.0.1:1/").unwrap(),
             assets: format!("{}/assets", self.server.endpoint),
             java: Adoptium::loopback(&self.server.endpoint),
+            loaders: minecraft_loaders::Servers::loopback(&self.server.endpoint),
         }
     }
-    fn installer(&self) -> Installer {
+    pub fn installer(&self) -> Installer {
         let owner = format!("lgmod:fixture-{}", Uuid::new_v4());
         Installer::new(
             self.service.paths.clone(),
@@ -152,10 +156,10 @@ impl World {
             .install(VERSION, None, None, &self.temp.path().join("game"))
             .await
     }
-    fn cache(&self) -> Cache {
+    pub fn cache(&self) -> Cache {
         Cache::open(&self.service.paths.data_dir).unwrap()
     }
-    fn unfinished(&self) -> usize {
+    pub fn unfinished(&self) -> usize {
         fs::read_dir(self.cache().downloads()).unwrap().count()
     }
 }
