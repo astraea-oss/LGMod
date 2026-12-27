@@ -1,7 +1,7 @@
 //! Mod loaders: their version lists for the pickers, and their part of a
 //! launch. Each loader's upstream client plugs in here; everything that calls
 //! this module works for any loader.
-use crate::minecraft_install::Installer;
+use crate::minecraft_install::{Installer, Upstream};
 use anyhow::{Result, bail};
 use lgm_core::{
     java_runtime::JavaRuntime,
@@ -51,11 +51,15 @@ pub struct LoaderVersion {
 /// An empty list means upstream publishes nothing for this Minecraft version.
 pub async fn versions(
     _paths: &AppPaths,
+    upstream: &Upstream,
     loader: Loader,
-    _minecraft_version: &str,
+    minecraft_version: &str,
 ) -> Result<Option<Vec<LoaderVersion>>> {
     match loader {
-        Loader::Fabric | Loader::Quilt | Loader::Forge | Loader::NeoForge => Ok(None),
+        Loader::Forge | Loader::NeoForge => forge::versions(upstream, loader, minecraft_version)
+            .await
+            .map(Some),
+        Loader::Fabric | Loader::Quilt => Ok(None),
     }
 }
 
