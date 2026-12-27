@@ -52,6 +52,7 @@ mod download;
 mod download_batch;
 mod identity;
 mod java_runtimes;
+mod keyring;
 mod logging;
 mod minecraft;
 mod minecraft_install;
@@ -65,6 +66,7 @@ mod modrinth;
 mod nexus;
 mod nexus_updates;
 mod operations;
+mod secret_store;
 mod source_operation;
 
 use accounts::Accounts;

@@ -6,7 +6,6 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
     thread::JoinHandle,
 };
 
@@ -20,6 +19,7 @@ use serde_json::{Value, json};
 use tonic::{Code, Request};
 
 use super::*;
+use crate::keyring::tests::FakeKeyring;
 use crate::{DaemonService, modrinth::tests::server};
 
 const CLIENT_ID: &str = "11111111-2222-3333-4444-555555555555";
@@ -30,7 +30,6 @@ const ALEX: &str = "ec561538f3fd461daff5086b22154bce";
 const MARKER: &str = "Tok3nFixture";
 
 type Response = (u16, String, String);
-type Stored = Arc<Mutex<HashMap<String, String>>>;
 
 fn reply(status: u16, body: Value) -> Response {
     (status, String::new(), body.to_string())
@@ -137,55 +136,6 @@ fn renewal(refresh: &str, rest: Vec<Response>) -> Vec<Response> {
         .collect()
 }
 
-/// Stands in for the D-Bus service.
-#[derive(Clone, Default)]
-pub(crate) struct FakeKeyring {
-    stored: Stored,
-    missing: Arc<AtomicBool>,
-    locked: Arc<AtomicBool>,
-}
-
-impl FakeKeyring {
-    pub(crate) fn missing(&self, missing: bool) {
-        self.missing.store(missing, Ordering::SeqCst);
-    }
-    fn usable(&self) -> Result<(), KeyringError> {
-        if self.missing.load(Ordering::SeqCst) {
-            return Err(KeyringError::Unavailable(
-                "No desktop keyring is running.".into(),
-            ));
-        }
-        if self.locked.load(Ordering::SeqCst) {
-            return Err(KeyringError::Failed("The keyring is still locked.".into()));
-        }
-        Ok(())
-    }
-}
-
-#[tonic::async_trait]
-impl Keyring for FakeKeyring {
-    async fn prepare(&self) -> Result<(), KeyringError> {
-        self.usable()
-    }
-    async fn store(&self, id: &str, token: &Secret) -> Result<(), KeyringError> {
-        self.usable()?;
-        self.stored
-            .lock()
-            .unwrap()
-            .insert(id.into(), token.expose().into());
-        Ok(())
-    }
-    async fn load(&self, id: &str) -> Result<Option<Secret>, KeyringError> {
-        self.usable()?;
-        Ok(self.stored.lock().unwrap().get(id).map(Secret::new))
-    }
-    async fn delete(&self, id: &str) -> Result<(), KeyringError> {
-        self.usable()?;
-        self.stored.lock().unwrap().remove(id);
-        Ok(())
-    }
-}
-
 struct Fixture {
     temp: tempfile::TempDir,
     paths: AppPaths,
@@ -273,7 +223,7 @@ impl Fixture {
     }
 
     fn stored_token(&self, account: &str) -> Option<String> {
-        self.keyring.stored.lock().unwrap().get(account).cloned()
+        self.keyring.stored(account)
     }
 }
 
@@ -546,7 +496,7 @@ async fn failed_sign_ins_explain_themselves_and_save_nothing() {
     }
     requests.join().unwrap();
     assert!(accounts(&daemon).await.accounts.is_empty());
-    assert!(fixture.keyring.stored.lock().unwrap().is_empty());
+    assert!(fixture.keyring.is_empty());
 }
 
 #[tokio::test]
@@ -705,7 +655,7 @@ async fn signing_in_needs_a_valid_client_id() {
 #[tokio::test]
 async fn without_a_keyring_file_storage_needs_confirmation() {
     let fixture = Fixture::new();
-    fixture.keyring.missing.store(true, Ordering::SeqCst);
+    fixture.keyring.missing(true);
     let (daemon, requests) = fixture.daemon(signing_in(STEVE, "Steve", 86_400));
 
     let asked = start(&daemon, false).await.unwrap();
@@ -752,7 +702,7 @@ async fn without_a_keyring_file_storage_needs_confirmation() {
 #[tokio::test]
 async fn a_locked_keyring_never_leads_to_file_storage() {
     let fixture = Fixture::new();
-    fixture.keyring.locked.store(true, Ordering::SeqCst);
+    fixture.keyring.lock();
     let daemon = fixture.daemon_at("http://127.0.0.1:9");
     for allow_file_storage in [false, true] {
         let refused = start(&daemon, allow_file_storage).await.unwrap_err();
@@ -925,7 +875,7 @@ async fn accounts_can_be_switched_and_signed_out() {
     assert_eq!(active(&accounts(&daemon).await), ["Steve"]);
 
     // Without its keyring the token cannot be deleted, so the account stays.
-    fixture.keyring.missing.store(true, Ordering::SeqCst);
+    fixture.keyring.missing(true);
     assert!(
         daemon
             .remove_minecraft_account(request(&steve))
@@ -933,7 +883,7 @@ async fn accounts_can_be_switched_and_signed_out() {
             .is_err()
     );
     assert_eq!(accounts(&daemon).await.accounts.len(), 2);
-    fixture.keyring.missing.store(false, Ordering::SeqCst);
+    fixture.keyring.missing(false);
 
     assert!(daemon.remove_minecraft_account(request("")).await.is_err());
     let remaining = daemon

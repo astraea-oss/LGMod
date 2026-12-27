@@ -18,7 +18,7 @@ pub enum KeyringError {
     Failed(String),
 }
 
-/// Stores one refresh token per account id.
+/// Stores one secret per id: a refresh token per account, or an API key.
 #[tonic::async_trait]
 pub trait Keyring: Send + Sync {
     /// Checks that tokens can be stored, asking the user to unlock if needed.
@@ -166,8 +166,70 @@ impl Keyring for DesktopKeyring {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    /// Stands in for the D-Bus service.
+    #[derive(Clone, Default)]
+    pub struct FakeKeyring {
+        stored: Arc<Mutex<HashMap<String, String>>>,
+        missing: Arc<AtomicBool>,
+        locked: Arc<AtomicBool>,
+    }
+
+    impl FakeKeyring {
+        pub fn missing(&self, missing: bool) {
+            self.missing.store(missing, Ordering::SeqCst);
+        }
+        pub fn lock(&self) {
+            self.locked.store(true, Ordering::SeqCst);
+        }
+        pub fn stored(&self, id: &str) -> Option<String> {
+            self.stored.lock().unwrap().get(id).cloned()
+        }
+        pub fn is_empty(&self) -> bool {
+            self.stored.lock().unwrap().is_empty()
+        }
+        fn usable(&self) -> Result<(), KeyringError> {
+            if self.missing.load(Ordering::SeqCst) {
+                return Err(KeyringError::Unavailable(
+                    "No desktop keyring is running.".into(),
+                ));
+            }
+            if self.locked.load(Ordering::SeqCst) {
+                return Err(KeyringError::Failed("The keyring is still locked.".into()));
+            }
+            Ok(())
+        }
+    }
+
+    #[tonic::async_trait]
+    impl Keyring for FakeKeyring {
+        async fn prepare(&self) -> Result<(), KeyringError> {
+            self.usable()
+        }
+        async fn store(&self, id: &str, token: &Secret) -> Result<(), KeyringError> {
+            self.usable()?;
+            self.stored
+                .lock()
+                .unwrap()
+                .insert(id.into(), token.expose().into());
+            Ok(())
+        }
+        async fn load(&self, id: &str) -> Result<Option<Secret>, KeyringError> {
+            self.usable()?;
+            Ok(self.stored.lock().unwrap().get(id).map(Secret::new))
+        }
+        async fn delete(&self, id: &str) -> Result<(), KeyringError> {
+            self.usable()?;
+            self.stored.lock().unwrap().remove(id);
+            Ok(())
+        }
+    }
 
     /// Run inside a private bus with its own keyring; see docs/minecraft/accounts.md.
     #[tokio::test]

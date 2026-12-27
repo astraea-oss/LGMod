@@ -1,27 +1,16 @@
 //! CurseForge's official API, which only answers with the user's own API key,
 //! and the storage of that key.
 use crate::{
-    accounts::keyring::{CURSEFORGE_KEY, DesktopKeyring, Keyring, KeyringError},
     database::{Database, Storage},
     download::{Client, Refused},
+    keyring::{CURSEFORGE_KEY, DesktopKeyring, Keyring, KeyringError},
+    secret_store::{Place, SecretStore, StoreError},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use lgm_core::{
-    credentials::{Redactor, Secret},
-    minecraft::plain_file,
-    paths::secure_directory,
-    session_report::write_atomic,
-};
+use lgm_core::credentials::{Redactor, Secret};
 use lgm_proto::daemon as proto;
 use serde::Deserialize;
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::Read,
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 const VARIABLE: &str = "LGMOD_CURSEFORGE_API_KEY";
 const REPLY_LIMIT: u64 = 32 << 20;
@@ -30,8 +19,8 @@ const BATCH: usize = 500;
 
 /// Never logged, returned to a client, or written to the database.
 pub struct Keys {
-    keyring: Box<dyn Keyring>,
-    file: PathBuf,
+    secrets: SecretStore,
+    place: Place<'static>,
     database: Arc<Database>,
     redactor: Redactor,
     environment: Option<Secret>,
@@ -45,8 +34,13 @@ fn valid(key: &str) -> Result<Secret> {
     );
     Ok(Secret::new(key))
 }
-fn keyring_error(error: KeyringError) -> anyhow::Error {
-    let (KeyringError::Unavailable(detail) | KeyringError::Failed(detail)) = error;
+fn inaccessible(error: StoreError) -> anyhow::Error {
+    let detail = match error {
+        StoreError::Keyring(KeyringError::Unavailable(detail) | KeyringError::Failed(detail)) => {
+            detail
+        }
+        StoreError::File(error) => format!("{error:#}"),
+    };
     anyhow!("The CurseForge API key is not accessible. {detail}")
 }
 
@@ -80,8 +74,12 @@ impl Keys {
             redactor.register(key);
         }
         Self {
-            keyring,
-            file: data_dir.join("curseforge/api-key.json"),
+            secrets: SecretStore::new(keyring),
+            place: Place {
+                keyring_id: CURSEFORGE_KEY,
+                file: data_dir.join("curseforge/api-key.json"),
+                field: "key",
+            },
             database,
             redactor,
             environment,
@@ -94,7 +92,7 @@ impl Keys {
             database,
             data_dir,
             Redactor::default(),
-            Box::new(crate::accounts::tests::FakeKeyring::default()),
+            Box::new(crate::keyring::tests::FakeKeyring::default()),
             key.map(Secret::new),
         )
     }
@@ -130,7 +128,7 @@ impl Keys {
         }
         let key = valid(&request.key)?;
         self.redactor.register(&key);
-        let storage = match self.keyring.prepare().await {
+        let storage = match self.secrets.prepare_keyring().await {
             Ok(()) => Storage::Keyring,
             Err(KeyringError::Unavailable(_)) if request.allow_file_storage => Storage::File,
             Err(KeyringError::Unavailable(detail)) => {
@@ -140,45 +138,31 @@ impl Keys {
                     ..self.reply()?
                 });
             }
-            Err(error) => return Err(keyring_error(error)),
+            Err(error) => return Err(inaccessible(error.into())),
         };
         let previous = self.database.curseforge_key_storage()?;
-        match storage {
-            Storage::Keyring => self
-                .keyring
-                .store(CURSEFORGE_KEY, &key)
-                .await
-                .map_err(keyring_error)?,
-            Storage::File => {
-                secure_directory(self.file.parent().context("Invalid key path")?)?;
-                write_atomic(&self.file, &BTreeMap::from([("key", key.expose())]))?;
-            }
-        }
+        self.secrets
+            .store(storage, &self.place, &key)
+            .await
+            .map_err(inaccessible)?;
         self.database.set_curseforge_key_storage(Some(storage))?;
         if previous == Some(Storage::File) && storage == Storage::Keyring {
-            self.remove_file()?;
+            self.delete(Storage::File).await?;
         }
         self.reply()
     }
 
-    fn remove_file(&self) -> Result<()> {
-        match fs::remove_file(&self.file) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                Err(error).context("The saved CurseForge API key could not be deleted")
-            }
-            _ => Ok(()),
-        }
+    async fn delete(&self, storage: Storage) -> Result<()> {
+        self.secrets
+            .delete(storage, &self.place)
+            .await
+            .map_err(inaccessible)
+            .context("The saved CurseForge API key could not be deleted")
     }
 
     async fn remove(&self) -> Result<()> {
-        match self.database.curseforge_key_storage()? {
-            Some(Storage::Keyring) => self
-                .keyring
-                .delete(CURSEFORGE_KEY)
-                .await
-                .map_err(keyring_error)?,
-            Some(Storage::File) => self.remove_file()?,
-            None => {}
+        if let Some(storage) = self.database.curseforge_key_storage()? {
+            self.delete(storage).await?;
         }
         self.database.set_curseforge_key_storage(None)
     }
@@ -189,38 +173,19 @@ impl Keys {
         if let Some(key) = &self.environment {
             return Ok(Some(key.clone()));
         }
-        let key = match self.database.curseforge_key_storage()? {
-            None => return Ok(None),
-            Some(Storage::Keyring) => self
-                .keyring
-                .load(CURSEFORGE_KEY)
-                .await
-                .map_err(keyring_error)?
-                .context(
-                    "The CurseForge API key is no longer in the desktop keyring. Enter it again",
-                )?,
-            Some(Storage::File) => self.read_file()?,
+        let Some(storage) = self.database.curseforge_key_storage()? else {
+            return Ok(None);
         };
+        let key = self
+            .secrets
+            .load(storage, &self.place)
+            .await
+            .map_err(inaccessible)?
+            .context("The saved CurseForge API key is gone. Enter it again")?;
+        let key = valid(key.expose())
+            .context("The saved CurseForge API key is damaged. Enter the key again")?;
         self.redactor.register(&key);
         Ok(Some(key))
-    }
-
-    fn read_file(&self) -> Result<Secret> {
-        let file = plain_file(&self.file, 64 << 10)
-            .context("The saved CurseForge API key cannot be read. Enter it again")?;
-        let metadata = file.metadata()?;
-        ensure!(
-            metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0,
-            "The file with the CurseForge API key must belong to you and be readable by nobody else"
-        );
-        let mut text = String::new();
-        file.take(64 << 10).read_to_string(&mut text)?;
-        // The parser's own message could quote the key.
-        serde_json::from_str::<BTreeMap<String, String>>(&text)
-            .ok()
-            .and_then(|mut saved| saved.remove("key"))
-            .and_then(|key| valid(&key).ok())
-            .context("The file with the CurseForge API key is damaged. Enter the key again")
     }
 }
 
@@ -351,8 +316,8 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{accounts::tests::FakeKeyring, minecraft_workspace::tests::setup};
-    use std::os::unix::fs::PermissionsExt;
+    use crate::{keyring::tests::FakeKeyring, minecraft_workspace::tests::setup};
+    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
     const KEY: &str = "$2a$10$abcdefghijklmnopqrstuv";
 
@@ -383,11 +348,11 @@ mod tests {
         keyring.missing(true);
         let asked = keys.set(request(KEY, false)).await.unwrap();
         assert!(asked.storage_confirmation_required && asked.storage.is_empty());
-        assert!(!keys.file.exists());
+        assert!(!keys.place.file.exists());
         let saved = keys.set(request(&format!(" {KEY}\n"), true)).await.unwrap();
         assert_eq!(saved.storage, "file");
         assert_eq!(
-            keys.file.metadata().unwrap().permissions().mode() & 0o777,
+            keys.place.file.metadata().unwrap().permissions().mode() & 0o777,
             0o600
         );
         assert_eq!(keys.load().await.unwrap().unwrap().expose(), KEY);
@@ -398,7 +363,7 @@ mod tests {
             keys.set(request(KEY, false)).await.unwrap().storage,
             "keyring"
         );
-        assert!(!keys.file.exists());
+        assert!(!keys.place.file.exists());
         assert_eq!(keys.load().await.unwrap().unwrap().expose(), KEY);
         // Never as if there were no key.
         keyring.missing(true);

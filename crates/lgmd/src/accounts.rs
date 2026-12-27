@@ -19,17 +19,18 @@ use tokio::{sync::Notify, time::Instant};
 use tonic::Status;
 use uuid::Uuid;
 
-use crate::database::{AccountRecord, Database, Storage};
+use crate::{
+    database::{AccountRecord, Database, Storage},
+    keyring::{DesktopKeyring, Keyring, KeyringError},
+};
 
 mod error;
-pub(crate) mod keyring;
 mod microsoft;
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 mod tokens;
 
 pub use error::{AuthError, Problem};
-use keyring::{DesktopKeyring, Keyring, KeyringError};
 use microsoft::{Approval, Client, DeviceCode, Endpoints, Profile};
 use tokens::Tokens;
 
