@@ -89,3 +89,7 @@
 .mc-client-id summary{cursor:pointer;color:var(--muted)}
 .mc-client-id form{display:flex;align-items:flex-end;gap:10px;padding-top:10px}
 .mc-client-id .field{flex:1}
+.mc-crash{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:14px 0 0}
+.mc-log{margin-top:14px;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--panel)}
+.mc-log header{display:flex;align-items:center;gap:10px;padding:9px 12px;border-bottom:1px solid var(--line);font-size:12px}.mc-log header code{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:11px}
+.mc-log pre{height:min(52vh,560px);margin:0;padding:12px;overflow:auto;font-size:11px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}.mc-log>small{display:block;padding:8px 12px}

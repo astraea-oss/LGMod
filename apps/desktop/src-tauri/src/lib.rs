@@ -26,6 +26,7 @@ use serde::Serialize;
 
 mod accounts;
 mod java;
+mod launch;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1936,6 +1937,9 @@ pub fn run() {
             java::java_runtimes,
             java::resolve_java_runtime,
             java::download_java_runtime,
+            launch::start_minecraft_launch,
+            launch::minecraft_log,
+            launch::minecraft_crash_report,
             game_art,
             add_game,
             discover_games,

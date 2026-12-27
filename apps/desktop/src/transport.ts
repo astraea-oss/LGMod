@@ -303,6 +303,20 @@ export type ModrinthSource = {
   error: string | null;
 };
 
+export type MinecraftSession = {
+  id: string;
+  state: string;
+  detail: string;
+  visibilityConfirmed: boolean;
+  worker: { pid: number } | null;
+  game: { pid: number } | null;
+  // Missing from sessions of older services.
+  exitCode?: number | null;
+  exitSignal?: number | null;
+  // Paths inside the game directory.
+  crashReports?: string[];
+};
+
 export type MinecraftWorkspaceSnapshot = {
   // Missing only from services older than runtime settings.
   runtimeSettings?: MinecraftRuntimeSettings;
@@ -316,14 +330,9 @@ export type MinecraftWorkspaceSnapshot = {
   modrinthSources?: Record<string, ModrinthSource>;
   prepared: boolean;
   projectionRoots: string[];
-  session: {
-    id: string;
-    state: string;
-    detail: string;
-    visibilityConfirmed: boolean;
-    worker: { pid: number } | null;
-    game: { pid: number } | null;
-  } | null;
+  session: MinecraftSession | null;
+  // Operation that is installing and starting the instance.
+  launchOperation?: string | null;
   canLaunch: boolean;
 };
 
@@ -397,6 +406,12 @@ export type DesktopCommandMap = {
     result: MinecraftWorkspaceSnapshot;
   };
   open_minecraft_modrinth_page: { args: { gameId: GameId; instancesDirectory: string; modId: string; version: boolean }; result: void };
+  start_minecraft_launch: {
+    args: { gameId: GameId; instancesDirectory: string; offline: boolean };
+    result: { operation: OperationSummary | null; offlineReason: string };
+  };
+  minecraft_log: { args: { gameId: GameId; sessionId: string; position: number | null }; result: { start: number; end: number; text: string } };
+  minecraft_crash_report: { args: { gameId: GameId; sessionId: string; name: string }; result: { text: string; path: string; shortened: boolean } };
   minecraft_accounts: { args: undefined; result: MinecraftAccounts };
   set_minecraft_client_id: { args: { clientId: string }; result: MinecraftAccounts };
   set_active_minecraft_account: { args: { accountId: string }; result: MinecraftAccounts };
