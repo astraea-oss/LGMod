@@ -5,6 +5,7 @@ pub mod credentials;
 pub mod desktop_settings;
 pub mod diagnostics;
 pub mod extract;
+pub mod forge_installer;
 pub mod game_id;
 pub mod game_library;
 pub mod integration;

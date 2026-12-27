@@ -10,8 +10,35 @@ use lgm_core::{
     paths::AppPaths,
 };
 
+mod forge;
+mod installer;
+mod process;
+
 /// The official servers loaders publish on, in addition to Mojang's.
-pub const HOSTS: &[&str] = &[];
+pub const HOSTS: &[&str] = &[
+    "files.minecraftforge.net",
+    "maven.minecraftforge.net",
+    "maven.neoforged.net",
+];
+
+/// Where each loader publishes its files, or a fixture standing in for it.
+#[derive(Clone)]
+pub struct Servers {
+    pub installers: forge::Repositories,
+}
+impl Servers {
+    pub fn official() -> Self {
+        Self {
+            installers: forge::Repositories::official(),
+        }
+    }
+    #[cfg(test)]
+    pub fn loopback(endpoint: &str) -> Self {
+        Self {
+            installers: forge::Repositories::loopback(endpoint),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoaderVersion {
@@ -34,9 +61,11 @@ pub async fn versions(
 
 /// Whether [`install`] supports this loader for this Minecraft version. Until
 /// it does, instances using it cannot be prepared or launched directly.
-pub fn supported(loader: Loader, _minecraft_version: &str) -> bool {
+pub fn supported(loader: Loader, minecraft_version: &str) -> bool {
     match loader {
-        Loader::Fabric | Loader::Quilt | Loader::Forge | Loader::NeoForge => false,
+        Loader::Forge => forge::supported(minecraft_version),
+        Loader::NeoForge => true,
+        Loader::Fabric | Loader::Quilt => false,
     }
 }
 
@@ -47,13 +76,16 @@ pub fn supported(loader: Loader, _minecraft_version: &str) -> bool {
 ///
 /// Runs before every launch, so finished work has to be recognised.
 pub async fn install(
-    _installer: &mut Installer,
+    installer: &mut Installer,
     loader: &ModLoader,
-    _minecraft: &Profile,
-    _java: &JavaRuntime,
+    minecraft: &Profile,
+    java: &JavaRuntime,
 ) -> Result<Profile> {
     match loader.kind {
-        Loader::Fabric | Loader::Quilt | Loader::Forge | Loader::NeoForge => {
+        Loader::Forge | Loader::NeoForge => {
+            forge::install(installer, loader, minecraft, java).await
+        }
+        Loader::Fabric | Loader::Quilt => {
             bail!("LGMod cannot launch {} instances yet", loader.kind.label())
         }
     }
