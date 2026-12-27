@@ -264,3 +264,104 @@ exit 3
     let snapshot = act(&world.service, &instance, "inspect").unwrap();
     assert_eq!(snapshot["prepared"], true);
 }
+
+/// The real game, for a person to watch on a private display: Mojang's demo
+/// mode, which needs no account. Only this test can start it. It uses the
+/// official servers and the ordinary install, projection and launch.
+///
+/// ```sh
+/// env -u WAYLAND_DISPLAY DISPLAY=:97 LGMOD_LIVE_DEMO=1.21.1 \
+///   LGMOD_LIVE_DATA=/some/folder cargo test -p lgmd live_demo -- --ignored --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "downloads and starts the real game; needs LGMOD_LIVE_DEMO and a private display"]
+async fn live_demo() {
+    use lgm_core::{credentials::Secret, minecraft_profile::Profile};
+    let version = std::env::var("LGMOD_LIVE_DEMO").unwrap();
+    let root = PathBuf::from(std::env::var("LGMOD_LIVE_DATA").unwrap());
+    assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
+    let (_temp, mut paths, database, _) = crate::minecraft_workspace::tests::setup();
+    // Kept between runs, so that a second one shows what a later launch costs.
+    lgm_core::paths::secure_directory(&root).unwrap();
+    paths.data_dir = root;
+    let service = DaemonService::fixture(paths, database);
+    let instance = minecraft_native::create(
+        &minecraft_native::instances_directory(&service.paths.data_dir),
+        &NewInstance {
+            name: "Demo".into(),
+            minecraft_version: version.clone(),
+            loader: None,
+        },
+        |_| Ok(true),
+    )
+    .unwrap();
+    act(&service, &instance, "prepare").unwrap();
+    let handle = operations::Handle::fixture(service.database.clone(), instance.game_id.as_str());
+    let mut installer = Installer::new(
+        service.paths.clone(),
+        service.database.clone(),
+        Upstream::official().unwrap(),
+        handle,
+    )
+    .unwrap();
+    let began = std::time::Instant::now();
+    let game = instance.game_directory.clone().unwrap();
+    let mut installed = installer
+        .install(&version, None, None, &game)
+        .await
+        .unwrap();
+    println!("installed after {:?}", began.elapsed());
+    let demo = br#"{"id":"demo","arguments":{"game":["--demo"]}}"#;
+    installed.profile = installed
+        .profile
+        .merge(Profile::parse(demo).unwrap())
+        .unwrap();
+    // Without an account nothing but the demo may start.
+    let arguments = requirements(&installed.profile, false)
+        .unwrap()
+        .game_arguments;
+    assert!(arguments.contains(&"--demo".to_owned()));
+    let token = "not-a-real-token-only-for-the-demo";
+    let id = minecraft_workspace::launch_direct(
+        &service.paths,
+        &service.database,
+        &StartMinecraftLaunchRequest {
+            game_id: instance.game_id.to_string(),
+            ..Default::default()
+        },
+        &installed,
+        &LaunchCredentials {
+            account_id: String::new(),
+            username: "DemoPlayer".into(),
+            profile_id: "986dec87b7ec47ff89ff033fdb95c4b5".into(),
+            access_token: Secret::new(token),
+            client_id: String::new(),
+            play: Play::Offline,
+        },
+    )
+    .unwrap();
+    let directory = service.paths.sessions_dir.join(&id);
+    let running = session(&service, &instance, "running").await;
+    let pid = running["game"]["pid"].as_i64().unwrap() as i32;
+    let command = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+    // Java 8 cannot read arguments from a file, so there it shows the token.
+    let shown = String::from_utf8_lossy(&command).contains(token);
+    println!("command shows the token: {shown}");
+    assert_eq!(shown, installed.java.major < 9);
+    println!("session {} pid {pid}", directory.display());
+    let seconds = std::env::var("LGMOD_LIVE_SECONDS").map_or(45, |s| s.parse().unwrap());
+    for _ in 0..seconds {
+        if runtime::java_processes(&game).unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let ended = session(&service, &instance, "finished").await;
+    println!("{ended:#}");
+    let text = read_log(&directory, Some(0), 1 << 20).unwrap().text;
+    println!("{text}");
+    assert!(!text.contains(token));
+    let latest = fs::read(game.join("logs/latest.log")).unwrap_or_default();
+    assert!(!String::from_utf8_lossy(&latest).contains(token));
+}

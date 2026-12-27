@@ -228,6 +228,10 @@ pub fn read_log(directory: &Path, position: Option<u64>, limit: u64) -> Result<E
     } else {
         0
     };
+    if skipped > 0 && skipped == bytes.len() && index + 1 < segments.len() {
+        // Only the end of a line was left here: start at the next segment.
+        return read_log(directory, Some(segments[index + 1].0), limit);
+    }
     let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(
         if bytes.len() as u64 == limit {
             bytes.len()

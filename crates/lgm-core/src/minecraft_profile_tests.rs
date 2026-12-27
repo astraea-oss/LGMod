@@ -235,6 +235,20 @@ fn an_old_loader_argument_line_replaces_minecrafts() {
 }
 
 #[test]
+fn new_style_loader_arguments_follow_an_old_argument_line() {
+    let needs = mojang!("1.12.2")
+        .merge(loader(serde_json::json!({
+            "id": "loader", "arguments": {"game": ["--demo"], "jvm": ["-Dloader=1"]}
+        })))
+        .unwrap()
+        .requirements(LINUX)
+        .unwrap();
+    assert_eq!(needs.game_arguments[0], "--username");
+    assert_eq!(needs.game_arguments.last().unwrap(), "--demo");
+    assert_eq!(needs.jvm_arguments.last().unwrap(), "-Dloader=1");
+}
+
+#[test]
 fn a_loader_for_another_minecraft_version_is_refused() {
     let error = mojang!("1.21.1")
         .merge(loader(

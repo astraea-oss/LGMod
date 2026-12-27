@@ -24,6 +24,7 @@ use lgm_proto::{
 mod account;
 mod instances;
 mod java;
+mod launch;
 
 #[derive(Parser)]
 #[command(name = "lgm", about = "LGMod command-line client")]
@@ -71,6 +72,12 @@ enum Command {
         /// Explicitly allow reviewed version warnings (or acknowledge a closed game for recovery).
         #[arg(long)]
         override_warnings: bool,
+        /// With launch: the account to play with, instead of the default one.
+        #[arg(long)]
+        account: Option<String>,
+        /// With launch: play without contacting Microsoft, with an account that was checked before.
+        #[arg(long)]
+        offline: bool,
     },
     /// Manage the Microsoft accounts Minecraft starts with.
     Account {
@@ -258,8 +265,13 @@ async fn main() -> Result<()> {
             name,
             kind,
             override_warnings,
+            account,
+            offline,
         } => {
             let id = minecraft_id(&instance)?;
+            if action == "launch" && id.platform() == "minecraft" {
+                return launch::run(&mut client, id, account, offline).await;
+            }
             let result = client
                 .minecraft_workspace(lgm_proto::daemon::MinecraftWorkspaceRequest {
                     game_id: id.to_string(),

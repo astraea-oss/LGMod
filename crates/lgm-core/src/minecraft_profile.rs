@@ -448,6 +448,8 @@ impl Profile {
                         .map(str::to_owned),
                     );
                 }
+                // Only a merged loader can add these to an old version.
+                arguments.extend(environment.arguments(&self.arguments.game));
                 arguments
             }
             None => environment.arguments(&self.arguments.game),
