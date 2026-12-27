@@ -5,8 +5,8 @@ import type {
   MinecraftLoaderVersion,
   MinecraftRuntimeSettings,
   MinecraftVersion,
+  MinecraftWorkspaceSnapshot,
 } from "./transport.ts";
-import { instanceOwner } from "./minecraft.ts";
 
 // --- Creating and editing native instances ---
 
@@ -201,6 +201,7 @@ export async function saveRuntimeSettings(
   await transport.invoke("set_minecraft_runtime_settings", { gameId, instancesDirectory, settings });
 }
 
-export function javaLabel(instance: Pick<MinecraftInstance, "origin" | "javaOverride">): string {
-  return instance.javaOverride || (instance.origin === "native" ? "Automatic" : `Managed by ${instanceOwner(instance)}`);
+/** LGMod picks the Java of every instance that it starts itself. */
+export function javaLabel(instance: Pick<MinecraftInstance, "javaOverride">, launcher?: MinecraftWorkspaceSnapshot["launcher"]): string {
+  return instance.javaOverride || (launcher === "prism" ? "Managed by Prism" : "Automatic");
 }

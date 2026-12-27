@@ -134,8 +134,9 @@ test("saving runtime settings names the instance and its external folder", async
 });
 
 test("Java is described by who chooses it", () => {
-  const instance = (origin: MinecraftInstance["origin"], javaOverride = "") => ({ origin, javaOverride });
-  assert.equal(javaLabel(instance("native")), "Automatic");
-  assert.equal(javaLabel(instance("prism")), "Managed by Prism");
-  assert.equal(javaLabel(instance("curseforge", "/opt/java")), "/opt/java");
+  const instance = (javaOverride = "") => ({ javaOverride });
+  assert.equal(javaLabel(instance()), "Automatic");
+  assert.equal(javaLabel(instance(), "direct"), "Automatic");
+  assert.equal(javaLabel(instance(), "prism"), "Managed by Prism");
+  assert.equal(javaLabel(instance("/opt/java"), "prism"), "/opt/java");
 });
