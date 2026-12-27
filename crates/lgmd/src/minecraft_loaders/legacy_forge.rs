@@ -1,24 +1,25 @@
 //! Forge for Minecraft 1.7.10 to 1.12.2, which starts through LaunchWrapper.
 //! Its installer is a jar that describes the libraries and contains Forge
-//! itself; LGMod reads it and never runs it.
+//! itself; LGMod reads it and never runs it. The last builds, from 14.23.5.2851,
+//! come in the format of newer versions, without any steps to run.
+use super::installer;
 use crate::{
     download::Refused,
     minecraft_install::{Check, File, Installer, hash_file, remember},
 };
 use anyhow::{Context, Result, bail};
+pub use lgm_core::minecraft_profile::legacy_forge::Repositories;
 use lgm_core::{
-    minecraft::plain_file,
+    forge_installer::Archive,
+    java_runtime::JavaRuntime,
     minecraft_cache::Cache,
-    minecraft_profile::{
-        Library, Profile,
-        legacy_forge::{LegacyForge, Repositories},
-    },
+    minecraft_instance::ModLoader,
+    minecraft_profile::{Library, Profile, legacy_forge::LegacyForge},
 };
 use sha1::{Digest, Sha1};
-use std::{fs, io::Read, path::Path};
+use std::{fs, path::Path};
 use uuid::Uuid;
 
-const INSTALLER_LIMIT: u64 = 256 << 20;
 const PROFILE_LIMIT: u64 = 8 << 20;
 const JAR_LIMIT: u64 = 64 << 20;
 
@@ -50,10 +51,12 @@ fn full_versions(version: &str, minecraft_version: &str) -> Vec<String> {
 
 pub async fn install(
     installer: &mut Installer,
-    version: &str,
-    minecraft_version: &str,
+    loader: &ModLoader,
+    minecraft: &Profile,
+    java: &JavaRuntime,
 ) -> Result<Profile> {
-    let repositories = installer.upstream.loaders.forge.clone();
+    let (version, minecraft_version) = (&loader.version, minecraft.id());
+    let repositories = installer.upstream.loaders.legacy_forge.clone();
     let candidates = full_versions(version, minecraft_version)
         .iter()
         .map(|version| {
@@ -69,7 +72,10 @@ pub async fn install(
         size: None,
         check: Check::Contents,
     };
-    if let Err(error) = installer.files(vec![file], "Downloading Forge").await {
+    if let Err(error) = installer
+        .files(vec![file.clone()], "Downloading Forge")
+        .await
+    {
         if error
             .downcast_ref::<Refused>()
             .is_some_and(|refused| refused.status == 404)
@@ -79,16 +85,22 @@ pub async fn install(
         return Err(error);
     }
     let cache = installer.cache.clone();
-    tokio::task::spawn_blocking(move || unpack(&target, &repositories, &cache)).await?
+    let unpacked =
+        tokio::task::spawn_blocking(move || unpack(&target, &repositories, &cache)).await??;
+    match unpacked {
+        Some(profile) => Ok(profile),
+        None => installer::run(installer, loader, file, minecraft, java).await,
+    }
 }
 
-fn unpack(installer: &Path, repositories: &Repositories, cache: &Cache) -> Result<Profile> {
-    let mut archive = zip::ZipArchive::new(plain_file(installer, INSTALLER_LIMIT)?)
-        .context("Forge's installer is not a readable jar")?;
-    let description = entry(&mut archive, "install_profile.json", PROFILE_LIMIT)?;
-    let forge = LegacyForge::parse(&description, repositories)?
-        .context("LGMod does not support this Forge version yet")?;
-    let jar = entry(&mut archive, &forge.embedded, JAR_LIMIT)?;
+/// `None` when the installer uses the newer format.
+fn unpack(installer: &Path, repositories: &Repositories, cache: &Cache) -> Result<Option<Profile>> {
+    let mut archive = Archive::open(installer)?;
+    let description = archive.read("install_profile.json", PROFILE_LIMIT)?;
+    let Some(forge) = LegacyForge::parse(&description, repositories)? else {
+        return Ok(None);
+    };
+    let jar = archive.read(&forge.embedded, JAR_LIMIT)?;
     let sha1 = format!("{:x}", Sha1::digest(&jar));
     let target = cache.libraries().join(&forge.path);
     if !hash_file(&target).is_ok_and(|present| present == sha1) {
@@ -102,21 +114,9 @@ fn unpack(installer: &Path, repositories: &Repositories, cache: &Cache) -> Resul
     }
     // Nobody publishes this file by itself, so its hash is known only here.
     remember(&target, &sha1)?;
-    Ok(forge.profile)
-}
-
-fn entry(archive: &mut zip::ZipArchive<fs::File>, name: &str, limit: u64) -> Result<Vec<u8>> {
-    let entry = archive
-        .by_name(name)
-        .with_context(|| format!("Forge's installer does not contain {name}"))?;
-    let mut bytes = Vec::new();
-    entry.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        bail!("{name} in Forge's installer is too large");
-    }
-    Ok(bytes)
+    Ok(Some(forge.profile))
 }
 
 #[cfg(test)]
 #[path = "legacy_forge_tests.rs"]
-mod tests;
+pub(crate) mod tests;

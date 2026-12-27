@@ -44,6 +44,7 @@ struct JavaVersion {
 #[derive(Clone, Debug, Deserialize)]
 struct VersionDownloads {
     client: Option<Download>,
+    client_mappings: Option<Download>,
 }
 #[derive(Clone, Debug, Deserialize)]
 struct Download {
@@ -290,6 +291,20 @@ impl Library {
             size,
         })
     }
+    /// The jars of a `libraries` list, all of them: unlike a class path, a
+    /// loader's installer can need several versions of one library.
+    pub fn list(value: serde_json::Value) -> Result<Vec<Self>> {
+        serde_json::from_value::<Vec<LibraryEntry>>(value)
+            .context("The library list is not valid")?
+            .iter()
+            .map(|entry| {
+                entry.library(
+                    &Coordinate::parse(&entry.name)?,
+                    entry.downloads.as_ref().and_then(|d| d.artifact.as_ref()),
+                )
+            })
+            .collect()
+    }
 }
 /// A jar whose shared libraries are unpacked for each session.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -339,9 +354,12 @@ fn plain_name(label: &str, name: &str) -> Result<()> {
     );
     Ok(())
 }
+pub fn valid_sha1(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
 fn published(sha1: &str, size: Option<u64>) -> Result<()> {
     ensure!(
-        sha1.len() == 40 && sha1.bytes().all(|b| b.is_ascii_hexdigit()),
+        valid_sha1(sha1),
         "The version metadata contains an invalid checksum"
     );
     ensure!(
@@ -408,6 +426,25 @@ impl Profile {
             sha1: Some(client.sha1.clone()),
             size: Some(client.size),
         })
+    }
+
+    /// Mojang's names for the client's obfuscated code, which loaders need. The
+    /// path is only a name; nothing at launch reads the file.
+    pub fn client_mappings(&self) -> Result<Option<Library>> {
+        let Some(mappings) = self
+            .downloads
+            .as_ref()
+            .and_then(|downloads| downloads.client_mappings.as_ref())
+        else {
+            return Ok(None);
+        };
+        published(&mappings.sha1, Some(mappings.size))?;
+        Ok(Some(Library {
+            path: format!("com/mojang/minecraft/{0}/{0}-client-mappings.txt", self.id).into(),
+            urls: vec![mappings.url.clone()],
+            sha1: Some(mappings.sha1.clone()),
+            size: Some(mappings.size),
+        }))
     }
 
     pub fn requirements(&self, environment: Environment<'_>) -> Result<Requirements> {

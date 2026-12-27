@@ -19,8 +19,18 @@ const JAVA: &str = r#"
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 #include <sys/wait.h>
 int main(int count, char **arguments) {
+    /* A step of an installer: java -D.. -cp <jars> <main class> <arguments>.
+       The arguments start with a script. */
+    if (count > 5 && !strcmp(arguments[2], "-cp")) {
+        setenv("CLASS_PATH", arguments[3], 1);
+        setenv("MAIN_CLASS", arguments[4], 1);
+        arguments[4] = "sh";
+        return execv("/bin/sh", arguments + 4);
+    }
     signal(SIGPIPE, SIG_IGN);
     if (count < 2 || arguments[1][0] != '@') { /* Asked for its version. */
         fputs("    java.version = 99.0.1\n", stderr);

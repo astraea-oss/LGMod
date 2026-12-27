@@ -191,7 +191,10 @@ async fn a_name_that_leaves_the_installer_is_not_followed() {
     let world = World::new();
     publish(&world, &format!("{MINECRAFT}-{VERSION}"), &escaping);
     let error = install(&world, VERSION).await.err().unwrap();
-    assert!(error.to_string().contains("does not contain"), "{error:#}");
+    assert!(
+        error.to_string().contains("has no ../../outside.jar"),
+        "{error:#}"
+    );
     let forge = world.cache().libraries().join("net/minecraftforge/forge");
     let saved = fs::read_dir(forge.join(format!("{MINECRAFT}-{VERSION}")))
         .unwrap()
@@ -199,6 +202,50 @@ async fn a_name_that_leaves_the_installer_is_not_followed() {
         .filter(|name| !name.contains("installer"))
         .collect::<Vec<_>>();
     assert!(saved.is_empty(), "{saved:?}");
+}
+
+#[tokio::test]
+async fn the_last_builds_use_the_newer_format_without_any_steps() {
+    const LATEST: &str = "14.23.5.2859";
+    let world = World::new();
+    let full = format!("{MINECRAFT}-{LATEST}");
+    publish(&world, &full, &description());
+    let name = format!("net.minecraftforge:forge:{full}");
+    let path = format!("net/minecraftforge/forge/{full}/forge-{full}.jar");
+    let mut wrapper = world.file("/wrapper.jar", jar("wrapper"));
+    wrapper["path"] = json!(WRAPPER);
+    let libraries = json!([
+        {"name": name, "downloads": {"artifact": {"path": path, "url": "", "sha1": sha1(&jar("forge"))}}},
+        {"name": "net.minecraft:launchwrapper:1.12", "downloads": {"artifact": wrapper}},
+    ]);
+    let version = json!({
+        "id": "1.12.2-forge", "inheritsFrom": MINECRAFT, "logging": {},
+        "mainClass": "net.minecraft.launchwrapper.Launch",
+        "minecraftArguments": "--username ${auth_player_name} --tweakClass example.FMLTweaker",
+        "libraries": libraries,
+    });
+    let profile = json!({
+        "spec": 0, "minecraft": MINECRAFT, "json": "/version.json", "path": name,
+        "data": {}, "processors": [], "libraries": [libraries[0]],
+    });
+    let installer = archive(&[
+        ("install_profile.json", profile.to_string().as_bytes()),
+        ("version.json", version.to_string().as_bytes()),
+        (&format!("maven/{path}"), &jar("forge")),
+    ]);
+    serve(&world, &installer_path(&full), installer);
+    let installed = install(&world, LATEST).await.unwrap();
+    let saved = world.cache().libraries().join(&path);
+    assert_eq!(fs::read(&saved).unwrap(), jar("forge"));
+    let needs = crate::minecraft_install::requirements(&installed.profile, false).unwrap();
+    assert_eq!(needs.main_class, "net.minecraft.launchwrapper.Launch");
+    assert_eq!(needs.game_arguments.len(), 4);
+
+    let requests = world.server.requests().len();
+    fs::write(&saved, "damaged").unwrap();
+    install(&world, LATEST).await.unwrap();
+    assert_eq!(fs::read(&saved).unwrap(), jar("forge"));
+    assert_eq!(world.server.requests().len(), requests);
 }
 
 #[test]
