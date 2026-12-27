@@ -513,6 +513,17 @@ mod tests {
         }
     }
 
+    /// Settings saved before the rule existed are still there.
+    #[test]
+    fn saved_arguments_that_write_reports_elsewhere_stop_the_launch() {
+        let fixture = Fixture::new(RuntimeSettings {
+            jvm_arguments: vec!["-XX:ErrorFile=/tmp/hs.log".into()],
+            ..Default::default()
+        });
+        let error = fixture.command(V1_21).unwrap_err().to_string();
+        assert!(error.contains("ErrorFile"), "{error}");
+    }
+
     #[test]
     fn an_unknown_placeholder_stops_the_launch() {
         let metadata = String::from_utf8(V1_12.to_vec())

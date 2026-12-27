@@ -643,6 +643,13 @@ mod tests {
                 },
                 "memory settings",
             ),
+            (
+                proto::MinecraftRuntimeSettings {
+                    jvm_arguments: vec!["-XX:ErrorFile=/tmp/hs.log".into()],
+                    ..example(&fixture)
+                },
+                "ErrorFile",
+            ),
         ] {
             let error = fixture.set(&id, settings).await.unwrap_err();
             assert!(error.contains(reason), "{error}");
