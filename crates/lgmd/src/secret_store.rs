@@ -152,7 +152,7 @@ mod tests {
                 field,
             };
             assert_eq!(store.load(Storage::File, &place).await.unwrap(), None);
-            fs::create_dir_all(place.file.parent().unwrap()).unwrap();
+            secure_directory(place.file.parent().unwrap()).unwrap();
             fs::write(&place.file, text).unwrap();
             fs::set_permissions(&place.file, fs::Permissions::from_mode(0o644)).unwrap();
             assert!(store.load(Storage::File, &place).await.is_err());
