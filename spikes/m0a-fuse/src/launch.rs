@@ -340,30 +340,68 @@ mod tests {
         directory
     }
 
+    /// Keeps a `cat` of the returned FIFO alive until the monitor has recorded
+    /// it as running. A fixed lifetime would race the monitor's first scan,
+    /// which follows a synced write that can take over 100 ms. The game is
+    /// released after 8 seconds regardless, so a failure leaves no process.
+    fn game_until_running(registration: &Path) -> (PathBuf, thread::JoinHandle<()>) {
+        let gate = registration.with_extension("gate");
+        let name = std::ffi::CString::new(gate.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (registration, fifo) = (registration.to_owned(), gate.clone());
+        let release = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                let late = Instant::now() >= deadline;
+                let running = LaunchRegistration::read(&registration)
+                    .is_ok_and(|record| record.state == LaunchState::Running);
+                // Opening fails until the game has the FIFO open; closing the
+                // only writer then ends `cat` with status 0.
+                let released = (running || late)
+                    && OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&fifo)
+                        .is_ok();
+                if released || late {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        (gate, release)
+    }
+
     #[test]
     fn tracks_tagged_process_after_submission_parent_exits() {
         let runtime = runtime_directory();
         let registration = runtime.path().join("launch.json");
         let visibility_probe = runtime.path().join("visible-from-process");
         fs::write(&visibility_probe, b"probe").unwrap();
+        let (gate, release) = game_until_running(&registration);
         launch_and_monitor(
             &registration,
             "session-one".into(),
             format!("token-{}", Uuid::new_v4()),
-            "sleep".into(),
+            "cat".into(),
             Some(visibility_probe),
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             &[
                 OsString::from("/bin/sh"),
                 OsString::from("-c"),
-                OsString::from("sleep 0.2 &"),
+                OsString::from("cat \"$0\" &"),
+                gate.clone().into(),
             ],
         )
         .unwrap();
+        release.join().unwrap();
         let result = LaunchRegistration::read(&registration).unwrap();
         assert_eq!(result.state, LaunchState::Finished);
         assert!(result.visibility_confirmed);
-        assert_eq!(result.game.unwrap().command, "sleep 0.2");
+        assert_eq!(
+            result.game.unwrap().command,
+            format!("cat {}", gate.display())
+        );
     }
 
     #[test]
@@ -393,8 +431,9 @@ mod tests {
         let runtime = runtime_directory();
         let path = runtime.path().join("launch.json");
         let token = format!("token-{}", Uuid::new_v4());
-        let mut child = Command::new("/bin/sleep")
-            .arg("0.2")
+        let (gate, release) = game_until_running(&path);
+        let mut child = Command::new("/bin/cat")
+            .arg(&gate)
             .env(SESSION_TOKEN_ENV, &token)
             .spawn()
             .unwrap();
@@ -402,7 +441,7 @@ mod tests {
             version: REGISTRATION_VERSION,
             session_id: "adopt-session".into(),
             token,
-            expected_executable: "sleep".into(),
+            expected_executable: "cat".into(),
             state: LaunchState::Launching,
             launcher: None,
             game: None,
@@ -411,7 +450,8 @@ mod tests {
             updated_unix_seconds: 0,
         };
         registration.write_atomic(&path).unwrap();
-        adopt_and_monitor(&path, Duration::from_secs(2)).unwrap();
+        adopt_and_monitor(&path, Duration::from_secs(10)).unwrap();
+        release.join().unwrap();
         child.wait().unwrap();
         let result = LaunchRegistration::read(&path).unwrap();
         assert_eq!(result.state, LaunchState::Finished);

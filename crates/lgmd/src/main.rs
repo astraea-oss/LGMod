@@ -5048,8 +5048,18 @@ mod tests {
                 )
                 .unwrap();
                 if id != "build-failed" {
-                    let command = ["/bin/bash", "-c", "exec -a redMod.exe /usr/bin/sleep 0.15"]
-                        .map(std::ffi::OsString::from);
+                    // The tool ends once the monitor has recorded it as running.
+                    // A fixed lifetime would race the monitor's first scan. The
+                    // loop is bounded so a failure leaves no process.
+                    let command = [
+                        "/bin/bash",
+                        "-c",
+                        "exec -a redMod.exe /bin/bash -c 'for ((i = 0; i < 1000; i++)); do \
+                         [[ $(<\"$0\") == *\\\"running\\\"* ]] && exit 0; \
+                         /usr/bin/sleep 0.01; done; exit 9' \"$0\"",
+                        directory.join("redmod-process.json").to_str().unwrap(),
+                    ]
+                    .map(std::ffi::OsString::from);
                     assert_eq!(
                         lgmfs::launch::launch_tool_and_monitor(
                             &directory.join("redmod-process.json"),
