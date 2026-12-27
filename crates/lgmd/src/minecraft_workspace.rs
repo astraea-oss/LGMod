@@ -12,6 +12,7 @@ use lgm_core::{
     credentials::Secret,
     game_id::GameId,
     integration::LaunchMode,
+    java_runtime::Requirement,
     minecraft::{self, Inventory, Jar, ModMetadata},
     minecraft_instance::{self, MinecraftInstance, Origin},
     minecraft_launch::DirectLaunch,
@@ -468,9 +469,23 @@ fn inventory(
         .filter(|b| b.len() <= 4 * 1024 * 1024)
         .and_then(|bytes| minecraft::version_catalog(&bytes).ok())
         .unwrap_or_default();
+    let java = automatic_java(instance)?;
     inventory.issues =
-        minecraft::check_dependencies_with_versions(instance, &inventory.jars, &versions);
+        minecraft::check_dependencies_with_versions(instance, &inventory.jars, &versions, java);
     Ok(inventory)
+}
+/// The Java a direct launch chooses by itself. `None` when another launcher or
+/// the player decides, or for versions such as snapshots.
+fn automatic_java(instance: &MinecraftInstance) -> Result<Option<u32>> {
+    if instance.origin() != Origin::Native
+        || minecraft_native::read_manifest(&instance.instance_directory, &instance.instance_id)?
+            .runtime
+            .java_path
+            .is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Requirement::for_minecraft(&instance.minecraft_version).map(Requirement::major))
 }
 fn read_session(paths: &AppPaths, id: &str) -> Result<Session> {
     let path = paths.sessions_dir.join(id).join("minecraft-state.json");

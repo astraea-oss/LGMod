@@ -3,9 +3,10 @@ use crate::{
     DaemonService,
     database::{AccountRecord, Storage},
     minecraft_install::tests::{VERSION, World},
-    minecraft_workspace::execute,
+    minecraft_workspace::{execute, tests::write_jar},
 };
 use lgm_core::{
+    minecraft_instance::{Loader, ModLoader},
     minecraft_native::{self, NewInstance},
     minecraft_runtime::WindowSize,
     minecraft_session as runtime,
@@ -13,22 +14,42 @@ use lgm_core::{
 use lgm_proto::daemon::{
     MinecraftWorkspaceRequest, StartMinecraftLaunchRequest, lgmd_server::Lgmd,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{fs, time::Duration};
 use tonic::{Code, Request};
 
 fn instance(world: &World) -> MinecraftInstance {
+    instance_with(world, None)
+}
+fn instance_with(world: &World, loader: Option<ModLoader>) -> MinecraftInstance {
     let paths = &world.service.paths;
     minecraft_native::create(
         &minecraft_native::instances_directory(&paths.data_dir),
         &NewInstance {
             name: "Fixture".into(),
             minecraft_version: VERSION.into(),
-            loader: None,
+            loader,
         },
         |_| Ok(true),
     )
     .unwrap()
+}
+fn import(world: &World, instance: &MinecraftInstance, id: &str, depends: Value) -> Value {
+    let jar = world.temp.path().join(format!("{id}.jar"));
+    write_jar(&jar, id, depends);
+    let reply = execute(
+        &world.service.paths,
+        &world.service.database,
+        MinecraftWorkspaceRequest {
+            game_id: instance.game_id.to_string(),
+            action: "import".into(),
+            path: jar.display().to_string(),
+            payload_kind: "mods".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    serde_json::from_str(&reply).unwrap()
 }
 fn sign_in(world: &World, verified: bool) {
     world
@@ -169,6 +190,56 @@ async fn output_is_only_readable_through_the_instance_it_belongs_to() {
         .await
         .unwrap_err();
     assert!(error.message().contains("does not belong"), "{error}");
+}
+
+#[tokio::test]
+async fn ordinary_mods_need_no_review_on_fabric_and_only_a_warning_on_quilt() {
+    let world = World::new();
+    let depends = json!({"minecraft": "~1.21", "java": ">=21", "fabricloader": ">=0.16"});
+    let issues = |instance: &MinecraftInstance| {
+        let snapshot = import(&world, instance, "example", depends.clone());
+        snapshot["inventory"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|issue| {
+                let text = |key: &str| issue[key].as_str().unwrap().to_owned();
+                (text("dependency"), text("severity"), text("detail"))
+            })
+            .collect::<Vec<_>>()
+    };
+    let loader = |kind, version: &str| {
+        Some(ModLoader {
+            kind,
+            version: version.into(),
+        })
+    };
+    let fabric = instance_with(&world, loader(Loader::Fabric, "0.20.1"));
+    // LGMod itself starts 1.21.1 with Java 21.
+    assert_eq!(issues(&fabric), []);
+    assert_eq!(
+        act(&world.service, &fabric, "prepare").unwrap()["prepared"],
+        true
+    );
+    // Another Java is the player's choice, and is not inspected here.
+    minecraft_native::edit(&fabric, |manifest| {
+        manifest.runtime.java_path = Some("/some/java".into());
+        Ok(())
+    })
+    .unwrap();
+    let snapshot = act(&world.service, &fabric, "inspect").unwrap();
+    assert_eq!(snapshot["inventory"]["issues"][0]["dependency"], "java");
+
+    // Quilt stands in for Fabric Loader, in a version it does not publish.
+    let quilt = instance_with(&world, loader(Loader::Quilt, "0.30.2"));
+    let found = issues(&quilt);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let (dependency, severity, detail) = &found[0];
+    assert_eq!(
+        (dependency.as_str(), severity.as_str()),
+        ("fabricloader", "warning")
+    );
+    assert!(detail.contains("Quilt"), "{detail}");
 }
 
 /// Everything but the real servers and the real game: downloads Java and the
