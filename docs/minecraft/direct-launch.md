@@ -1,9 +1,9 @@
 # Direct launch
 
 LGMod starts its own (native) Minecraft Instances without another launcher. It
-downloads the game from Mojang, mounts the loadout and runs `java`. Vanilla
-instances work today; instances with a loader are refused with a message until
-that loader is supported. Prism instances still start through Prism.
+downloads the game from Mojang, mounts the loadout and runs `java`. Vanilla,
+[Fabric and Quilt](fabric-quilt.md) instances work today; those with another
+loader are refused with a message until it is supported. Prism instances still start through Prism.
 
 A launch needs a signed-in [Minecraft Account](accounts.md) whose ownership was
 verified. If Microsoft cannot be reached, LGMod asks whether to play offline. It
@@ -42,7 +42,7 @@ exit code is not known in that case, and the log ends where the worker died.
   `libraries/com/mojang/minecraft/<version>/<version>.jar`.
 - `assets/`: `indexes/`, `objects/` and `log_configs/`. Versions up to 1.7.2
   also get the named copies they expect.
-- `meta/`: version metadata.
+- `meta/`: version metadata, and what mod loaders publish.
 - `runtimes/`: Java.
 
 Each file is checked against its published SHA-1 (and size) before a rename puts
