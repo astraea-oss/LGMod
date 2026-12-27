@@ -68,11 +68,9 @@ export function instanceOwner(instance: Pick<MinecraftInstance, "origin">): stri
   return originLabels[instance.origin];
 }
 
-export function launchUnavailableReason({ capabilities }: Pick<MinecraftInstance, "capabilities">): string {
-  return capabilities.canLaunchPrism && !capabilities.canLaunchDirect
-    ? "Native Prism Launcher is unavailable."
-    : "LGMod can’t launch this instance yet.";
-}
+/** Null only while the instance is being read. */
+export const launcherLabel = (launcher: MinecraftWorkspaceSnapshot["launcher"]): string =>
+  launcher === "prism" ? "Prism" : launcher === "direct" ? "LGMod" : "Unavailable";
 
 export function instanceKey(instance: MinecraftInstance): string {
   // Names may repeat; different native data roots may also reuse folder IDs.
@@ -193,6 +191,8 @@ export type MinecraftModRow = {
   owner: string;
   sourceStatus: string;
   modrinth: ModrinthSource | null;
+  /** The user picked this file for a modpack that does not say what it contains. */
+  unverified: boolean;
   modId: string;
   enabled: boolean;
   kind: string;
@@ -273,6 +273,7 @@ export function minecraftModRows(
       owner: row.managed ? "LGMod" : instanceOwnerLabel,
       sourceStatus,
       modrinth,
+      unverified: imports.get("path" in row ? row.path : row.source)?.unverified === true,
       modId: row.mods
         .filter((mod) => (!mod.bundled || mod === primary) && !["coremod", "tweaker"].includes(mod.legacyForge?.kind ?? ""))
         .map((mod) => mod.id)

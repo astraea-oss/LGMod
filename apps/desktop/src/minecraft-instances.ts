@@ -170,6 +170,17 @@ export function runtimeSettingsFrom(draft: RuntimeDraft): MinecraftRuntimeSettin
   };
 }
 
+/** What another launcher sets, for display. Empty when it leaves everything open. */
+export function runtimeSettingsSummary(settings: MinecraftRuntimeSettings): string {
+  return [
+    settings.javaPath,
+    settings.minMemoryMb && `at least ${settings.minMemoryMb} MB of memory`,
+    settings.maxMemoryMb && `at most ${settings.maxMemoryMb} MB of memory`,
+    settings.jvmArguments.length && `${settings.jvmArguments.length} JVM arguments`,
+    settings.window && `a ${settings.window.width}×${settings.window.height} window`,
+  ].filter(Boolean).join(", ");
+}
+
 /** Slider bounds in megabytes. A saved value outside the usual range stays reachable. */
 export function memoryRange(systemMemoryMb: number | null, saved: number | null): { min: number; max: number; step: number } {
   const step = 256;

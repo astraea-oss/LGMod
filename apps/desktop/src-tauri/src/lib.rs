@@ -27,6 +27,7 @@ use serde::Serialize;
 mod accounts;
 mod java;
 mod launch;
+mod modpacks;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1937,6 +1938,12 @@ pub fn run() {
             java::java_runtimes,
             java::resolve_java_runtime,
             java::download_java_runtime,
+            modpacks::start_minecraft_adoption,
+            modpacks::preview_minecraft_modpack,
+            modpacks::start_minecraft_modpack_import,
+            modpacks::curse_forge_key,
+            modpacks::set_curse_forge_key,
+            modpacks::open_minecraft_download_page,
             launch::open_forge_support_page,
             launch::start_minecraft_launch,
             launch::minecraft_log,

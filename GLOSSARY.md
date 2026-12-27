@@ -44,6 +44,18 @@ _Avoid_: Managed instance, native Prism instance
 A **Minecraft Instance** owned by Prism or CurseForge. LGMod uses it in place and never changes its launcher metadata.
 _Avoid_: Unmanaged instance, external profile
 
+**Adopt**:
+To make an **External Instance** a **Native Instance**, by copying or moving its files together with LGMod's own choices for it.
+_Avoid_: Import (that is for modpacks and mods), migrate, convert
+
+**Modpack**:
+A Modrinth `.mrpack` or CurseForge `.zip` file from which LGMod creates a **Native Instance**.
+_Avoid_: Pack (also resource and shader packs), profile
+
+**Manual Download**:
+A file of an imported **Modpack** that LGMod may not or cannot fetch, so the user downloads it and hands it over. It is unverified when the modpack gives no hash for it.
+_Avoid_: Missing dependency
+
 **Runtime Settings**:
 LGMod's own Java, memory, JVM argument and window choices for one **Minecraft Instance**, whatever its origin. Unset values are chosen automatically.
 _Avoid_: Launch options, overrides (without saying whose)

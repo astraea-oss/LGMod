@@ -65,6 +65,7 @@ export function createFakeTransport(options: FakeTransportOptions = {}) {
         copied.push(text);
       },
     },
+    onFilesDropped: () => () => {},
   };
 
   return { transport, calls, sleeps, store, copied };

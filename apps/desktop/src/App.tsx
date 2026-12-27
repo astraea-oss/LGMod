@@ -73,6 +73,7 @@ import type {
   VerificationSummary,
 } from "./transport.ts";
 import { JavaRuntimesCard } from "./JavaRuntimes";
+import { CurseForgeKeyCard } from "./CurseForgeKey";
 import { MinecraftLibrary } from "./MinecraftLibrary";
 import { MinecraftCover } from "./MinecraftArt";
 import {AnchoredMenu, DeleteModDialog, ModContextMenu, type ModMenuTarget} from "./ModActions";
@@ -702,6 +703,8 @@ function App({ transport = tauriTransport }: { transport?: DesktopTransport } = 
         // Linux/WebKit can report pathless hover events without a file drag.
         // Only an actual drop may initiate import; hover must never cover the UI.
         if (stopped || event.payload.type !== "drop") return;
+        // Minecraft's own views take their files.
+        if (section === "library" && minecraftSelected) return;
         const allowed = section === "library" && integrated && healthy && !session.present && !busyAction && !inspecting && !preview && !batch && !addGameOpen;
         if (!allowed) { setArchiveError("Finish the current session or operation and close any import dialog before dropping a mod into its game."); return; }
         const paths = event.payload.paths;
@@ -710,7 +713,7 @@ function App({ transport = tauriTransport }: { transport?: DesktopTransport } = 
       }).then(dispose => { if (stopped) dispose(); else unlisten = dispose; }).catch(() => { /* File picker remains available without native drag events. */ });
     } catch { /* Browser preview has no native webview. */ }
     return () => { stopped = true; unlisten?.(); };
-  }, [section, integrated, healthy, session.present, busyAction, inspecting, preview, batch, addGameOpen, loadArchives]);
+  }, [section, minecraftSelected, integrated, healthy, session.present, busyAction, inspecting, preview, batch, addGameOpen, loadArchives]);
 
   const validateMappings = async () => {
     if (!preview) return;
@@ -1295,6 +1298,7 @@ function App({ transport = tauriTransport }: { transport?: DesktopTransport } = 
       {preferences && ([['Data and registry', preferences.dataPath, 'data'], ['Immutable mod store', preferences.storePath, 'store'], ['Original archives', preferences.archivesPath, 'archives'], ['Captured output', preferences.outputsPath, 'outputs']] as const).map(([label, path, kind]) => <div className="path-setting" key={kind}><label className="field"><span>{label}</span><input readOnly value={path} onFocus={event => event.target.select()} /></label><button className="button small" onClick={() => void openFolder(kind)}>Open folder</button></div>)}
     </section>
     <JavaRuntimesCard transport={transport} />
+    <CurseForgeKeyCard transport={transport} />
     <section className="card"><div className="card-head"><strong>Game paths</strong></div><p className="muted">Detected from Steam.</p>
       {games.map(item => <label className="field" key={item.gameId}><span>{item.name} · {item.runtime}</span><input readOnly value={item.installPath} onFocus={event => event.target.select()} /></label>)}
       <details><summary>Steam discovery roots and preferences file</summary>{preferences?.steamRoots.map(path => <code key={path}>{path}</code>)}<code>{preferences?.configPath}</code></details>

@@ -325,7 +325,7 @@ export type MinecraftWorkspaceSnapshot = {
     jars: { path: string; filename: string; enabled: boolean; mods: MinecraftMod[]; issues: string[] }[];
     issues: { owner: string; dependency: string; requirement: string; installed: string; severity: string; detail: string }[];
   };
-  managedMods: { id: string; filename: string; kind: string; source: string; enabled: boolean; mods: MinecraftMod[] }[];
+  managedMods: { id: string; filename: string; kind: string; source: string; enabled: boolean; mods: MinecraftMod[]; unverified?: boolean }[];
   configurations: { id: string; name: string }[];
   modrinthSources?: Record<string, ModrinthSource>;
   prepared: boolean;
@@ -334,6 +334,50 @@ export type MinecraftWorkspaceSnapshot = {
   // Operation that is installing and starting the instance.
   launchOperation?: string | null;
   canLaunch: boolean;
+  // Who would start the game now, and what the user chose. Null is automatic.
+  launcher?: MinecraftLauncher | null;
+  launcherChoice?: MinecraftLauncher | null;
+  launchProblem?: string | null;
+  // What LGMod does differently from the instance's own launcher.
+  launchNotes?: string[];
+  // What the instance's own launcher sets where runtimeSettings is automatic.
+  launcherSettings?: MinecraftRuntimeSettings;
+  adoptionOperation?: string | null;
+  manualDownloads?: ManualDownload[];
+  manualLinks?: { name: string; url: string }[];
+};
+
+export type MinecraftLauncher = "direct" | "prism";
+
+/** A modpack file that only the user can download. */
+export type ManualDownload = {
+  id: string;
+  projectId: number;
+  fileId: number;
+  name: string | null;
+  filename: string | null;
+  sha1: string | null;
+  url: string;
+  required: boolean;
+  reason: string;
+};
+
+export type MinecraftModpack = {
+  format: "modrinth" | "curseforge";
+  name: string;
+  version: string;
+  minecraftVersion: string;
+  loader: string;
+  loaderVersion: string;
+  fileCount: number;
+  optionalFiles: string[];
+  notes: string[];
+};
+
+export type CurseForgeKeyStatus = {
+  storage: "" | "keyring" | "file" | "environment";
+  storageConfirmationRequired: boolean;
+  detail: string;
 };
 
 export type MinecraftAccount = {
@@ -410,6 +454,18 @@ export type DesktopCommandMap = {
   start_minecraft_launch: {
     args: { gameId: GameId; instancesDirectory: string; offline: boolean };
     result: { operation: OperationSummary | null; offlineReason: string };
+  };
+  start_minecraft_adoption: {
+    args: { gameId: GameId; instancesDirectory: string; instanceDirectory: string; moveFiles: boolean };
+    result: OperationSummary;
+  };
+  preview_minecraft_modpack: { args: { path: string }; result: MinecraftModpack };
+  start_minecraft_modpack_import: { args: { path: string; name: string; skipFiles: string[] }; result: OperationSummary };
+  curse_forge_key: { args: undefined; result: CurseForgeKeyStatus };
+  set_curse_forge_key: { args: { key: string; allowFileStorage: boolean }; result: CurseForgeKeyStatus };
+  open_minecraft_download_page: {
+    args: { gameId: GameId; instancesDirectory: string; downloadId: string | null; link: number | null };
+    result: void;
   };
   minecraft_log: { args: { gameId: GameId; sessionId: string; position: number | null }; result: { start: number; end: number; text: string } };
   minecraft_crash_report: { args: { gameId: GameId; sessionId: string; name: string }; result: { text: string; path: string; shortened: boolean } };
@@ -525,4 +581,6 @@ export type DesktopTransport = {
   sleep(ms: number): Promise<void>;
   dialogs: DialogPort;
   clipboard: ClipboardPort;
+  /** Calls back with the paths of files dropped on the window, until disposed. */
+  onFilesDropped(handler: (paths: string[]) => void): () => void;
 };

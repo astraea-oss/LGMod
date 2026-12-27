@@ -3,8 +3,10 @@ import {MinecraftCover,MinecraftLandscape,OriginBadge} from './MinecraftArt';
 import {deleteMinecraftInstance,instanceColumns,instanceNameColumn,instanceColumnWidth,instanceKey,instanceOwner,instanceState,lastPlayedLabel,normaliseInstancePreferences,readInstancePreferences,saveInstancePreferences,selectInstances,type MinecraftInstance,type MinecraftSnapshot,type InstancePreferences,type InstanceColumn,type InstanceResizableColumnId} from './minecraft.ts';
 import {javaLabel} from './minecraft-instances.ts';
 import {NewInstanceDialog} from './MinecraftInstanceForm';
+import {isModpack,modpackFilter} from './minecraft-import.ts';
+import {ImportModpackDialog} from './MinecraftImport';
 import {tauriTransport} from './tauri-adapter.ts';
-import type {DesktopTransport} from './transport.ts';
+import type {DesktopTransport,GameId} from './transport.ts';
 import './minecraft.css';
 import {MinecraftWorkspace} from './MinecraftWorkspace';
 import {InstanceTableMenu} from './InstanceTableMenu';
@@ -34,7 +36,7 @@ export function MinecraftLibrary({snapshot,loading,error,onRefresh,transport=tau
   const [instanceTab,setInstanceTab]=useState('overview');
   useEffect(()=>setInstanceTab('overview'),[selectedKey]);
   const searchInput=useRef<HTMLInputElement>(null);
-  const [choosing,setChoosing]=useState(false),[creating,setCreating]=useState(false);
+  const [choosing,setChoosing]=useState(false),[creating,setCreating]=useState(false),[modpack,setModpack]=useState<string|null>(null);
   const resizeHelp=useId();
   const resizing=useRef<{id:InstanceResizableColumnId;x:number;width:number}|null>(null);
   const refresh=()=>onRefresh(preferences.root);
@@ -69,6 +71,19 @@ export function MinecraftLibrary({snapshot,loading,error,onRefresh,transport=tau
     setCreating(false);setDeletionNotice('');setQuery('');setFilter('all');setLoader('all');
     if(await refresh())setSelectedKey(instanceKey(instance));
   };
+  // The new instance may be the only one left of an adopted one.
+  const createdElsewhere=async({gameId,message}:{gameId:GameId;message:string})=>{
+    setModpack(null);setQuery('');setFilter('all');setLoader('all');setDeletionNotice(message);
+    const instance=(await refresh())?.instances.find(item=>item.gameId===gameId);
+    setSelectedKey(instance?instanceKey(instance):null);
+  };
+  const chooseModpack=async()=>{
+    setFolderError('');
+    try {const path=await transport.dialogs.open({multiple:false,directory:false,title:'Choose a modpack',filters:[modpackFilter]});if(typeof path==='string')setModpack(path);}
+    catch(failure){setFolderError(String(failure));}
+  };
+  const acceptsModpacks=selectedKey===null&&!creating&&modpack===null&&deleting===null;
+  useEffect(()=>acceptsModpacks?transport.onFilesDropped(paths=>{const pack=paths.find(isModpack);if(pack){setFolderError('');setModpack(pack);}else setFolderError('Drop a .mrpack or a CurseForge .zip here to import it.');}):undefined,[acceptsModpacks,transport]);
   const instances:MinecraftInstance[]=(snapshot?.instances??[]).filter(instance=>!deletedKeys.includes(instanceKey(instance)));
   const folderDetected=instances.some(instance=>instance.origin!=='native')||(snapshot?.issues.length??0)>0;
   const folderActionLabel=folderDetected?'Change folder':'Find instances';
@@ -119,9 +134,9 @@ export function MinecraftLibrary({snapshot,loading,error,onRefresh,transport=tau
     {deletionNotice&&<p className="mc-deletion-notice" role="status">{deletionNotice}</p>}
     {missingSelection&&<div className="mc-error" role="status"><span>This instance is no longer available in the selected folder.</span><button className="button small" onClick={()=>setSelectedKey(null)}>All instances</button></div>}
     {selected?<>
-      <MinecraftWorkspace key={instanceKey(selected)} instance={selected} instancesDirectory={snapshot?.instancesDirectory||preferences.root||''} tab={instanceTab} onTabChange={setInstanceTab} onArchive={()=>archive(selected)} onChanged={refresh} transport={transport}/>
+      <MinecraftWorkspace key={instanceKey(selected)} instance={selected} instancesDirectory={snapshot?.instancesDirectory||preferences.root||''} tab={instanceTab} onTabChange={setInstanceTab} onArchive={()=>archive(selected)} onChanged={refresh} onAdopted={result=>void createdElsewhere(result)} transport={transport}/>
     </>:<>
-      <div className="mc-toolbar"><label className="search"><Search/><input ref={searchInput} aria-label="Search Minecraft instances" placeholder="Search instances" value={query} onChange={event=>setQuery(event.target.value)}/></label><button className="button icon" data-tooltip="Refresh instances" aria-label="Refresh instances" disabled={loading||deleting!==null} onClick={()=>void refresh()}><Refresh/></button><select className="mod-filter mc-loader-filter" aria-label="Filter by loader" value={loader} onChange={event=>setLoader(event.target.value)}><option value="all">All loaders</option>{[...new Set(instances.map(instance=>instance.loader))].sort().map(name=><option key={name}>{name}</option>)}</select><span className="spacer"/><button className="button" disabled={choosing||deleting!==null} onClick={()=>void connect()} data-tooltip="Choose a Prism or CurseForge instances folder">{choosing?'Choosing…':folderActionLabel}</button><button className="button primary" disabled={deleting!==null} onClick={()=>setCreating(true)}><Plus/>New instance</button><MinecraftAccountButton transport={transport}/></div>
+      <div className="mc-toolbar"><label className="search"><Search/><input ref={searchInput} aria-label="Search Minecraft instances" placeholder="Search instances" value={query} onChange={event=>setQuery(event.target.value)}/></label><button className="button icon" data-tooltip="Refresh instances" aria-label="Refresh instances" disabled={loading||deleting!==null} onClick={()=>void refresh()}><Refresh/></button><select className="mod-filter mc-loader-filter" aria-label="Filter by loader" value={loader} onChange={event=>setLoader(event.target.value)}><option value="all">All loaders</option>{[...new Set(instances.map(instance=>instance.loader))].sort().map(name=><option key={name}>{name}</option>)}</select><span className="spacer"/><button className="button" disabled={choosing||deleting!==null} onClick={()=>void connect()} data-tooltip="Choose a Prism or CurseForge instances folder">{choosing?'Choosing…':folderActionLabel}</button><button className="button" disabled={deleting!==null} onClick={()=>void chooseModpack()} data-tooltip="Import a .mrpack or a CurseForge .zip">Import modpack</button><button className="button primary" disabled={deleting!==null} onClick={()=>setCreating(true)}><Plus/>New instance</button><MinecraftAccountButton transport={transport}/></div>
       <nav className="mc-filters" aria-label="Instance filters">{[['all','All instances'],['pinned','Pinned'],['review','Needs review'],['archived','Archived']].map(([value,label])=><button key={value} className={filter===value?'active':''} aria-pressed={filter===value} onClick={()=>setFilter(value)}>{label}</button>)}<span className="spacer"/><select className="mc-group" aria-label="Group instances" value={group} onChange={event=>setGroup(event.target.value)}><option value="none">No grouping</option><option value="loader">By loader</option></select></nav>
       {snapshot&&!!snapshot.issues.length&&<details className="mc-discovery-issues"><summary>{snapshot.issues.length} {snapshot.issues.length===1?'instance needs':'instances need'} review</summary>{snapshot.issues.map(issue=><p key={`${issue.instanceId}:${issue.detail}`}><strong>{issue.instanceId}</strong> · {issue.detail}</p>)}</details>}
       <div className="mc-table-wrap"><div className="mc-table-scroll" role="region" aria-label="Minecraft instance table; scroll horizontally for additional columns" tabIndex={0} onKeyDown={event=>{if(event.target!==event.currentTarget||!['ArrowLeft','ArrowRight'].includes(event.key))return;event.preventDefault();event.currentTarget.scrollBy({left:event.key==='ArrowLeft'?-80:80});}}>
@@ -135,6 +150,7 @@ export function MinecraftLibrary({snapshot,loading,error,onRefresh,transport=tau
       {!visible.length&&<div className="empty mc-empty" role="status"><strong>{loading?'Reading instances…':query||loader!=='all'?'No matching instances':filter==='archived'?'No archived instances':filter==='pinned'?'No pinned instances':filter==='review'?'No instances need review':'No Minecraft instances found'}</strong>{!loading&&filter==='all'&&!query&&loader==='all'&&<><span>Create one here, or use the ones you have in Prism or CurseForge.</span><button className="button primary" disabled={deleting!==null} onClick={()=>setCreating(true)}><Plus/>New instance</button><button className="button" disabled={choosing||deleting!==null} onClick={()=>void connect()}>{folderActionLabel}</button></>}</div>}</div>
       {snapshot&&<details className="mc-discovery-source"><summary>External instances folder</summary><code>{snapshot.instancesDirectory}</code>{preferences.root&&<button className="button small ghost" onClick={()=>changeRoot(null)}>Use default folder</button>}</details>}
     </>}
+    {modpack!==null&&<ImportModpackDialog key={modpack} path={modpack} transport={transport} onCancel={()=>setModpack(null)} onImported={result=>void createdElsewhere(result)}/>}
     {creating&&<NewInstanceDialog transport={transport} onCancel={()=>setCreating(false)} onCreated={instance=>void created(instance)}/>}
   </div>;
 }

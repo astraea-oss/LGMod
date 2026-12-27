@@ -21,7 +21,10 @@ it when needed, Add mod and overflow actions. Preparation after the initial plan
 lives under Prepare again. Return through All instances; do not add an instance
 selection dropdown or a separate right-aligned Play in Prism toolbar.
 
-Java detection, selection and downloads are described in [Java runtimes](java.md).
+Java detection, selection and downloads are described in [Java runtimes](java.md),
+playing and adopting instances of other launchers in
+[Prism and CurseForge instances](external-instances.md), and imports in
+[Modpacks](modpacks.md).
 
 ## First slice: read-only discovery (implemented)
 
@@ -242,6 +245,9 @@ were removed afterwards.
   settings profiles.
 
 ## Prism projection and Play (implemented)
+
+This describes instances that are set to start through Prism. By default LGMod
+[starts them itself](external-instances.md).
 
 - One independent `lgmfs --minecraft-session` process owns a session's mounts
   and lifetime monitor. It reserves the full instance before mounting the existing

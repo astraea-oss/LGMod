@@ -1,10 +1,11 @@
 # Direct launch
 
-LGMod starts its own (native) Minecraft Instances without another launcher. It
+LGMod starts Minecraft Instances without another launcher: its own, and those of
+[Prism and CurseForge](external-instances.md) in place. It
 downloads the game from Mojang, mounts the loadout and runs `java`. Vanilla,
 [Fabric, Quilt](fabric-quilt.md), [Forge and NeoForge](forge-neoforge.md)
 instances work today. Those with a loader version that is not supported are
-refused with a message. Prism instances still start through Prism.
+refused with a message.
 
 A launch needs a signed-in [Minecraft Account](accounts.md) whose ownership was
 verified. If Microsoft cannot be reached, LGMod asks whether to play offline. It

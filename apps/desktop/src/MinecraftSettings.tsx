@@ -1,29 +1,32 @@
 import { useState, type FormEvent } from "react";
 import { JavaRuntimePicker } from "./JavaRuntimes";
 import { InstanceFields } from "./MinecraftInstanceForm";
-import { instanceOwner, type MinecraftInstance } from "./minecraft.ts";
+import { instanceOwner, runMinecraftWorkspaceAction, type MinecraftInstance } from "./minecraft.ts";
 import {
   instanceDraft,
   instanceDraftProblem,
   memoryRange,
   runtimeDraft,
   runtimeSettingsFrom,
+  runtimeSettingsSummary,
   saveRuntimeSettings,
   updateMinecraftInstance,
 } from "./minecraft-instances.ts";
-import type { DesktopTransport, MinecraftRuntimeSettings } from "./transport.ts";
+import type { DesktopTransport, MinecraftRuntimeSettings, MinecraftWorkspaceSnapshot } from "./transport.ts";
 
 type Shared = { instance: MinecraftInstance; locked: boolean; transport: DesktopTransport; onSaved: () => Promise<unknown> };
 
-export function MinecraftSettings({ settings, systemMemoryMb, instancesDirectory, ...shared }: Shared & {
-  settings: MinecraftRuntimeSettings | undefined; systemMemoryMb: number | null; instancesDirectory: string;
+export function MinecraftSettings({ snapshot, instancesDirectory, ...shared }: Shared & {
+  snapshot: MinecraftWorkspaceSnapshot | null; instancesDirectory: string;
 }) {
+  const settings = snapshot?.runtimeSettings, systemMemoryMb = snapshot?.systemMemoryMb ?? null;
   const { instance } = shared;
   // Remounting on a saved change drops the draft it replaced.
   return <section id="mc-settings" role="tabpanel" aria-label="Instance settings" className="mc-workspace-panel mc-settings">
     {instance.capabilities.canEditMetadata && <MetadataForm key={JSON.stringify(instanceDraft(instance))} {...shared} />}
+    {snapshot && instance.capabilities.canLaunchPrism && <LauncherForm key={snapshot.launcherChoice} {...shared} snapshot={snapshot} instancesDirectory={instancesDirectory} />}
     {settings
-      ? <RuntimeForm key={JSON.stringify(settings)} {...shared} settings={settings} systemMemoryMb={systemMemoryMb} instancesDirectory={instancesDirectory} />
+      ? <RuntimeForm key={JSON.stringify(settings)} {...shared} settings={settings} fallback={snapshot?.launcherSettings} systemMemoryMb={systemMemoryMb} instancesDirectory={instancesDirectory} />
       : <div className="empty mc-empty" role="status">Reading settings…</div>}
   </section>;
 }
@@ -56,8 +59,27 @@ function MetadataForm({ instance, locked, transport, onSaved }: Shared) {
   </form>;
 }
 
-function RuntimeForm({ instance, locked, transport, onSaved, settings, systemMemoryMb, instancesDirectory }: Shared & {
-  settings: MinecraftRuntimeSettings; systemMemoryMb: number | null; instancesDirectory: string;
+function LauncherForm({ instance, locked, transport, onSaved, snapshot, instancesDirectory }: Shared & {
+  snapshot: MinecraftWorkspaceSnapshot; instancesDirectory: string;
+}) {
+  const saved = snapshot.launcherChoice ?? "";
+  const [choice, setChoice] = useState<string>(saved);
+  const { saving, error, save } = useSave(onSaved);
+  return <form className="mc-settings-form" aria-labelledby="mc-launcher-heading" onSubmit={(event) => void save(() => runMinecraftWorkspaceAction(transport, instance.gameId, instancesDirectory, "set_launcher", { name: choice }))(event)}>
+    <h2 id="mc-launcher-heading">Launcher</h2>
+    <label className="field"><span>Start this instance with</span><select value={choice} disabled={locked || saving} onChange={(event) => setChoice(event.target.value)}>
+      <option value="">Automatic — LGMod, or Prism where LGMod can’t</option>
+      <option value="direct">LGMod</option>
+      <option value="prism">Prism</option>
+    </select></label>
+    <p className="muted">LGMod starts the game itself, in the instance’s own folder and without Prism. Starting it through Prism needs Prism installed. After a change, prepare the loadout again.</p>
+    {error && <p className="error-text" role="alert">{error}</p>}
+    <div className="row"><button type="submit" className="button" disabled={locked || saving || choice === saved}>{saving ? "Saving…" : "Save launcher"}</button></div>
+  </form>;
+}
+
+function RuntimeForm({ instance, locked, transport, onSaved, settings, fallback, systemMemoryMb, instancesDirectory }: Shared & {
+  settings: MinecraftRuntimeSettings; fallback: MinecraftRuntimeSettings | undefined; systemMemoryMb: number | null; instancesDirectory: string;
 }) {
   const saved = runtimeDraft(settings);
   const [draft, setDraft] = useState(saved);
@@ -65,6 +87,7 @@ function RuntimeForm({ instance, locked, transport, onSaved, settings, systemMem
   const disabled = locked || saving;
   const changed = JSON.stringify(draft) !== JSON.stringify(saved);
   const owner = instanceOwner(instance);
+  const inherited = fallback && runtimeSettingsSummary(fallback);
   const memory = (key: "minMemoryMb" | "maxMemoryMb", label: string) => {
     const value = draft[key], range = memoryRange(systemMemoryMb, value ?? settings[key]);
     const usual = key === "maxMemoryMb" ? Math.min(4096, range.max) : 1024;
@@ -76,7 +99,7 @@ function RuntimeForm({ instance, locked, transport, onSaved, settings, systemMem
   };
   return <form className="mc-settings-form" aria-labelledby="mc-runtime-heading" onSubmit={(event) => void save(() => saveRuntimeSettings(transport, instance.gameId, instancesDirectory, runtimeSettingsFrom(draft)))(event)}>
     <h2 id="mc-runtime-heading">Java and window</h2>
-    {instance.origin !== "native" && <p className="muted">These settings are stored in LGMod. {owner}’s own files stay unchanged, and launches through {owner} keep using its settings.</p>}
+    {instance.origin !== "native" && <p className="muted">These settings are stored in LGMod and apply when LGMod starts the game. {owner}’s own files stay unchanged. {inherited ? `Where a setting is automatic, ${owner}’s applies: ${inherited}.` : ""}</p>}
     <JavaRuntimePicker transport={transport} minecraftVersion={instance.minecraftVersion} value={draft.javaPath} disabled={disabled} onChange={(javaPath) => setDraft((current) => ({ ...current, javaPath }))} />
     {memory("minMemoryMb", "Minimum memory")}
     {memory("maxMemoryMb", "Maximum memory")}

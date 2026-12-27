@@ -11,7 +11,7 @@ import {
   instanceOwner,
   instanceState,
   lastPlayedLabel,
-  launchUnavailableReason,
+  launcherLabel,
   loadMinecraftLibrary,
   minecraftLibraryPreferenceKey,
   minecraftModColumns,
@@ -68,9 +68,7 @@ test("instances are labelled and gated by origin", () => {
   const all = [native, pack("b", "Prism"), curseforge("c", "CurseForge")];
   assert.deepEqual(all.map(instanceOwner), ["LGMod", "Prism", "CurseForge"]);
   assert.deepEqual(all.map(instanceState), ["Native", "External", "External"]);
-  assert.match(launchUnavailableReason(all[1]), /Prism Launcher is unavailable/);
-  assert.doesNotMatch(launchUnavailableReason(native), /Prism/);
-  assert.doesNotMatch(launchUnavailableReason(all[2]), /Prism/);
+  assert.deepEqual(["direct", "prism", null].map((launcher) => launcherLabel(launcher as "direct" | "prism" | null)), ["LGMod", "Prism", "Unavailable"]);
 });
 
 test("Prism identities, not display names or bare numeric IDs, scope view state", () => {

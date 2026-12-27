@@ -16,6 +16,8 @@ $XDG_DATA_HOME/lgmod/minecraft/instances/<id>/
   needing review instead of sharing another instance's identity.
 - Creation happens in a hidden staging folder that is renamed into place. The
   next creation removes leftovers of an interrupted one.
+- [Adopting](external-instances.md) and [importing a modpack](modpacks.md) fill
+  such a staging folder first. The daemon removes leftovers when it starts.
 - Deleting moves the whole folder to the system Trash. The workspace row stays,
   so restoring the folder restores the loadout.
 
@@ -26,8 +28,10 @@ every origin. Unset means automatic. Native instances keep them in
 `instance.json`; Prism and CurseForge instances keep them in LGMod's workspace
 document, and their launcher files are never written.
 
-Launches through Prism use Prism's settings. LGMod's settings take effect with
-[direct launches](direct-launch.md).
+LGMod's settings take effect with [direct launches](direct-launch.md). Where they
+leave something open, the settings of the
+[instance's own launcher](external-instances.md) apply. Launches through Prism use
+Prism's settings only.
 
 `-Xms`/`-Xmx`, class path, `-jar`, module and `@file` arguments are refused,
 because memory has its own settings and the launch supplies the rest.
