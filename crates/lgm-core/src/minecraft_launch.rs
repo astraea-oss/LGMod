@@ -61,6 +61,8 @@ pub struct Launch<'a> {
     /// resources in very old versions.
     pub named_assets: &'a Path,
     pub natives_directory: &'a Path,
+    /// For versions whose metadata names one.
+    pub log_configuration: Option<&'a Path>,
 }
 
 fn text(path: &Path) -> Result<&str> {
@@ -72,6 +74,7 @@ impl Launch<'_> {
     pub fn command(&self) -> Result<DirectLaunch> {
         let needs = self.requirements;
         let settings = self.settings;
+        settings.ensure_checked_output()?;
         let libraries = self.cache.libraries();
         let mut class_path = Vec::new();
         for library in needs.libraries.iter().chain([&needs.client]) {
@@ -144,9 +147,8 @@ impl Launch<'_> {
         ] {
             jvm_arguments.extend(value.map(|megabytes| format!("{flag}{megabytes}M")));
         }
-        if let Some(logging) = &needs.logging {
-            let path = self.cache.log_configuration(&logging.id);
-            jvm_arguments.push(logging.argument.replace("${path}", text(&path)?));
+        if let (Some(logging), Some(path)) = (&needs.logging, self.log_configuration) {
+            jvm_arguments.push(logging.argument.replace("${path}", text(path)?));
         }
         for argument in &needs.jvm_arguments {
             jvm_arguments.push(substitute(argument, common)?);
@@ -332,6 +334,11 @@ mod tests {
                 game_directory: Path::new("/games/my pack/minecraft"),
                 named_assets: Path::new("/assets/virtual/legacy"),
                 natives_directory: &data.join("natives"),
+                log_configuration: requirements
+                    .logging
+                    .as_ref()
+                    .map(|logging| cache.log_configuration(&logging.id))
+                    .as_deref(),
             }
             .command()
         }

@@ -18,6 +18,7 @@ use lgm_core::{
     minecraft::plain_file,
     minecraft_cache::{AssetLayout, Assets, Cache},
     minecraft_instance::ModLoader,
+    minecraft_log_filter::without_credentials,
     minecraft_profile::{Environment, Library, Profile, Requirements},
     paths::AppPaths,
 };
@@ -263,6 +264,7 @@ pub struct Installed {
     /// The Java the instance chose itself, if any.
     pub java_override: Option<PathBuf>,
     pub named_assets: PathBuf,
+    pub log_configuration: Option<PathBuf>,
 }
 
 /// One installation, with its progress and cancellation.
@@ -334,6 +336,11 @@ impl Installer {
             });
         }
         self.files(metadata, "Downloading game metadata").await?;
+        let log_configuration = needs
+            .logging
+            .as_ref()
+            .map(|logging| self.log_configuration(&logging.id))
+            .transpose()?;
         let assets = Assets::parse(&read(&self.cache.asset_index(&needs.asset_index.id))?)?;
         let mut files = needs
             .libraries
@@ -365,7 +372,23 @@ impl Installer {
             java,
             java_override,
             named_assets,
+            log_configuration,
         })
+    }
+
+    /// Written again every time, so that a changed copy never lasts.
+    fn log_configuration(&self, id: &str) -> Result<PathBuf> {
+        let original = self.cache.log_configuration(id);
+        let text = String::from_utf8(read(&original)?)?;
+        let Some(filtered) = without_credentials(&text) else {
+            tracing::warn!(%id, "the game's log configuration is new; its log is only cleaned afterwards");
+            return Ok(original);
+        };
+        let target = self.cache.filtered_log_configuration(id);
+        let staging = self.cache.downloads().join(Uuid::new_v4().to_string());
+        fs::write(&staging, filtered)?;
+        fs::rename(&staging, &target)?;
+        Ok(target)
     }
 
     pub fn library(&self, library: &Library) -> File {

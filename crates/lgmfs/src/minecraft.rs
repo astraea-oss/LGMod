@@ -2,7 +2,7 @@
 use crate::{
     manifest::{EntrySource, MANIFEST_VERSION, ProjectionEntry, ProjectionManifest},
     minecraft_game::{self, Game},
-    minecraft_reports,
+    minecraft_reports::{self, Unchecked},
     mountinfo::{identity_for, verify_lgm_mount},
     projection::ProjectionFs,
     reservation::ReservationStore,
@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use fs2::FileExt;
 use lgm_core::{
     baseline::hash_file,
-    credentials::Secret,
+    credentials::{Redactor, Secret},
     integration::LaunchMode,
     minecraft_launch::DirectLaunch,
     minecraft_session::{self as runtime, Plan, Session},
@@ -32,7 +32,9 @@ fn publish(plan: &Plan, state: &mut Session) -> Result<()> {
     state.updated_at = runtime::now();
     lgm_core::session_report::write_atomic(&plan.session_dir.join("minecraft-state.json"), state)
 }
-pub fn recover(plan: &Plan) -> Result<()> {
+/// Ends a session: removes tokens from the game's files, unmounts, and gives
+/// the instance back. Returns which files could not be checked.
+pub fn recover(plan: &Plan, redactor: &Redactor) -> Result<Unchecked> {
     if !runtime::java_processes(
         plan.instance
             .game_directory
@@ -43,7 +45,7 @@ pub fn recover(plan: &Plan) -> Result<()> {
     {
         bail!("Minecraft is still running");
     }
-    minecraft_reports::redact_after_worker(plan);
+    let unchecked = minecraft_reports::redact_session(plan, redactor);
     for root in plan.roots.iter().rev() {
         if identity_for(&root.root)?.is_some() {
             verify_lgm_mount(&root.root, &plan.session_id, &plan.token)?;
@@ -70,7 +72,12 @@ pub fn recover(plan: &Plan) -> Result<()> {
         let _ = fs::remove_dir_all(&direct.natives_directory);
     }
     ReservationStore::open(&plan.reservation_dir)?.release(&plan.session_id, &plan.token)?;
-    Ok(())
+    Ok(unchecked)
+}
+fn known(game: &Option<Game>) -> Redactor {
+    game.as_ref()
+        .map(|game| game.redactor().clone())
+        .unwrap_or_default()
 }
 const CREATED_ROOTS: &str = "minecraft-created-roots.json";
 /// Creates the missing folders to mount over, and remembers exactly those.
@@ -461,7 +468,7 @@ pub fn run(path: &Path, expected_hash: &str) -> Result<()> {
         }
         state.state = "draining".into();
         publish(&plan, &mut state)?;
-        recover(&plan)?;
+        let unchecked = recover(&plan, &known(&game))?;
         // Complete hash validation after unmount detects changes through retained external handles.
         for root in &plan.roots {
             let intact = if root.create {
@@ -477,15 +484,16 @@ pub fn run(path: &Path, expected_hash: &str) -> Result<()> {
         }
         state.state = "finished".into();
         state.detail = format!(
-            "{}; original mod/pack files are visible. Worlds and settings remain in the instance.",
-            minecraft_game::ending(&state)
+            "{}; original mod/pack files are visible. Worlds and settings remain in the instance{}.",
+            minecraft_game::ending(&state),
+            unchecked.warning()
         );
         publish(&plan, &mut state)?;
         Ok(())
     })();
     if let Err(error) = result {
         let launched = state.launch_requested;
-        if !launched && recover(&plan).is_ok() {
+        if !launched && recover(&plan, &known(&game)).is_ok() {
             state.state = "failed".into();
         } else {
             state.state = "recovery_required".into();
@@ -501,11 +509,13 @@ pub fn run(path: &Path, expected_hash: &str) -> Result<()> {
                     let _ = game.poll(&plan, &mut state);
                 }
                 if plan.session_dir.join("minecraft-recover.json").is_file() {
-                    match recover(&plan) {
-                        Ok(()) => {
+                    match recover(&plan, &known(&game)) {
+                        Ok(unchecked) => {
                             state.state = "finished".into();
-                            state.detail =
-                                "Interrupted session recovered; original files are visible".into();
+                            state.detail = format!(
+                                "Interrupted session recovered; original files are visible{}",
+                                unchecked.warning()
+                            );
                             publish(&plan, &mut state)?;
                             break;
                         }

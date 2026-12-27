@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use lgm_core::{
     baseline::{ObservedBaseline, hash_file},
-    credentials::Secret,
+    credentials::{Redactor, Secret},
     game_id::GameId,
     java_runtime::Requirement,
     minecraft::{self, Inventory, Jar, ModMetadata},
@@ -1394,8 +1394,16 @@ pub fn execute(
                     &true,
                 )?;
             } else {
-                lgmfs::minecraft::recover(&plan)?;
-                let recovered=Session{state:"finished".into(),detail:"Interrupted session recovered; original instance files are visible. No captured state was published.".into(),updated_at:runtime::now(),..session};
+                let unchecked = lgmfs::minecraft::recover(&plan, &Redactor::default())?;
+                let recovered = Session {
+                    state: "finished".into(),
+                    detail: format!(
+                        "Interrupted session recovered; original instance files are visible. No captured state was published{}.",
+                        unchecked.warning()
+                    ),
+                    updated_at: runtime::now(),
+                    ..session
+                };
                 lgm_core::session_report::write_atomic(
                     &plan.session_dir.join("minecraft-state.json"),
                     &recovered,

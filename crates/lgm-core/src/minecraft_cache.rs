@@ -65,6 +65,12 @@ impl Cache {
     pub fn log_configuration(&self, id: &str) -> PathBuf {
         self.assets().join("log_configs").join(id)
     }
+    /// The same, changed by LGMod to leave out credentials.
+    pub fn filtered_log_configuration(&self, id: &str) -> PathBuf {
+        self.assets()
+            .join("log_configs")
+            .join(format!("lgmod-{id}"))
+    }
     pub fn asset_index(&self, id: &str) -> PathBuf {
         self.assets().join("indexes").join(format!("{id}.json"))
     }

@@ -153,8 +153,15 @@ impl Game {
             .as_ref()
             .context("Game directory missing")?;
         state.crash_reports = minecraft_reports::crash_reports(game, self.started);
+        // As early as possible. The end of the session checks everything again,
+        // and reports what could not be checked.
         minecraft_reports::redact(game, self.started, &self.redactor);
         Ok(true)
+    }
+
+    /// Knows this session's token.
+    pub fn redactor(&self) -> &Redactor {
+        &self.redactor
     }
 }
 

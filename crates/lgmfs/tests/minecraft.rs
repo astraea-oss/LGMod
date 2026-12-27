@@ -310,7 +310,7 @@ fn killed_worker_retains_reservation_and_identity_checked_recovery_waits_for_jav
             .unwrap()
             .is_empty()
     );
-    assert!(lgmfs::minecraft::recover(&fixture.plan).is_err());
+    assert!(lgmfs::minecraft::recover(&fixture.plan, &Default::default()).is_err());
     let game = state.game.unwrap();
     unsafe {
         libc::kill(game.pid as i32, libc::SIGKILL);
@@ -320,7 +320,7 @@ fn killed_worker_retains_reservation_and_identity_checked_recovery_waits_for_jav
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     }
-    lgmfs::minecraft::recover(&fixture.plan).unwrap();
+    lgmfs::minecraft::recover(&fixture.plan, &Default::default()).unwrap();
     fixture.original();
 }
 #[test]

@@ -207,6 +207,27 @@ async fn everything_is_installed_once_verified_and_shared() {
 }
 
 #[tokio::test]
+async fn the_game_gets_a_log_configuration_that_leaves_out_credentials() {
+    const MOJANGS: &str = include_str!("../../lgm-core/tests/fixtures/minecraft/client-1.21.2.xml");
+    let world = World::new();
+    world.publish(|version| {
+        let mut logging = world.file("/log.xml", MOJANGS);
+        logging["id"] = json!("client.xml");
+        version["logging"]["client"]["file"] = logging;
+    });
+    for _ in 0..2 {
+        let installed = world.install().await.unwrap();
+        let path = installed.log_configuration.unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("%replace{"), "{text}");
+        // Mojang's own stays as it was published.
+        let original = world.cache().log_configuration("client.xml");
+        assert_eq!(fs::read_to_string(original).unwrap(), MOJANGS);
+        fs::write(path, "changed").unwrap();
+    }
+}
+
+#[tokio::test]
 async fn an_installed_version_starts_without_a_connection() {
     let world = World::new();
     world.install().await.unwrap();

@@ -133,6 +133,7 @@ pub fn command(
             .context("Game directory is missing")?,
         named_assets: &installed.named_assets,
         natives_directory: &session_directory.join("natives"),
+        log_configuration: installed.log_configuration.as_deref(),
     }
     .command()
 }

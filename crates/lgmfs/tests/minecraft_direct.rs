@@ -343,6 +343,36 @@ sleep 1
     assert!(manifest.unwrap().last_played > 0);
 }
 
+/// What Log4j does at midnight, and a user with their logs elsewhere.
+#[test]
+#[ignore = "requires /dev/fuse, fusermount3 and cc; isolated fixture only"]
+fn a_packed_log_loses_the_token_and_an_unchecked_one_is_in_the_result() {
+    let mut fixture = Fixture::new(
+        r#"
+token=$(sed -n '/accessToken/{n;s/"//g;p}' "$ARGUMENT_FILE")
+echo "(Session ID is $token)" | gzip > logs/2026-12-27-1.log.gz
+sleep 1
+"#,
+    );
+    let elsewhere = fixture.root.path().join("crashes");
+    fs::rename(fixture.game().join("crash-reports"), &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, fixture.game().join("crash-reports")).unwrap();
+    fixture.start();
+    let finished = fixture.wait("finished");
+    let text = Command::new("gzip")
+        .arg("-dc")
+        .arg(fixture.game().join("logs/2026-12-27-1.log.gz"))
+        .output()
+        .unwrap();
+    assert_eq!(text.stdout, b"(Session ID is [redacted])\n");
+    assert!(
+        finished.detail.contains("could not check these")
+            && finished.detail.contains("crash-reports (it is a link"),
+        "{finished:?}"
+    );
+    fixture.assert_released();
+}
+
 #[test]
 #[ignore = "requires /dev/fuse, fusermount3 and cc; isolated fixture only"]
 fn an_external_instance_plays_in_place_and_keeps_none_of_the_mount_folders() {
@@ -375,7 +405,7 @@ fn folders_made_for_a_session_are_removed_by_recovery_but_foreign_ones_stay() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     }
-    lgmfs::minecraft::recover(&fixture.plan).unwrap();
+    lgmfs::minecraft::recover(&fixture.plan, &Default::default()).unwrap();
     fixture.assert_no_folder_left();
 
     // Created by someone else between preparing and starting.
@@ -493,7 +523,7 @@ fn a_dead_worker_leaves_the_game_running_and_recovery_waits_for_it() {
     worker.wait().unwrap();
     std::thread::sleep(Duration::from_millis(500));
     assert!(runtime::alive(&game));
-    let error = lgmfs::minecraft::recover(&fixture.plan).unwrap_err();
+    let error = lgmfs::minecraft::recover(&fixture.plan, &Default::default()).unwrap_err();
     assert!(error.to_string().contains("still running"), "{error:#}");
     let reservations = ReservationStore::open(&fixture.plan.reservation_dir).unwrap();
     assert!(!reservations.list().unwrap().is_empty());
@@ -505,7 +535,7 @@ fn a_dead_worker_leaves_the_game_running_and_recovery_waits_for_it() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     }
-    lgmfs::minecraft::recover(&fixture.plan).unwrap();
+    lgmfs::minecraft::recover(&fixture.plan, &Default::default()).unwrap();
     fixture.assert_released();
 }
 
@@ -545,7 +575,7 @@ printf 'caf\351\naccessToken=%s\n' "$token" > logs/latin1.log
     }
     assert!(fixture.read("hs_err_pid42.log").contains(TOKEN));
 
-    lgmfs::minecraft::recover(&fixture.plan).unwrap();
+    lgmfs::minecraft::recover(&fixture.plan, &Default::default()).unwrap();
     fixture.assert_token_saved_nowhere(&[]);
     assert_eq!(
         fixture.read("hs_err_pid42.log"),
