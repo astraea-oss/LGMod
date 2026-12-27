@@ -31,6 +31,18 @@ pub(super) struct CrashReport {
 }
 
 #[tauri::command]
+pub(super) fn open_forge_support_page() -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg("https://www.patreon.com/LexManos/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("Open Forge's support page: {error}"))?;
+    Ok(())
+}
+
+#[tauri::command]
 pub(super) async fn start_minecraft_launch(
     game_id: GameId,
     instances_directory: String,

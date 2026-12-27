@@ -1937,6 +1937,7 @@ pub fn run() {
             java::java_runtimes,
             java::resolve_java_runtime,
             java::download_java_runtime,
+            launch::open_forge_support_page,
             launch::start_minecraft_launch,
             launch::minecraft_log,
             launch::minecraft_crash_report,

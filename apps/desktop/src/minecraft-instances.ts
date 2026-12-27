@@ -88,6 +88,12 @@ export async function loadLoaderVersions(
   return list.available ? list.versions : null;
 }
 
+/** Forge asks launchers that download it automatically to show this. */
+export const forgeSupportPage = "https://www.patreon.com/LexManos/";
+export function openForgeSupportPage(transport: DesktopTransport): Promise<void> {
+  return transport.invoke("open_forge_support_page");
+}
+
 // --- Runtime settings for instances of every origin ---
 
 /** One argument per word; quotes keep spaces together. Backslashes are literal. */
