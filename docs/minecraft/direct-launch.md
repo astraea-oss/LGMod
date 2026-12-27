@@ -88,3 +88,7 @@ Run it on a private X display (such as Xvfb), never on the desktop.
 
 Checked this way with software rendering: 1.12.2 (Java 8) and 1.21.1 (Java 21)
 reached their menus, 26.3 (Java 25) its loading screen.
+
+With loaders: Fabric 0.20.1 and Quilt 0.30.2 on 1.21.1, each with Fabric API,
+Mod Menu and Placeholder API, and Fabric 0.20.1 without mods on 26.3 reached the
+welcome screen.
