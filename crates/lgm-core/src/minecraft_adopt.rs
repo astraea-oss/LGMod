@@ -903,7 +903,7 @@ impl Copier<'_> {
             return Err(io::Error::last_os_error()).context("Cannot check the free disk space");
         }
         let status = unsafe { status.assume_init() };
-        let free = status.f_bavail as u64 * status.f_frsize as u64;
+        let free = status.f_bavail * status.f_frsize;
         ensure!(
             free >= self.remaining.saturating_add(SPARE_BYTES),
             "Not enough disk space: the copy needs {} MB, and {} MB are free",

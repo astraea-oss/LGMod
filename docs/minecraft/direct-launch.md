@@ -100,6 +100,10 @@ With loaders, these reached a menu or the welcome screen: Fabric 0.20.1 and Quil
 Just Enough Items; NeoForge on 1.21.1 with Jade. Forge on 1.16.5 (Java 8) and
 NeoForge on 26.3 were stopped at their loading screens.
 
+`LGMOD_LIVE_MODPACK=<file>` imports a modpack first and starts the instance made
+from it. Fabulously Optimized 6.5.0 (`.mrpack`, Fabric on 1.21.1) reached the demo
+title screen this way.
+
 Forge up to 1.12.2 refuses demo mode ("DEMO MODE DETECTED") once the game's
 window is open, so its title screen cannot be checked without an account. It also
 drops `--demo` without a word when that is the last argument, and then starts the

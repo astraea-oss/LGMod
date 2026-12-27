@@ -99,6 +99,8 @@ with tempfile.TemporaryDirectory(prefix='lgmod-prism-session-') as temporary:
         cli('enable', '--mod-id', mod_id, '--enabled', 'false')
         assert cli('apply_configuration', '--mod-id', config_id)['managedMods'][0]['enabled']
         assert not (game / 'mods/example.jar').exists()
+        # Without this, LGMod starts the game itself, which needs an account.
+        cli('set_launcher', '--name', 'prism')
         assert cli('prepare')['prepared']
         cli('launch')
         running = wait(lambda: state('running'))

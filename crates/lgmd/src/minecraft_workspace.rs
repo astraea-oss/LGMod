@@ -11,7 +11,6 @@ use lgm_core::{
     baseline::{ObservedBaseline, hash_file},
     credentials::Secret,
     game_id::GameId,
-    integration::LaunchMode,
     java_runtime::Requirement,
     minecraft::{self, Inventory, Jar, ModMetadata},
     minecraft_instance::{self, MinecraftInstance, Origin},
@@ -1923,7 +1922,7 @@ pub(crate) mod tests {
             store_root: paths.store_dir.canonicalize().unwrap(),
             reservation_dir: paths.reservations_dir.clone(),
             session_dir: session_dir.clone(),
-            launch_mode: LaunchMode::MinecraftDirect,
+            launch_mode: lgm_core::integration::LaunchMode::MinecraftDirect,
             prism_executable: None,
             direct: None,
         };
