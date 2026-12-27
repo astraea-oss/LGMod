@@ -98,6 +98,35 @@ fn zip_bytes<R: Read + Seek>(
     }
     Ok(Some(bytes))
 }
+/// Fabric Loader accepts line breaks and other control characters inside
+/// strings, and published mods rely on it.
+fn lenient_json(bytes: &[u8]) -> Result<Value> {
+    let strict = match serde_json::from_slice(bytes) {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    let mut repaired = Vec::with_capacity(bytes.len() + 64);
+    let (mut inside, mut escaped) = (false, false);
+    for &byte in bytes {
+        match byte {
+            b'"' if !escaped => inside = !inside,
+            0..0x20 if inside => {
+                // A backslash before it is already written.
+                repaired.extend_from_slice(if escaped {
+                    b"n".as_slice()
+                } else {
+                    b"\\n".as_slice()
+                });
+                escaped = false;
+                continue;
+            }
+            _ => {}
+        }
+        escaped = inside && !escaped && byte == b'\\';
+        repaired.push(byte);
+    }
+    serde_json::from_slice(&repaired).map_err(|_| strict.into())
+}
 fn text(value: &Value, key: &str) -> Result<String> {
     let value = value
         .get(key)
@@ -242,7 +271,7 @@ fn inspect_zip<R: Read + Seek>(
     } else if selected == Some("fabric.mod.json") {
         let bytes = zip_bytes(&mut zip, "fabric.mod.json", METADATA_LIMIT)?
             .context("Missing selected Fabric descriptor")?;
-        let value: Value = serde_json::from_slice(&bytes)?;
+        let value = lenient_json(&bytes)?;
         let mut dependencies = Vec::new();
         for (key, kind) in [
             ("depends", "required"),
@@ -466,6 +495,8 @@ fn compare(a: &str, b: &str) -> Option<std::cmp::Ordering> {
         let base = numeric(base)?;
         let qualifier = match qualifier {
             None => None,
+            // "1.2-" is Fabric's way to include every pre-release of 1.2.
+            Some("") => Some((0, vec![])),
             Some(q) => {
                 let (rank, suffix) = [("alpha", 0), ("beta", 1), ("rc", 2), ("snapshot", 3)]
                     .into_iter()
@@ -500,6 +531,20 @@ fn compare(a: &str, b: &str) -> Option<std::cmp::Ordering> {
             (Some(_), None) => std::cmp::Ordering::Less,
             (Some(a), Some(b)) => a.cmp(&b),
         }
+    })
+}
+/// A release compared with any version that `target` may name. Whatever stands
+/// behind its hyphen is a pre-release, which comes before the release.
+fn compare_release(release: &str, target: &str) -> Option<std::cmp::Ordering> {
+    let base = target.split_once('-').map_or(target, |(base, _)| base);
+    let (mut a, mut b) = (numeric(release)?, numeric(base)?);
+    let len = a.len().max(b.len());
+    a.resize(len, 0);
+    b.resize(len, 0);
+    Some(if base == target {
+        a.cmp(&b)
+    } else {
+        a.cmp(&b).then(std::cmp::Ordering::Greater)
     })
 }
 /// Unsupported/snapshot ordering stays unknown; it is never guessed as semver.
@@ -612,7 +657,7 @@ fn matches_using(
                 "<" => order.is_lt(),
                 "=" => order.is_eq(),
                 "^" | "~" => {
-                    let mut upper = numeric(target)?;
+                    let mut upper = numeric(target.strip_suffix('-').unwrap_or(target))?;
                     let index = if op == "~" {
                         usize::from(upper.len() > 1)
                     } else {
@@ -913,10 +958,8 @@ pub fn check_dependencies_with_versions(
                     matches_using(version, &d.range, &|a, b| {
                         if let (Some(a), Some(b)) = (versions.get(a), versions.get(b)) {
                             Some(b.cmp(a))
-                        } else if numeric(a).is_some() && numeric(b).is_some() {
-                            compare(a, b)
                         } else {
-                            None
+                            compare_release(a, b)
                         }
                     })
                 } else {
@@ -943,13 +986,19 @@ pub fn check_dependencies_with_versions(
                 if installed.is_none() || result == Some(false) {
                     continue;
                 }
+                // The loader makes the final decision when the game starts.
+                let certain = results.contains(&Some(true));
                 (
-                    if d.kind == "incompatible" {
+                    if d.kind == "incompatible" && certain {
                         "blocker"
                     } else {
                         "warning"
                     },
-                    "Conflicting mod is present",
+                    if certain {
+                        "Conflicting mod is present"
+                    } else {
+                        "Possibly conflicting mod is present; its version cannot be compared"
+                    },
                 )
             } else if installed.is_none() {
                 if d.kind != "required" {
@@ -1335,6 +1384,60 @@ mod tests {
             jar.enabled = false;
         }
         assert!(check_dependencies(&instance(), &jars).is_empty());
+    }
+    #[test]
+    fn fabric_pre_release_bounds_and_line_breaks_in_strings_are_understood() {
+        for (version, range, expected) in [
+            ("0.6.13+mc1.21.1", "<0.6.0-", Some(false)),
+            ("0.6.0-beta.1", ">=0.6.0-", Some(true)),
+            ("0.6.0-beta.1", "<0.6.0-", Some(false)),
+            ("0.5.9", "<0.6.0-", Some(true)),
+            ("1.21.1", "~1.21-", Some(true)),
+            ("1.21.1", "~1.21 <1.21.2-", Some(true)),
+            ("custom", "<0.6.0-", None),
+        ] {
+            assert_eq!(
+                matches_range(version, &json!(range)),
+                expected,
+                "{version} {range}"
+            );
+        }
+        let mods = |id: &str, extra: &str| {
+            let text = format!(
+                "{{\"id\":\"{id}\",\"version\":\"1.0-custom\",\"description\":\"two\nlines \\\" \t\"{extra}}}"
+            );
+            Jar {
+                path: format!("{id}.jar").into(),
+                filename: format!("{id}.jar"),
+                enabled: true,
+                mods: parse(&[("fabric.mod.json", text.into_bytes())]).unwrap(),
+                issues: vec![],
+            }
+        };
+        assert!(parse(&[("fabric.mod.json", b"{\"id\":\"a\nb\"".to_vec())]).is_err());
+        let instance = instance();
+        let issues = |depends: &str| {
+            let jars = [mods("a", depends), mods("b", "")];
+            check_dependencies(&instance, &jars)
+                .into_iter()
+                .map(|issue| (issue.dependency, issue.severity))
+                .collect::<Vec<_>>()
+        };
+        for understood in [">=1.21-beta.2", ">=1.15-alpha.19.38.b", "~1.21- <1.21.2-"] {
+            let depends = format!(",\"depends\":{{\"minecraft\":\"{understood}\"}}");
+            assert_eq!(issues(&depends), [], "{understood}");
+        }
+        assert_eq!(
+            issues(",\"depends\":{\"minecraft\":\">=1.21.2-alpha.24.33.a\"}"),
+            [("minecraft".to_owned(), "warning".to_owned())]
+        );
+        // An unclear conflict is for the player to review; a clear one is not.
+        for (range, severity) in [("<2.0", "warning"), ("*", "blocker")] {
+            assert_eq!(
+                issues(&format!(",\"breaks\":{{\"b\":\"{range}\"}}")),
+                [("b".to_owned(), severity.to_owned())]
+            );
+        }
     }
     #[test]
     fn supports_ranges_without_inventing_snapshot_ordering() {

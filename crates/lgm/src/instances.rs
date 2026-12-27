@@ -1,5 +1,5 @@
 //! `lgm instances`: create, configure and delete Minecraft Instances.
-use crate::minecraft_id;
+use crate::{minecraft_id, operations};
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use lgm_core::game_id::GameId;
@@ -68,6 +68,33 @@ pub enum InstanceCommand {
         /// WIDTHxHEIGHT such as 1280x720, or auto.
         #[arg(long, value_parser = resolution)]
         resolution: Option<(u32, u32)>,
+    },
+    /// Turn a Prism or CurseForge instance into an LGMod instance, with its
+    /// worlds, settings and LGMod mods. Copies it unless --move is given.
+    Adopt {
+        /// Instance ID. A bare folder name means Prism.
+        instance: String,
+        #[arg(long)]
+        instances_dir: Option<PathBuf>,
+        /// Take the instance away from its launcher instead of copying it.
+        #[arg(long = "move")]
+        move_files: bool,
+        /// Confirm the move.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Create an instance from a .mrpack or a CurseForge .zip.
+    Import {
+        modpack: PathBuf,
+        /// Instead of the modpack's name.
+        #[arg(long)]
+        name: Option<String>,
+        /// An optional file to leave out; repeat for more.
+        #[arg(long)]
+        skip: Vec<String>,
+        /// Only show what the modpack contains.
+        #[arg(long)]
+        preview: bool,
     },
     /// Move an instance's whole folder, including worlds, to the system Trash.
     Delete {
@@ -165,6 +192,25 @@ fn describe_settings(settings: &proto::MinecraftRuntimeSettings) -> String {
     }
     for argument in &settings.jvm_arguments {
         text += &format!("\n  {argument}");
+    }
+    text
+}
+
+fn describe_modpack(pack: &proto::MinecraftModpack) -> String {
+    let mut text = format!(
+        "{} {}\n  Minecraft {} · {} {}\n  files to download: {}",
+        pack.name,
+        pack.version,
+        pack.minecraft_version,
+        pack.loader,
+        pack.loader_version,
+        pack.file_count
+    );
+    for file in &pack.optional_files {
+        text += &format!("\n  optional: {file}");
+    }
+    for note in &pack.notes {
+        text += &format!("\n  note: {note}");
     }
     text
 }
@@ -287,6 +333,65 @@ pub async fn run(client: &mut LgmdClient<Channel>, command: InstanceCommand) -> 
                     .into_inner();
             }
             println!("{}", describe_settings(&settings));
+        }
+        InstanceCommand::Adopt {
+            instance,
+            instances_dir,
+            move_files,
+            yes,
+        } => {
+            let id = minecraft_id(&instance)?;
+            let reply = list(client, directory(instances_dir)).await?;
+            let target = reply
+                .instances
+                .into_iter()
+                .find(|instance| instance.game_id == id.as_str())
+                .with_context(|| format!("{id} was not found"))?;
+            if move_files && !yes {
+                bail!(
+                    "This takes the whole instance, including worlds, away from its launcher. Repeat with --yes to continue, or leave out --move to copy it.\n{}",
+                    describe(&target)
+                );
+            }
+            let started = client
+                .start_minecraft_adoption(proto::StartMinecraftAdoptionRequest {
+                    game_id: target.game_id,
+                    instances_directory: reply.instances_directory,
+                    instance_directory: target.instance_directory,
+                    move_files,
+                })
+                .await?
+                .into_inner();
+            let done = operations::follow(client, "Adoption", started).await?;
+            println!("{}: {}", done.result_id, done.message);
+        }
+        InstanceCommand::Import {
+            modpack,
+            name,
+            skip,
+            preview,
+        } => {
+            let path = std::path::absolute(modpack)?.display().to_string();
+            let pack = client
+                .preview_minecraft_modpack(proto::PreviewMinecraftModpackRequest {
+                    path: path.clone(),
+                })
+                .await?
+                .into_inner();
+            println!("{}", describe_modpack(&pack));
+            if preview {
+                return Ok(());
+            }
+            let started = client
+                .start_minecraft_modpack_import(proto::StartMinecraftModpackImportRequest {
+                    path,
+                    name: name.unwrap_or_default(),
+                    skip_files: skip,
+                })
+                .await?
+                .into_inner();
+            let done = operations::follow(client, "Import", started).await?;
+            println!("{}: {}", done.result_id, done.message);
         }
         InstanceCommand::Delete {
             instance,

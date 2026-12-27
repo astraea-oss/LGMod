@@ -2452,6 +2452,7 @@ dependencies = [
  "lgm-core",
  "lgm-proto",
  "lgmfs",
+ "serde_json",
  "tempfile",
  "tokio",
  "tonic",

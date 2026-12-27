@@ -1,21 +1,43 @@
-//! `lgm minecraft minecraft:<id> launch`: start one of LGMod's own instances.
+//! `lgm minecraft <instance> launch`, when LGMod starts the game itself.
 use anyhow::{Result, bail};
 use lgm_core::game_id::GameId;
 use lgm_proto::daemon::{
-    GetOperationRequest, StartMinecraftLaunchRequest, lgmd_client::LgmdClient,
+    MinecraftWorkspaceRequest, StartMinecraftLaunchRequest, lgmd_client::LgmdClient,
 };
 use tonic::{Code, transport::Channel};
+
+use crate::operations;
+
+/// The user's choice, or what LGMod picks for the instance.
+pub async fn is_direct(
+    client: &mut LgmdClient<Channel>,
+    id: &GameId,
+    instances_directory: &str,
+) -> Result<bool> {
+    let workspace = client
+        .minecraft_workspace(MinecraftWorkspaceRequest {
+            game_id: id.to_string(),
+            instances_directory: instances_directory.into(),
+            action: "inspect".into(),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    let workspace: serde_json::Value = serde_json::from_str(&workspace.workspace_json)?;
+    Ok(workspace["launcher"] == "direct")
+}
 
 pub async fn run(
     client: &mut LgmdClient<Channel>,
     id: GameId,
+    instances_directory: String,
     account: Option<String>,
     offline: bool,
 ) -> Result<()> {
     let started = client
         .start_minecraft_launch(StartMinecraftLaunchRequest {
             game_id: id.to_string(),
-            instances_directory: String::new(),
+            instances_directory,
             account_id: account.unwrap_or_default(),
             offline,
         })
@@ -28,27 +50,7 @@ pub async fn run(
         }
         Err(status) => return Err(status.into()),
     };
-    println!(
-        "Launch operation: {0} (stop it with lgm cancel {0})",
-        operation.id
-    );
-    let mut stream = client
-        .watch_operation(GetOperationRequest {
-            operation_id: operation.id,
-        })
-        .await?
-        .into_inner();
-    while let Some(operation) = stream.message().await? {
-        match operation.state.as_str() {
-            "failed" | "cancelled" => bail!("{}", operation.error),
-            "succeeded" => println!("{} (session {})", operation.message, operation.result_id),
-            _ if operation.total_units > 0 => println!(
-                "{} ({}%)",
-                operation.message,
-                operation.completed_units * 100 / operation.total_units
-            ),
-            _ => println!("{}", operation.message),
-        }
-    }
+    let done = operations::follow(client, "Launch", operation).await?;
+    println!("{} (session {})", done.message, done.result_id);
     Ok(())
 }

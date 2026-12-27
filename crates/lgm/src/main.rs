@@ -22,9 +22,11 @@ use lgm_proto::{
 };
 
 mod account;
+mod curseforge;
 mod instances;
 mod java;
 mod launch;
+mod operations;
 
 #[derive(Parser)]
 #[command(name = "lgm", about = "LGMod command-line client")]
@@ -55,7 +57,7 @@ enum Command {
     Minecraft {
         /// Instance ID such as minecraft:<id>, prism:<folder> or curseforge:<folder>. A bare folder name means Prism.
         instance: String,
-        #[arg(default_value="inspect",value_parser=["inspect","identify_sources","refresh_sources","refresh_versions","import","enable","enable_all","remove","save_configuration","apply_configuration","delete_configuration","prepare","launch","recover"])]
+        #[arg(default_value="inspect",value_parser=["inspect","identify_sources","refresh_sources","refresh_versions","import","enable","enable_all","remove","save_configuration","apply_configuration","delete_configuration","prepare","launch","recover","set_launcher","add_download","skip_download"])]
         action: String,
         #[arg(long)]
         instances_dir: Option<PathBuf>,
@@ -65,6 +67,7 @@ enum Command {
         mod_id: Option<String>,
         #[arg(long,default_value="true",action=clap::ArgAction::Set)]
         enabled: bool,
+        /// With set_launcher: direct, prism, or empty to let LGMod decide.
         #[arg(long)]
         name: Option<String>,
         #[arg(long,default_value="mods",value_parser=["mods","resourcepacks","shaderpacks"])]
@@ -83,6 +86,11 @@ enum Command {
     Account {
         #[command(subcommand)]
         command: account::AccountCommand,
+    },
+    /// Manage the API key that lets LGMod look up the files of CurseForge modpacks.
+    CurseforgeKey {
+        #[command(subcommand)]
+        command: curseforge::KeyCommand,
     },
     /// List, download and check Java runtimes for Minecraft.
     Java {
@@ -269,15 +277,18 @@ async fn main() -> Result<()> {
             offline,
         } => {
             let id = minecraft_id(&instance)?;
-            if action == "launch" && id.platform() == "minecraft" {
-                return launch::run(&mut client, id, account, offline).await;
+            let instances_directory = instances_dir
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            if action == "launch"
+                && launch::is_direct(&mut client, &id, &instances_directory).await?
+            {
+                return launch::run(&mut client, id, instances_directory, account, offline).await;
             }
             let result = client
                 .minecraft_workspace(lgm_proto::daemon::MinecraftWorkspaceRequest {
                     game_id: id.to_string(),
-                    instances_directory: instances_dir
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default(),
+                    instances_directory,
                     action,
                     path: path.map(|p| p.display().to_string()).unwrap_or_default(),
                     mod_id: mod_id.unwrap_or_default(),
@@ -291,6 +302,7 @@ async fn main() -> Result<()> {
             println!("{}", result.workspace_json);
         }
         Command::Account { command } => account::run(&mut client, command).await?,
+        Command::CurseforgeKey { command } => curseforge::run(&mut client, command).await?,
         Command::Java { command } => java::run(&mut client, command).await?,
         Command::PrismInstances { .. } => unreachable!("handled before daemon connection"),
         Command::Ping => {
