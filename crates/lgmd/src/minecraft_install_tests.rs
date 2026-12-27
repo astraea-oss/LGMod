@@ -330,14 +330,14 @@ async fn cancelling_stops_a_stalled_download_and_leaves_nothing_unfinished() {
                 if state().state == wanted || state().message.contains(wanted) {
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             panic!("{wanted}: {:?}", state());
         }
     };
     wait("Downloading Minecraft 1.21.1").await;
     while world.unfinished() == 0 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     database.request_operation_cancel(&operation.id).unwrap();
     wait("cancelled").await;

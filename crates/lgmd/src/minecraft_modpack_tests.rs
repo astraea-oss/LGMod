@@ -72,7 +72,7 @@ impl Fixture {
             if !matches!(operation.state.as_str(), "queued" | "running") {
                 return operation;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
     async fn import(&self, pack: &Path, key: Option<&str>, skip: &[&str]) -> StoredOperation {
@@ -264,7 +264,7 @@ async fn an_import_can_be_cancelled_during_a_stalled_download() {
         .start(&fixture.mrpack(&[slow], &[]), None, &[])
         .unwrap();
     while !fixture.server.requests().iter().any(|r| r.contains("slow")) {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     fixture
         .database

@@ -9,7 +9,8 @@ use super::{
 use crate::{
     curseforge,
     database::{Database, StoredOperation},
-    download::{Checksum, Client, Limit, Refused},
+    download::{Checksum, Client, Limit},
+    download_batch::{self, Received},
     minecraft_loaders, minecraft_versions, modrinth,
     operations::{self, Finished, Handle},
 };
@@ -28,19 +29,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
+    sync::Arc,
 };
-use tokio::task::JoinSet;
 use uuid::Uuid;
 
 const KIND: &str = "minecraft_modpack";
 const OWNER: &str = "lgmod:modpack";
 const PARALLEL: usize = 8;
-const ATTEMPTS: u32 = 3;
 const FILE_LIMIT: u64 = 4 << 30;
 const TOTAL_LIMIT: u64 = 64 << 30;
 const LIMITS: Limits = Limits {
@@ -508,51 +503,48 @@ impl Import {
             total <= TOTAL_LIMIT,
             "The modpack's files are larger than LGMod allows"
         );
-        let received = Arc::new(AtomicU64::new(0));
-        let mut waiting = downloads.into_iter().enumerate();
-        // Dropping the set stops what is still running.
-        let mut running = JoinSet::new();
+        let fetches = downloads
+            .into_iter()
+            .enumerate()
+            .map(|(index, download)| Fetch {
+                index,
+                target: directory.join(index.to_string()),
+                download,
+            })
+            .collect();
         let mut finished = Vec::new();
-        loop {
-            while running.len() < PARALLEL {
-                let Some((index, download)) = waiting.next() else {
-                    break;
+        download_batch::run(
+            fetches,
+            PARALLEL,
+            |fetch, result| {
+                let Fetch {
+                    index,
+                    download,
+                    target,
+                } = fetch;
+                let file = match (result, &download.target) {
+                    (Ok(()), _) => Ok(target),
+                    // The user can still get it from its page.
+                    (Err(error), Target::ByContents(_)) if !unreachable(&error) => {
+                        Err(format!("The download failed: {error:#}"))
+                    }
+                    (Err(error), _) => {
+                        return Err(error.context(format!("Cannot download {}", download.name)));
+                    }
                 };
-                let target = directory.join(index.to_string());
-                let received = received.clone();
-                running.spawn(async move {
-                    let file = fetch(&download, &target, &received).await;
-                    (index, download, file.map(|()| target))
-                });
-            }
-            tokio::select! {
-                next = running.join_next() => {
-                    let Some(next) = next else { break };
-                    let (index, download, file) = next?;
-                    let file = match (file, &download.target) {
-                        (Ok(file), _) => Ok(file),
-                        // The user can still get it from its page.
-                        (Err(error), Target::ByContents(_)) if !unreachable(&error) => {
-                            Err(format!("The download failed: {error:#}"))
-                        }
-                        (Err(error), _) => {
-                            return Err(error.context(format!("Cannot download {}", download.name)));
-                        }
-                    };
-                    finished.push((index, Downloaded { download, file }));
-                }
-                () = tokio::time::sleep(Duration::from_millis(150)) => {}
-            }
-            self.handle.check()?;
-            self.handle.tick(
-                received.load(Ordering::Relaxed) >> 10,
-                total.div_ceil(1024),
-                &format!(
-                    "Downloading the modpack's files ({} of {count})",
-                    finished.len()
-                ),
-            )?;
-        }
+                finished.push((index, Downloaded { download, file }));
+                Ok(())
+            },
+            |done, bytes| {
+                self.handle.check()?;
+                self.handle.tick(
+                    bytes >> 10,
+                    total.div_ceil(1024),
+                    &format!("Downloading the modpack's files ({done} of {count})"),
+                )
+            },
+        )
+        .await?;
         // Which of two files with one name wins must not depend on the network.
         finished.sort_by_key(|(index, _)| *index);
         Ok(finished.into_iter().map(|(_, file)| file).collect())
@@ -565,43 +557,28 @@ fn unreachable(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<reqwest::Error>())
 }
 
-/// Tries every address a few times.
-async fn fetch(download: &Download, target: &Path, received: &AtomicU64) -> Result<()> {
-    let mut last = None;
-    for attempt in 0..ATTEMPTS {
-        let mut hopeless = true;
-        for source in &download.sources {
-            let mut counted = 0;
-            let error = match source
-                .client
-                .file(
-                    &source.url,
-                    &source.checksum,
-                    Limit::Exactly(download.size),
-                    target,
-                    |bytes| {
-                        received.fetch_add(bytes - counted, Ordering::Relaxed);
-                        counted = bytes;
-                        Ok(())
-                    },
-                )
-                .await
-            {
-                Ok(()) => return Ok(()),
-                Err(error) => error,
-            };
-            received.fetch_sub(counted, Ordering::Relaxed);
-            hopeless &= error
-                .downcast_ref::<Refused>()
-                .is_some_and(|refused| refused.status.is_client_error());
-            last = Some(error);
-        }
-        if hopeless || attempt + 1 == ATTEMPTS {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
+/// One download on its way to the import's staging folder.
+struct Fetch {
+    index: usize,
+    download: Download,
+    target: PathBuf,
+}
+impl download_batch::Item for Fetch {
+    fn addresses(&self) -> usize {
+        self.download.sources.len()
     }
-    Err(last.context("No download address")?)
+    async fn fetch(&self, address: usize, received: &Received) -> Result<()> {
+        let source = &self.download.sources[address];
+        received
+            .file(
+                &source.client,
+                &source.url,
+                &source.checksum,
+                Limit::Exactly(self.download.size),
+                &self.target,
+            )
+            .await
+    }
 }
 
 /// Puts everything together, without the network.

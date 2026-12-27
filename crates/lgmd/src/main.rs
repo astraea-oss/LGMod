@@ -49,6 +49,7 @@ mod cleanup;
 mod curseforge;
 mod database;
 mod download;
+mod download_batch;
 mod identity;
 mod java_runtimes;
 mod logging;

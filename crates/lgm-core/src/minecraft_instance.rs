@@ -143,7 +143,7 @@ pub struct MinecraftInstance {
     pub last_played: u64,
     /// The metadata names a component LGMod does not know, so without a loader
     /// this is not confirmed to be vanilla. The warnings say which.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unclassified: bool,
     pub warnings: Vec<String>,
 }

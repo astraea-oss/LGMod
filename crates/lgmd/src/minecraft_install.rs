@@ -7,6 +7,7 @@
 use crate::{
     database::Database,
     download::{Checksum, Client, Limit, Refused},
+    download_batch::{self, Received},
     java_runtimes::{self, Adoptium},
     minecraft_loaders,
     minecraft_versions::{self, Api},
@@ -28,13 +29,8 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
+    sync::Arc,
 };
-use tokio::task::JoinSet;
 use uuid::Uuid;
 
 const MOJANG_HOSTS: [&str; 6] = [
@@ -46,7 +42,6 @@ const MOJANG_HOSTS: [&str; 6] = [
     "resources.download.minecraft.net",
 ];
 const PARALLEL: usize = 16;
-const ATTEMPTS: u32 = 3;
 const METADATA_LIMIT: u64 = 8 << 20;
 /// For files whose size is not published.
 const FILE_LIMIT: u64 = 256 << 20;
@@ -147,72 +142,12 @@ impl File {
             }),
         }
     }
-    /// Tries every address a few times, since one lost connection among
-    /// thousands of files must not end the launch.
-    async fn fetch(&self, client: &Client, cache: &Cache, received: &AtomicU64) -> Result<()> {
-        let name = || {
-            self.target
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-        };
-        ensure!(
-            !self.urls.is_empty(),
-            "{} is missing, and only the mod loader's installer can create it",
-            name()
-        );
-        let mut last = None;
-        for attempt in 0..ATTEMPTS {
-            let mut hopeless = true;
-            for url in &self.urls {
-                let error = match self.fetch_from(url, client, cache, received).await {
-                    Ok(()) => return Ok(()),
-                    Err(error) => error,
-                };
-                hopeless &= error
-                    .downcast_ref::<Refused>()
-                    .is_some_and(|refused| refused.status.is_client_error());
-                last = Some(error);
-            }
-            if hopeless || attempt + 1 == ATTEMPTS {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
-        }
-        Err(last.context("No download address")?)
-            .with_context(|| format!("Cannot download {}", name()))
-    }
-    async fn fetch_from(
-        &self,
-        url: &str,
-        client: &Client,
-        cache: &Cache,
-        received: &AtomicU64,
-    ) -> Result<()> {
-        let published = match &self.sha1 {
-            Some(sha1) => Some(sha1.clone()),
-            None => repository_sha1(url, client).await?,
-        };
-        let staging = cache.downloads().join(Uuid::new_v4().to_string());
-        let limit = self.size.map_or(Limit::AtMost(FILE_LIMIT), Limit::Exactly);
-        let checksum = published
-            .clone()
-            .map_or(Checksum::Unpublished, Checksum::Sha1);
-        let mut counted = 0;
-        let result = client
-            .file(url, &checksum, limit, &staging, |bytes| {
-                received.fetch_add(bytes - counted, Ordering::Relaxed);
-                counted = bytes;
-                Ok(())
-            })
-            .await;
-        if let Err(error) = result {
-            received.fetch_sub(counted, Ordering::Relaxed);
-            return Err(error);
-        }
-        let file = self.clone();
-        tokio::task::spawn_blocking(move || file.publish(&staging, published)).await?
+    fn name(&self) -> String {
+        self.target
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
     }
     fn publish(&self, staging: &Path, published: Option<String>) -> Result<()> {
         let result = (|| -> Result<()> {
@@ -235,6 +170,38 @@ impl File {
             let _ = fs::remove_file(staging);
         }
         result
+    }
+}
+
+/// A file that has to be downloaded into the cache.
+struct Missing {
+    file: File,
+    client: Client,
+    cache: Cache,
+}
+impl download_batch::Item for Missing {
+    fn addresses(&self) -> usize {
+        self.file.urls.len()
+    }
+    async fn fetch(&self, address: usize, received: &Received) -> Result<()> {
+        let url = &self.file.urls[address];
+        let published = match &self.file.sha1 {
+            Some(sha1) => Some(sha1.clone()),
+            None => repository_sha1(url, &self.client).await?,
+        };
+        let staging = self.cache.downloads().join(Uuid::new_v4().to_string());
+        let limit = self
+            .file
+            .size
+            .map_or(Limit::AtMost(FILE_LIMIT), Limit::Exactly);
+        let checksum = published
+            .clone()
+            .map_or(Checksum::Unpublished, Checksum::Sha1);
+        received
+            .file(&self.client, url, &checksum, limit, &staging)
+            .await?;
+        let file = self.file.clone();
+        tokio::task::spawn_blocking(move || file.publish(&staging, published)).await?
     }
 }
 
@@ -513,6 +480,11 @@ impl Installer {
                     check.check()?;
                 }
                 if !file.present() {
+                    ensure!(
+                        !file.urls.is_empty(),
+                        "{} is missing, and only the mod loader's installer can create it",
+                        file.name()
+                    );
                     missing.push(file);
                 }
             }
@@ -524,35 +496,26 @@ impl Installer {
         }
         let count = missing.len();
         let total = missing.iter().filter_map(|file| file.size).sum::<u64>();
-        let received = Arc::new(AtomicU64::new(0));
-        let mut waiting = missing.into_iter();
-        // Dropping the set stops the downloads and removes their partial files.
-        let mut running = JoinSet::new();
-        let mut done = 0;
-        let mut timer = tokio::time::interval(Duration::from_millis(200));
-        while done < count {
-            while running.len() < PARALLEL
-                && let Some(file) = waiting.next()
-            {
-                let (client, cache, received) = (
-                    self.upstream.client.clone(),
-                    self.cache.clone(),
-                    received.clone(),
-                );
-                running.spawn(async move { file.fetch(&client, &cache, &received).await });
-            }
-            tokio::select! {
-                Some(finished) = running.join_next() => {
-                    finished??;
-                    done += 1;
-                }
-                _ = timer.tick() => {}
-            }
-            let bytes = received.load(Ordering::Relaxed);
-            let message = format!("{label} ({done} of {count} files)");
-            self.handle.tick(bytes.min(total), total, &message)?;
-        }
-        Ok(())
+        let missing = missing
+            .into_iter()
+            .map(|file| Missing {
+                file,
+                client: self.upstream.client.clone(),
+                cache: self.cache.clone(),
+            })
+            .collect();
+        download_batch::run(
+            missing,
+            PARALLEL,
+            |missing, result| {
+                result.with_context(|| format!("Cannot download {}", missing.file.name()))
+            },
+            |done, bytes| {
+                let message = format!("{label} ({done} of {count} files)");
+                self.handle.tick(bytes.min(total), total, &message)
+            },
+        )
+        .await
     }
 
     async fn name_assets(
