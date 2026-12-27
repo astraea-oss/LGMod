@@ -45,11 +45,9 @@ fn import_jar(service: &DaemonService, instance: &MinecraftInstance, jar: &Path)
         &service.paths,
         &service.database,
         MinecraftWorkspaceRequest {
-            game_id: instance.game_id.to_string(),
-            action: "import".into(),
             path: jar.display().to_string(),
             payload_kind: "mods".into(),
-            ..Default::default()
+            ..request(instance, "import")
         },
     )
     .unwrap();
@@ -61,10 +59,8 @@ fn prepare_reviewed(service: &DaemonService, instance: &MinecraftInstance) {
         &service.paths,
         &service.database,
         MinecraftWorkspaceRequest {
-            game_id: instance.game_id.to_string(),
-            action: "prepare".into(),
             override_warnings: true,
-            ..Default::default()
+            ..request(instance, "prepare")
         },
     )
     .unwrap();
@@ -95,9 +91,15 @@ fn act(service: &DaemonService, instance: &MinecraftInstance, action: &str) -> R
     )?;
     Ok(serde_json::from_str(&reply)?)
 }
+/// Only looked at for external instances.
+fn instances_directory(instance: &MinecraftInstance) -> String {
+    let parent = instance.instance_directory.parent().unwrap();
+    parent.display().to_string()
+}
 fn request(instance: &MinecraftInstance, action: &str) -> MinecraftWorkspaceRequest {
     MinecraftWorkspaceRequest {
         game_id: instance.game_id.to_string(),
+        instances_directory: instances_directory(instance),
         action: action.into(),
         ..Default::default()
     }
@@ -116,6 +118,7 @@ async fn play(
         world.upstream(),
         StartMinecraftLaunchRequest {
             game_id: instance.game_id.to_string(),
+            instances_directory: instances_directory(instance),
             offline,
             ..Default::default()
         },
@@ -263,6 +266,125 @@ async fn ordinary_mods_need_no_review_on_fabric_and_only_a_warning_on_quilt() {
         ("fabricloader", "warning")
     );
     assert!(detail.contains("Quilt"), "{detail}");
+}
+
+#[tokio::test]
+#[ignore = "requires /dev/fuse, fusermount3, cc and a built lgmfs; isolated fixture only"]
+async fn an_external_instance_plays_without_prism_in_place_and_again_once_adopted() {
+    let world = World::new();
+    let instances = world.temp.path().join("external/instances");
+    let script = "cat \"$ARGUMENT_FILE\" > config/arguments\nls resourcepacks > config/packs\n\
+        echo played >> saves/world.dat\n";
+    let fill = |game: &Path| {
+        for folder in ["config", "saves"] {
+            fs::create_dir_all(game.join(folder)).unwrap();
+        }
+        fs::write(game.join("config/game.sh"), script).unwrap();
+        fs::write(game.join("saves/world.dat"), "world\n").unwrap();
+    };
+    let prism = instances.join("a-prism");
+    fill(&prism.join(".minecraft"));
+    fs::write(
+        prism.join("instance.cfg"),
+        "[General]\nname=Fixture\nOverrideMemory=true\nMaxMemAlloc=1500\n\
+         OverrideCommands=true\nPreLaunchCommand=touch prism-command-ran\n",
+    )
+    .unwrap();
+    fs::write(
+        prism.join("mmc-pack.json"),
+        format!(r#"{{"formatVersion":1,"components":[{{"uid":"net.minecraft","version":"{VERSION}"}}]}}"#),
+    )
+    .unwrap();
+    let curseforge = instances.join("b-curseforge");
+    fill(&curseforge);
+    fs::write(
+        curseforge.join("minecraftinstance.json"),
+        format!(r#"{{"gameTypeID":432,"name":"Pack","gameVersion":"{VERSION}"}}"#),
+    )
+    .unwrap();
+    let pack = world.temp.path().join("pack.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&pack).unwrap());
+    zip.start_file("pack.mcmeta", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.finish().unwrap();
+    sign_in(&world, true);
+    let service = &world.service;
+    let found = lgm_core::minecraft_instance::discover_external(&instances)
+        .unwrap()
+        .instances;
+    assert_eq!(found.len(), 2);
+    for instance in &found {
+        let game = instance.game_directory.clone().unwrap();
+        let metadata = ["instance.cfg", "mmc-pack.json", "minecraftinstance.json"]
+            .map(|name| fs::read(instance.instance_directory.join(name)).ok());
+        execute(
+            &service.paths,
+            &service.database,
+            MinecraftWorkspaceRequest {
+                path: pack.display().to_string(),
+                payload_kind: "resourcepacks".into(),
+                ..request(instance, "import")
+            },
+        )
+        .unwrap();
+        prepare_reviewed(service, instance);
+        let started = play(&world, instance, true).await.unwrap();
+        let started = finished(service, &started.id).await;
+        assert_eq!(started.state, "succeeded", "{started:?}");
+        let ended = session(service, instance, "finished").await;
+        assert_eq!(ended["exitCode"], 0, "{ended}");
+        assert_eq!(
+            fs::read_to_string(game.join("config/packs")).unwrap(),
+            "pack.zip\n"
+        );
+        assert!(!game.join("resourcepacks").exists() && !game.join("mods").exists());
+        assert_eq!(
+            fs::read(game.join("saves/world.dat")).unwrap(),
+            b"world\nplayed\n"
+        );
+        let arguments = fs::read_to_string(game.join("config/arguments")).unwrap();
+        assert_eq!(
+            arguments.contains("\"-Xmx1500M\""),
+            instance.instance_id == "a-prism"
+        );
+        assert_eq!(
+            ["instance.cfg", "mmc-pack.json", "minecraftinstance.json"]
+                .map(|name| fs::read(instance.instance_directory.join(name)).ok()),
+            metadata
+        );
+        // The same preparation serves the next launch.
+        let snapshot = act(service, instance, "inspect").unwrap();
+        assert_eq!(snapshot["prepared"], true);
+        let listed = crate::minecraft::describe(&service.database, instance.clone());
+        assert!(listed.last_played > 0);
+
+        let adopted = service
+            .start_minecraft_adoption(Request::new(proto::StartMinecraftAdoptionRequest {
+                game_id: instance.game_id.to_string(),
+                instances_directory: instances_directory(instance),
+                instance_directory: instance.instance_directory.display().to_string(),
+                move_files: true,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let adopted = finished(service, &adopted.id).await;
+        assert_eq!(adopted.state, "succeeded", "{adopted:?}");
+        assert!(!instance.instance_directory.exists());
+        let native =
+            crate::minecraft::resolve(&service.paths, adopted.result_id.as_deref().unwrap(), "")
+                .unwrap();
+        prepare_reviewed(service, &native);
+        let started = play(&world, &native, true).await.unwrap();
+        assert_eq!(finished(service, &started.id).await.state, "succeeded");
+        session(service, &native, "finished").await;
+        let game = native.game_directory.unwrap();
+        assert_eq!(
+            fs::read(game.join("saves/world.dat")).unwrap(),
+            b"world\nplayed\nplayed\n"
+        );
+        assert!(!game.join("prism-command-ran").exists());
+    }
 }
 
 /// Everything but the real servers and the real game: downloads Java and the

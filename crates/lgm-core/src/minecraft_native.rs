@@ -1,6 +1,7 @@
 //! Storage of LGMod-native Minecraft Instances: one folder per instance with an
 //! `instance.json` manifest beside its `minecraft/` game directory.
 use crate::{
+    extract::{Limits, Tree},
     game_id::GameId,
     minecraft_instance::{Discovery, DiscoveryIssue, MinecraftInstance, ModLoader, Origin},
     minecraft_runtime::RuntimeSettings,
@@ -180,6 +181,20 @@ impl Draft {
 
     pub fn game_directory(&self) -> PathBuf {
         self.staging.join("minecraft")
+    }
+
+    /// Fills the game folder from an untrusted archive.
+    pub fn extract(
+        &self,
+        limits: Limits,
+        fill: impl FnOnce(&mut Tree) -> Result<()>,
+    ) -> Result<()> {
+        let game = self.game_directory();
+        fs::remove_dir_all(&game)?;
+        let mut tree = Tree::create(&game, limits)?;
+        fill(&mut tree)?;
+        tree.finish()?;
+        ensure_payload_folders(&game)
     }
 
     /// Makes the instance visible in one step. `register` runs just before,

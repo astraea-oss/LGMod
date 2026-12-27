@@ -50,7 +50,7 @@ jobs:
           test -r /dev/fuse && test -w /dev/fuse
           cargo build --locked -p lgmfs
           cargo test --locked -p lgmfs -- --ignored
-          cargo test --locked -p lgmd a_native_instance_plays_without_prism -- --ignored
+          cargo test --locked -p lgmd plays_without_prism -- --ignored
           ./scripts/m2-redmod-check
   packages:
     needs: checks

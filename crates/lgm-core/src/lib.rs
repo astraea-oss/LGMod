@@ -22,6 +22,7 @@ pub mod minecraft_native;
 pub mod minecraft_profile;
 pub mod minecraft_runtime;
 pub mod minecraft_session;
+pub mod modpack;
 pub mod output;
 pub mod paths;
 pub mod policy;
