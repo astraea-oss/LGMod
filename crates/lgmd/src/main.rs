@@ -375,7 +375,8 @@ impl Lgmd for DaemonService {
         &self,
         request: Request<proto::ListMinecraftLoaderVersionsRequest>,
     ) -> Result<Response<proto::ListMinecraftLoaderVersionsReply>, Status> {
-        minecraft_instances::list_loader_versions(&self.paths, request.into_inner())
+        let upstream = minecraft_install::Upstream::official().map_err(precondition)?;
+        minecraft_instances::list_loader_versions(&self.paths, &upstream, request.into_inner())
             .await
             .map(Response::new)
             .map_err(precondition)

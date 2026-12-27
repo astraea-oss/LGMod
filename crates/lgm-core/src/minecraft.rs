@@ -673,7 +673,7 @@ fn any_ranges(
 }
 
 pub fn check_dependencies(instance: &MinecraftInstance, jars: &[Jar]) -> Vec<DependencyIssue> {
-    check_dependencies_with_versions(instance, jars, &BTreeMap::new())
+    check_dependencies_with_versions(instance, jars, &BTreeMap::new(), None)
 }
 /// Mojang's manifest is published newest first. No snapshot/pre-release is
 /// interpreted as semantic versioning. Missing catalog entries remain unknown.
@@ -694,10 +694,12 @@ pub fn version_catalog(bytes: &[u8]) -> Result<BTreeMap<String, usize>> {
     }
     Ok(out)
 }
+/// `java` is the major version the instance will run on, where that is known.
 pub fn check_dependencies_with_versions(
     instance: &MinecraftInstance,
     jars: &[Jar],
     versions: &BTreeMap<String, usize>,
+    java: Option<u32>,
 ) -> Vec<DependencyIssue> {
     let owner = instance.origin().owner();
     let java_unchecked = format!("Java version is managed by {owner} and has not been checked");
@@ -707,6 +709,9 @@ pub fn check_dependencies_with_versions(
         "minecraft".into(),
         vec![(instance.minecraft_version.clone(), owner.into(), false)],
     );
+    if let Some(java) = java {
+        providers.insert("java".into(), vec![(java.to_string(), owner.into(), false)]);
+    }
     if let Some(loader) = &instance.loader {
         let id = match loader.kind {
             Loader::Fabric => "fabricloader",
@@ -739,6 +744,10 @@ pub fn check_dependencies_with_versions(
             );
         }
     }
+    let on_quilt = instance
+        .loader
+        .as_ref()
+        .is_some_and(|l| l.kind == Loader::Quilt);
     let enabled: Vec<_> = jars
         .iter()
         .filter(|j| j.enabled && j.issues.is_empty())
@@ -946,14 +955,16 @@ pub fn check_dependencies_with_versions(
                 if d.kind != "required" {
                     continue;
                 }
-                (
-                    if d.id == "java" { "warning" } else { "blocker" },
-                    if d.id == "java" {
-                        java_unchecked.as_str()
-                    } else {
-                        "Required dependency is missing or disabled"
-                    },
-                )
+                if d.id == "java" {
+                    ("warning", java_unchecked.as_str())
+                } else if on_quilt && d.id == "fabricloader" {
+                    (
+                        "warning",
+                        "Quilt provides its own version of Fabric Loader, which has not been checked",
+                    )
+                } else {
+                    ("blocker", "Required dependency is missing or disabled")
+                }
             } else if result == Some(true) {
                 continue;
             } else {
@@ -1493,12 +1504,17 @@ mod catalog_tests {
             "Version range requires review"
         );
         assert!(
-            check_dependencies_with_versions(&instance, std::slice::from_ref(&jar), &versions)
-                .is_empty()
+            check_dependencies_with_versions(
+                &instance,
+                std::slice::from_ref(&jar),
+                &versions,
+                None
+            )
+            .is_empty()
         );
         instance.minecraft_version = "1.20.6".into();
         assert_eq!(
-            check_dependencies_with_versions(&instance, &[jar], &versions)[0].severity,
+            check_dependencies_with_versions(&instance, &[jar], &versions, None)[0].severity,
             "warning"
         );
     }

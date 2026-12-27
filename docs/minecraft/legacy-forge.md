@@ -1,7 +1,8 @@
 # Legacy Forge inspection
 
-LGMod inspects pre-1.13 Forge JARs without executing Java. This supports existing
-Prism instances; it does not convert a loose game folder into an instance or
+LGMod inspects pre-1.13 Forge JARs without executing Java. This supports
+native instances ([how they start](forge-neoforge.md)) and existing Prism
+instances; it does not convert a loose game folder into an instance or
 certify that an old mod is compatible with a modern JVM.
 
 - Reads both array-style `mcmod.info` and the `modList` object form. These are

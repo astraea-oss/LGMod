@@ -24,12 +24,14 @@ const PROFILE_LIMIT: u64 = 8 << 20;
 const JAR_LIMIT: u64 = 64 << 20;
 
 pub fn covers(minecraft_version: &str) -> bool {
-    let mut parts = minecraft_version.split('.').map(str::parse::<u32>);
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(Ok(1)), Some(Ok(7)), Some(Ok(10)), None) => true,
-        (Some(Ok(1)), Some(Ok(8..=12)), None | Some(Ok(_)), None) => true,
-        _ => false,
-    }
+    let numbers = minecraft_version
+        .split('.')
+        .map(|part| part.parse().ok())
+        .collect::<Option<Vec<u32>>>();
+    matches!(
+        numbers.as_deref(),
+        Some([1, 7, 10] | [1, 8..=12] | [1, 8..=12, _])
+    )
 }
 
 /// Forge's Maven versions start with the Minecraft version, and at times end

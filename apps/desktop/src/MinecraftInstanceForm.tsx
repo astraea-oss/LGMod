@@ -3,11 +3,13 @@ import { createPortal } from "react-dom";
 import {
   createMinecraftInstance,
   emptyInstanceDraft,
+  forgeSupportPage,
   instanceDraftProblem,
   loaderChoices,
   loaderName,
   loadLoaderVersions,
   loadMinecraftVersions,
+  openForgeSupportPage,
   selectableVersions,
   type InstanceDraft,
   type LoaderId,
@@ -81,6 +83,7 @@ export function InstanceFields({ draft, onChange, disabled, transport, autoFocus
           : <input value={draft.loaderVersion} placeholder="Exact version" disabled={disabled} onChange={(event) => onChange({ ...draft, loaderVersion: event.target.value })} />}
       </label>}
     </div>
+    {draft.loader === "forge" && <p className="muted">Ads on Forge’s download page pay for its development, and LGMod skips that page. Please consider <a href={forgeSupportPage} onClick={(event) => { event.preventDefault(); setLoaderNotice(""); openForgeSupportPage(transport).catch((failure) => setLoaderNotice(String(failure))); }}>supporting Forge on Patreon</a>.</p>}
     {loaderVersions && !loaderVersions.length && <p className="muted" role="status">{loaderName(draft.loader)} lists no versions for Minecraft {draft.minecraftVersion}.</p>}
     {loaderNotice && <p className="muted" role="status">{loaderNotice}</p>}
   </>;

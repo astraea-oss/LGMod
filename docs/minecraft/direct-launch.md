@@ -1,9 +1,10 @@
 # Direct launch
 
 LGMod starts its own (native) Minecraft Instances without another launcher. It
-downloads the game from Mojang, mounts the loadout and runs `java`. Vanilla
-instances work today; instances with a loader are refused with a message until
-that loader is supported. Prism instances still start through Prism.
+downloads the game from Mojang, mounts the loadout and runs `java`. Vanilla and
+[Forge and NeoForge](forge-neoforge.md) instances work today. Those with a loader
+that is not supported are refused with a message. Prism instances still start
+through Prism.
 
 A launch needs a signed-in [Minecraft Account](accounts.md) whose ownership was
 verified. If Microsoft cannot be reached, LGMod asks whether to play offline. It
@@ -70,8 +71,11 @@ disk, to the session plan, to an environment variable or to a log:
 - The worker replaces the token in everything the game prints, and in the log
   files and crash reports the game itself writes.
 
-If the worker died first, a later crash report is not rewritten on disk. LGMod
-still removes credentials it recognises when it shows the report.
+If the worker died first, the token died with it. Recovering the session then
+checks the logs and crash reports written since it began, and removes
+credentials by where they stand, such as after `--accessToken`. Until the session
+is recovered, a crash report of Java can hold the token on disk. LGMod also
+removes credentials it recognises whenever it shows a report.
 
 ## Game log and crash reports
 
@@ -88,3 +92,8 @@ Run it on a private X display (such as Xvfb), never on the desktop.
 
 Checked this way with software rendering: 1.12.2 (Java 8) and 1.21.1 (Java 21)
 reached their menus, 26.3 (Java 25) its loading screen.
+
+Forge up to 1.12.2 refuses demo mode ("DEMO MODE DETECTED") once the game's
+window is open, so its title screen cannot be checked without an account. It also
+drops `--demo` without a word when that is the last argument, and then starts the
+ordinary game: always look for "Play Demo World".

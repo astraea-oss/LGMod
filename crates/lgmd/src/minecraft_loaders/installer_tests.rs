@@ -17,7 +17,7 @@ const PATCHED: &str = "example/client/1/client-1.jar";
 const SPLIT_STEP: &str = "echo split >> \"$2\"; printf split > \"$1\"";
 const PATCH_STEP: &str = "echo patch >> \"$3\"; grep -q split \"$1\" && cat \"$4\" > \"$2\"";
 
-fn jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+pub(crate) fn jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (name, body) in entries {
         zip.start_file(*name, zip::write::SimpleFileOptions::default())
@@ -26,7 +26,7 @@ fn jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
     }
     zip.finish().unwrap().into_inner()
 }
-fn neoforge() -> ModLoader {
+pub(crate) fn neoforge() -> ModLoader {
     ModLoader {
         kind: Loader::NeoForge,
         version: "21.1.1".into(),
@@ -35,12 +35,12 @@ fn neoforge() -> ModLoader {
 
 /// An installer with two client steps: the first publishes the hash of its
 /// result, the second does not.
-struct Fixture {
-    world: World,
+pub(crate) struct Fixture {
+    pub world: World,
     steps: PathBuf,
 }
 impl Fixture {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let world = World::new();
         world.publish(|version| {
             version["downloads"]["client_mappings"] = world.file("/mappings", "names");

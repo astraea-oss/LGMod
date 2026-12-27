@@ -406,6 +406,7 @@ export type DesktopCommandMap = {
     result: MinecraftWorkspaceSnapshot;
   };
   open_minecraft_modrinth_page: { args: { gameId: GameId; instancesDirectory: string; modId: string; version: boolean }; result: void };
+  open_forge_support_page: { args: undefined; result: void };
   start_minecraft_launch: {
     args: { gameId: GameId; instancesDirectory: string; offline: boolean };
     result: { operation: OperationSummary | null; offlineReason: string };
