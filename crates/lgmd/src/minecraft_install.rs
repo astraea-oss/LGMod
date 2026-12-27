@@ -58,6 +58,7 @@ pub struct Upstream {
     /// Where asset objects are, by hash.
     pub assets: String,
     pub java: Adoptium,
+    pub loaders: minecraft_loaders::Servers,
 }
 impl Upstream {
     pub fn official() -> Result<Self> {
@@ -67,6 +68,7 @@ impl Upstream {
             versions: Api::new()?,
             assets: "https://resources.download.minecraft.net".into(),
             java: Adoptium::new()?,
+            loaders: minecraft_loaders::Servers::official(),
         })
     }
 }

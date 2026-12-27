@@ -360,6 +360,20 @@ impl Profile {
         Some(self.java_version.as_ref()?.major_version)
     }
 
+    /// Whether this is a complete loader profile for one Minecraft version.
+    /// Merging alone would start Minecraft without mods if the main class were
+    /// missing.
+    pub fn ensure_loader_for(&self, minecraft: &Self) -> Result<()> {
+        let expected = &minecraft.id;
+        match &self.inherits_from {
+            Some(actual) if actual == expected => {}
+            Some(actual) => bail!("{} is made for Minecraft {actual}, not {expected}", self.id),
+            None => bail!("{} does not say which Minecraft it is made for", self.id),
+        }
+        ensure!(self.main_class.is_some(), "{} has no main class", self.id);
+        Ok(())
+    }
+
     /// Puts a mod loader on top of the Minecraft version it was made for. The
     /// loader chooses the main class and its libraries win over other versions
     /// of the same ones; Minecraft's identity, jar, assets, logging and Java

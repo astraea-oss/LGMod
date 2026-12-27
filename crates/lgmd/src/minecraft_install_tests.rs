@@ -32,10 +32,10 @@ int main(int count, char **arguments) {
 }
 "#;
 
-fn sha1(bytes: &[u8]) -> String {
+pub(crate) fn sha1(bytes: &[u8]) -> String {
     format!("{:x}", Sha1::digest(bytes))
 }
-fn jar(content: &str) -> Vec<u8> {
+pub(crate) fn jar(content: &str) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     zip.start_file("content", zip::write::SimpleFileOptions::default())
         .unwrap();
@@ -135,9 +135,10 @@ impl World {
             versions: Api::at("http://127.0.0.1:1/").unwrap(),
             assets: format!("{}/assets", self.server.endpoint),
             java: Adoptium::loopback(&self.server.endpoint),
+            loaders: minecraft_loaders::Servers::loopback(&self.server.endpoint),
         }
     }
-    fn installer(&self) -> Installer {
+    pub fn installer(&self) -> Installer {
         let owner = format!("lgmod:fixture-{}", Uuid::new_v4());
         Installer::new(
             self.service.paths.clone(),
@@ -152,10 +153,10 @@ impl World {
             .install(VERSION, None, None, &self.temp.path().join("game"))
             .await
     }
-    fn cache(&self) -> Cache {
+    pub fn cache(&self) -> Cache {
         Cache::open(&self.service.paths.data_dir).unwrap()
     }
-    fn unfinished(&self) -> usize {
+    pub fn unfinished(&self) -> usize {
         fs::read_dir(self.cache().downloads()).unwrap().count()
     }
 }
