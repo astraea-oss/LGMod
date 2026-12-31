@@ -22,13 +22,15 @@ const PROBE_TIME: Duration = Duration::from_secs(5);
 
 /// The runtime installed in a Java home directory.
 pub(super) fn installed(home: &Path, source: Source) -> Result<JavaRuntime> {
+    executable_runtime(&java_in(home)?, source)
+}
+fn java_in(home: &Path) -> Result<PathBuf> {
     // Some Java 8 packages only have the inner runtime.
-    let executable = ["bin/java", "jre/bin/java"]
+    ["bin/java", "jre/bin/java"]
         .into_iter()
         .map(|name| home.join(name))
         .find(|path| path.is_file())
-        .context("No Java executable here")?;
-    executable_runtime(&executable, source)
+        .context("No Java executable here")
 }
 
 /// A runtime found by looking around, not chosen by anyone: scripts and
@@ -70,26 +72,54 @@ pub(super) fn executable_runtime(path: &Path, source: Source) -> Result<JavaRunt
 /// path: the file, and every folder on the way to it.
 pub(super) fn private_to_user(path: &Path) -> bool {
     let user = unsafe { libc::geteuid() };
+    let own_group = std::cell::LazyCell::new(|| {
+        let read = |path| fs::read_to_string(path).unwrap_or_default();
+        own_group(user, &read("/etc/passwd"), &read("/etc/group"))
+    });
     path.ancestors().all(|part| {
         part.symlink_metadata().is_ok_and(|metadata| {
             let mode = metadata.mode();
-            // Many systems give each user a group of the same number, and let
-            // that group write by default.
-            let others = if metadata.gid() == user { 0o002 } else { 0o022 };
             // In a sticky folder such as /tmp, others can only add.
             let sticky = metadata.is_dir() && mode & 0o1000 != 0;
-            [0, user].contains(&metadata.uid()) && (sticky || mode & others == 0)
+            [0, user].contains(&metadata.uid())
+                && (sticky
+                    || mode & 0o022 == 0
+                    || mode & 0o002 == 0 && *own_group == Some(metadata.gid()))
         })
     })
+}
+/// The user's main group, if nobody else is in it. Many systems give each user
+/// such a group, and let it write by default. `None` when that is not certain.
+fn own_group(user: u32, passwd: &str, groups: &str) -> Option<u32> {
+    let accounts: Vec<_> = passwd
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(':');
+            let name = fields.next()?;
+            let id: u32 = fields.nth(1)?.parse().ok()?;
+            Some((name, id, fields.next()?.parse::<u32>().ok()?))
+        })
+        .collect();
+    let (name, _, group) = *accounts.iter().find(|(_, id, _)| *id == user)?;
+    let members = groups.lines().find_map(|line| {
+        let mut fields = line.split(':').skip(2);
+        (fields.next()?.parse() == Ok(group)).then(|| fields.next().unwrap_or_default())
+    })?;
+    let alone = members
+        .split(',')
+        .all(|member| member.is_empty() || member == name)
+        && accounts
+            .iter()
+            .all(|(_, id, main)| *main != group || *id == user);
+    alone.then_some(group)
 }
 
 /// A path the user picked: a Java home, a `java` executable, or a script that
 /// starts one. Because they picked it, it may be run to find out what it is.
 pub(super) fn chosen(path: &Path) -> Result<JavaRuntime> {
     ensure!(path.is_absolute(), "The path must be absolute");
-    if path.is_dir() {
-        return installed(path, Source::System);
-    }
+    let home = path.is_dir().then(|| java_in(path)).transpose()?;
+    let path = home.as_deref().unwrap_or(path);
     ensure!(path.is_file(), "There is no Java at this path");
     if let Ok(runtime) = executable_runtime(path, Source::System) {
         return Ok(runtime);
@@ -305,4 +335,25 @@ pub(super) fn probe(executable: &Path) -> Result<Details> {
         value("os.arch"),
         value("java.home"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_group_without_anyone_else_counts_as_the_users_own() {
+        let passwd = "root:x:0:0::/root:/bin/sh\nalex:x:1000:1000::/home/alex:/bin/sh\n";
+        let own = |passwd: &str, groups: &str| own_group(1000, passwd, groups);
+        assert_eq!(
+            own(passwd, "wheel:x:10:alex,sam\nalex:x:1000:\n"),
+            Some(1000)
+        );
+        assert_eq!(own(passwd, "alex:x:1000:alex\n"), Some(1000));
+        assert_eq!(own(passwd, "alex:x:1000:sam\n"), None);
+        assert_eq!(own(passwd, "wheel:x:10:alex\n"), None, "unknown group");
+        let shared = format!("{passwd}sam:x:1001:1000::/home/sam:/bin/sh\n");
+        assert_eq!(own(&shared, "alex:x:1000:\n"), None);
+        assert_eq!(own("", "alex:x:1000:\n"), None, "unknown user");
+    }
 }

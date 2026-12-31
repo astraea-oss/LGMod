@@ -6,8 +6,9 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
+    ffi::OsStr,
     fs,
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -128,8 +129,12 @@ pub fn alive(expected: &Process) -> bool {
 /// Whether `process`, a folder in /proc, runs Java. Its program can have any
 /// name, but always has the virtual machine's library loaded.
 pub fn is_java(process: &Path) -> bool {
+    // Not as text: other mapped files can have any name.
     named_java(process)
-        || fs::read_to_string(process.join("maps")).is_ok_and(|maps| maps.contains("/libjvm.so"))
+        || fs::read(process.join("maps")).is_ok_and(|maps| {
+            let library = b"/libjvm.so";
+            maps.windows(library.len()).any(|part| part == library)
+        })
 }
 fn named_java(process: &Path) -> bool {
     fs::read_link(process.join("exe"))
@@ -159,21 +164,31 @@ pub fn java_processes(game_directory: &Path) -> Result<Vec<Process>> {
                     .context("Cannot inspect a Java process; close it before continuing");
             }
         };
-        let args = command
-            .split(|b| *b == 0)
-            .map(|s| String::from_utf8_lossy(s).into_owned())
-            .collect::<Vec<_>>();
-        let argument = args
-            .windows(2)
-            .find_map(|p| (p[0] == "--gameDir").then_some(p[1].as_str()))
-            .or_else(|| args.iter().find_map(|s| s.strip_prefix("--gameDir=")));
+        let mut arguments = command.split(|byte| *byte == 0);
+        let argument = arguments.find_map(|argument| {
+            let rest = argument.strip_prefix(b"--gameDir")?;
+            match rest.strip_prefix(b"=") {
+                Some(value) => Some(value),
+                None if rest.is_empty() => Some(&b""[..]),
+                None => None,
+            }
+        });
+        // Without `=`, it is the next argument.
+        let argument = match argument {
+            Some(b"") => arguments.next(),
+            other => other,
+        };
         let working = fs::read_link(path.join("cwd")).ok();
         // Before any other program's folder is looked at, which may be on a
         // server that does not answer.
         if !named && (argument.is_none() && working.as_ref() != Some(&target) || !is_java(&path)) {
             continue;
         }
-        let directory = argument.map(PathBuf::from).or(working);
+        // A relative one is meant from where the game runs.
+        let directory = match argument.map(|argument| Path::new(OsStr::from_bytes(argument))) {
+            Some(argument) => Some(working.unwrap_or_default().join(argument)),
+            None => working,
+        };
         if directory.and_then(|p| p.canonicalize().ok()).as_ref() == Some(&target) {
             let p = process(pid)?;
             if alive(&p) {
@@ -519,27 +534,40 @@ mod tests {
             .status();
         assert!(built.unwrap().success());
         let program = game.join("my-runtime");
-        fs::copy("/bin/sleep", &program).unwrap();
-        let found = |java: bool, inside: bool| {
+        let source = game.join("wait.c");
+        fs::write(
+            &source,
+            "#include <unistd.h>\nint main(void) { sleep(60); return 0; }\n",
+        )
+        .unwrap();
+        let built = std::process::Command::new("cc")
+            .arg("-o")
+            .args([&program, &source])
+            .status();
+        assert!(built.unwrap().success());
+        let found = |java: bool, directory: &Path, arguments: &[&str]| {
             let mut command = std::process::Command::new(&program);
-            command.arg("60");
             if java {
                 command.env("LD_PRELOAD", &library);
             }
-            command.current_dir(if inside {
-                game.as_path()
-            } else {
-                Path::new("/")
-            });
-            let mut child = command.spawn().unwrap();
+            let mut child = command
+                .args(arguments)
+                .current_dir(directory)
+                .spawn()
+                .unwrap();
             std::thread::sleep(std::time::Duration::from_millis(200));
             let found = java_processes(&game);
             child.kill().unwrap();
             child.wait().unwrap();
             found.unwrap().iter().any(|p| p.pid == child.id())
         };
-        assert!(found(true, true));
-        assert!(!found(true, false), "another folder");
-        assert!(!found(false, true), "a shell or file manager");
+        let (root, own) = (Path::new("/"), game.to_str().unwrap());
+        assert!(found(true, &game, &[]));
+        assert!(found(true, &game, &["--gameDir", "."]));
+        assert!(found(true, root, &["Main", "--gameDir", own]));
+        assert!(found(true, root, &[&format!("--gameDir={own}")]));
+        assert!(!found(true, root, &[]), "another folder");
+        assert!(!found(true, &game, &["--gameDir", "/"]), "plays elsewhere");
+        assert!(!found(false, &game, &[]), "a shell or file manager");
     }
 }

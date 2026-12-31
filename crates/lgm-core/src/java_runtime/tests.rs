@@ -261,6 +261,15 @@ fn java_that_others_could_change_is_used_only_when_chosen() {
         mode(&part, 0o755);
     }
     assert_eq!(listed(), 1);
+
+    // Without a release file, a chosen one is asked what it is.
+    let home = fixture.path("jvm/unnamed");
+    answering_java(&home.join("bin/java"), &properties("21.0.4"));
+    mode(&home, 0o777);
+    assert_eq!(listed(), 1);
+    let need = Requirement::declared(Some(21));
+    let chosen = fixture.runtimes.resolve(need, Some(&home)).unwrap();
+    assert_eq!(chosen.runtime().unwrap().major, 21);
 }
 
 #[test]
