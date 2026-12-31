@@ -158,6 +158,9 @@ impl Launch<'_> {
         for argument in &needs.jvm_arguments {
             jvm_arguments.push(substitute(argument, common)?);
         }
+        // Java would keep its command line, and with it the token, in a file
+        // in /tmp that stays when the game is killed.
+        jvm_arguments.push("-XX:-UsePerfData".into());
         // Last, so that they win over everything above.
         jvm_arguments.extend(settings.jvm_arguments.iter().cloned());
 
@@ -391,7 +394,7 @@ mod tests {
         }
         let jvm = &launch.jvm_arguments;
         assert_eq!(jvm[..2], ["-Xms1024M", "-Xmx4096M"]);
-        assert_eq!(jvm.last().unwrap(), "-XX:+UseG1GC");
+        assert_eq!(jvm[jvm.len() - 2..], ["-XX:-UsePerfData", "-XX:+UseG1GC"]);
         let class_path = value(jvm, "-cp").split(':').collect::<Vec<_>>();
         assert!(
             class_path

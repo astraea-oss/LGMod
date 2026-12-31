@@ -17,10 +17,8 @@ use lgm_core::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::CString,
     fs,
     io::Read,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::ExitStatus,
     time::Duration,
@@ -362,16 +360,7 @@ impl Build<'_> {
         .arg(main_class(&command.class_path[0]).with_context(failed)?)
         .args(&command.arguments)
         .current_dir(staging.join("empty"));
-        for name in [
-            "JAVA_TOOL_OPTIONS",
-            "_JAVA_OPTIONS",
-            "JDK_JAVA_OPTIONS",
-            "CLASSPATH",
-            "LD_LIBRARY_PATH",
-            "LD_PRELOAD",
-        ] {
-            java.env_remove(name);
-        }
+        lgm_core::child_environment::for_tool(&mut java);
         let ended = process::run(&self.installer.handle, java, STEP_LIMIT).await?;
         let problem = match ended.status {
             Some(status) if status.success() => {
@@ -428,13 +417,8 @@ fn excerpt(output: &str) -> String {
 }
 
 fn enough_space(folder: &Path) -> Result<()> {
-    let path = CString::new(folder.as_os_str().as_bytes())?;
-    let mut space: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(path.as_ptr(), &mut space) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("Cannot check the free space");
-    }
     ensure!(
-        space.f_bavail.saturating_mul(space.f_frsize) >= FREE_SPACE,
+        lgm_core::disk_space::free(folder)? >= FREE_SPACE,
         "Less than {} MB are free in {}",
         FREE_SPACE >> 20,
         folder.display()

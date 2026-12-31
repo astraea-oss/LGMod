@@ -176,7 +176,7 @@ fn run(world: &World, mode: Mode, observer: Option<Observer>) -> Result<Minecraf
             Ok(instance)
         }
         Err(error) => {
-            adoption.roll_back()?;
+            adoption.roll_back(|| Ok(()))?;
             Err(error)
         }
     }
@@ -187,7 +187,7 @@ fn recover(world: &World) {
         if adoption.published().is_some() {
             adoption.finish().unwrap();
         } else {
-            adoption.roll_back().unwrap();
+            adoption.roll_back(|| Ok(())).unwrap();
         }
     }
 }
@@ -290,7 +290,7 @@ fn an_instance_on_a_real_disk_is_moved_and_returned() {
             adoption.copy(&mut |_, _| Ok(())).unwrap();
         }
         adoption.publish("{}".into()).unwrap();
-        adoption.roll_back().unwrap();
+        adoption.roll_back(|| Ok(())).unwrap();
         assert_eq!(snapshot(&world.instances.join("Pack")), original);
         assert!(world.leftovers().is_empty() && world.native().is_empty());
         let instance = run(&world, Mode::Move, None).unwrap();
@@ -457,7 +457,7 @@ fn cancelling_a_copy_leaves_nothing_behind() {
             })
             .unwrap_err();
         assert_eq!(error.to_string(), "Cancelled");
-        adoption.roll_back().unwrap();
+        adoption.roll_back(|| Ok(())).unwrap();
         assert_eq!(snapshot(&world.instances.join("Pack")), original);
         assert!(world.leftovers().is_empty());
         assert!(world.native().is_empty());
@@ -481,7 +481,7 @@ fn an_original_that_changes_during_the_copy_is_not_adopted() {
         Ok(())
     });
     assert!(result.is_err());
-    adoption.roll_back().unwrap();
+    adoption.roll_back(|| Ok(())).unwrap();
     assert_eq!(fs::read(&level).unwrap(), b"newer world");
 
     let mut adoption = world.begin(Mode::Copy, None).unwrap();
@@ -489,7 +489,23 @@ fn an_original_that_changes_during_the_copy_is_not_adopted() {
     adoption.ensure_unchanged().unwrap();
     fs::write(world.instances.join("Pack/options.txt"), "later").unwrap();
     assert!(adoption.ensure_unchanged().is_err());
-    adoption.roll_back().unwrap();
+    adoption.roll_back(|| Ok(())).unwrap();
+}
+
+#[test]
+fn the_journal_of_an_undone_adoption_stays_until_the_caller_let_go() {
+    let world = World::new(false);
+    let original = build(&world, None);
+    let mut adoption = world.begin(Mode::Copy, None).unwrap();
+    adoption.copy(&mut |_, _| Ok(())).unwrap();
+    let error = adoption
+        .roll_back(|| anyhow::bail!("still reserved"))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "still reserved");
+    assert_eq!(unfinished(&world.data).unwrap().len(), 1);
+    recover(&world);
+    assert_eq!(snapshot(&world.instances.join("Pack")), original);
+    assert!(world.leftovers().is_empty());
 }
 
 #[test]
@@ -501,7 +517,7 @@ fn an_original_that_cannot_return_stays_safe_and_is_reported() {
     assert!(adoption.take_over().unwrap());
     // Someone creates the folder again before the rollback.
     write(&source.join("other.txt"), b"theirs");
-    let error = format!("{:#}", adoption.roll_back().unwrap_err());
+    let error = format!("{:#}", adoption.roll_back(|| Ok(())).unwrap_err());
     assert!(error.contains("files are safe at"), "{error}");
     assert_eq!(fs::read(source.join("other.txt")).unwrap(), b"theirs");
     assert_eq!(unfinished(&world.data).unwrap().len(), 1);
@@ -516,7 +532,7 @@ fn an_original_that_cannot_return_stays_safe_and_is_reported() {
     let staging = adoption.staging();
     let hidden = world.instances.with_extension("hidden");
     fs::rename(&source, &hidden).unwrap();
-    assert!(adoption.roll_back().is_err());
+    assert!(adoption.roll_back(|| Ok(())).is_err());
     assert!(staging.join("minecraft/saves/World/level.dat").exists());
     fs::rename(&hidden, &source).unwrap();
     recover(&world);

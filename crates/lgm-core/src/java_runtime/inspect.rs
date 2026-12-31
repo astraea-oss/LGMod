@@ -242,16 +242,7 @@ pub(super) fn probe(executable: &Path) -> Result<Details> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .process_group(0);
-    for name in [
-        "JAVA_TOOL_OPTIONS",
-        "_JAVA_OPTIONS",
-        "JDK_JAVA_OPTIONS",
-        "CLASSPATH",
-        "LD_LIBRARY_PATH",
-        "LD_PRELOAD",
-    ] {
-        command.env_remove(name);
-    }
+    crate::child_environment::for_tool(&mut command);
     let mut child = start(&mut command).context("Cannot start Java")?;
     let group = -(child.id() as i32);
     let output = child.stderr.take().unwrap();

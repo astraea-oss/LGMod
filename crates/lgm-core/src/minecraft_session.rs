@@ -80,6 +80,10 @@ pub struct Session {
     #[serde(default)]
     pub crash_reports: Vec<String>,
     pub plan_sha256: String,
+    /// LGMod started Java itself and has the game's log. Otherwise another
+    /// launcher did.
+    #[serde(default)]
+    pub direct: bool,
 }
 pub fn now() -> u64 {
     std::time::SystemTime::now()
@@ -158,6 +162,24 @@ pub fn java_processes(game_directory: &Path) -> Result<Vec<Process>> {
         }
     }
     Ok(result)
+}
+/// Whether this session's game may still run: the process its worker recorded,
+/// whatever its program is called, or any Java that uses the instance.
+pub fn game_running(plan: &Plan) -> Result<bool> {
+    let state = plan.session_dir.join("minecraft-state.json");
+    let recorded = crate::minecraft::plain_file(&state, 1024 * 1024)
+        .ok()
+        .and_then(|file| serde_json::from_reader::<_, Session>(file).ok())
+        .and_then(|session| session.game);
+    if recorded.as_ref().is_some_and(alive) {
+        return Ok(true);
+    }
+    let game = plan
+        .instance
+        .game_directory
+        .as_ref()
+        .context("Missing game directory")?;
+    Ok(!java_processes(game)?.is_empty())
 }
 pub fn metadata_hash(instance: &MinecraftInstance) -> Result<String> {
     // Prism updates playtime/last-launch/runtime bookkeeping in instance.cfg

@@ -16,6 +16,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use lgm_core::{
+    disk_space,
     extract::Limits,
     minecraft::JAR_LIMIT,
     minecraft_cache::Cache,
@@ -79,7 +80,8 @@ impl Sources {
 }
 
 fn open(path: &str) -> Result<Archive> {
-    let archive = Archive::open(Path::new(path))?;
+    let mut archive = Archive::open(Path::new(path))?;
+    archive.unpacked_size(LIMITS)?;
     let pack = &archive.pack;
     if let Some(loader) = &pack.loader {
         ensure!(
@@ -90,6 +92,25 @@ fn open(path: &str) -> Result<Archive> {
         );
     }
     Ok(archive)
+}
+
+/// Left free, so that an import never fills the disk completely.
+const SPARE_SPACE: u64 = 256 << 20;
+
+/// The downloads are moved to where they belong, so they are needed once.
+fn ensure_fits(free: u64, unpacked: u64, downloads: &[Download]) -> Result<()> {
+    let needed = downloads
+        .iter()
+        .fold(unpacked.saturating_add(SPARE_SPACE), |sum, download| {
+            sum.saturating_add(download.size)
+        });
+    ensure!(
+        free >= needed,
+        "Not enough disk space: the modpack needs {} MB, and {} MB are free",
+        needed >> 20,
+        free >> 20
+    );
+    Ok(())
 }
 
 /// Everything that can be refused without asking a server.
@@ -255,7 +276,13 @@ impl Import {
     async fn run(mut self, request: proto::StartMinecraftModpackImportRequest) -> Result<Finished> {
         self.handle.report(0, 0, "Reading the modpack")?;
         let path = request.path.clone();
-        let archive = tokio::task::spawn_blocking(move || open(&path)).await??;
+        let (archive, unpacked) = tokio::task::spawn_blocking(move || {
+            let mut archive = open(&path)?;
+            let unpacked = archive.unpacked_size(LIMITS)?;
+            anyhow::Ok((archive, unpacked))
+        })
+        .await??;
+        ensure_fits(disk_space::free(&self.paths.data_dir)?, unpacked, &[])?;
         let mut pack = archive.pack.clone();
         for skipped in &request.skip_files {
             let index = pack
@@ -306,6 +333,11 @@ impl Import {
                     .await?
             }
         };
+        ensure_fits(
+            disk_space::free(&self.paths.data_dir)?,
+            unpacked,
+            &files.downloads,
+        )?;
         let staging = Staging(
             Cache::open(&self.paths.data_dir)?
                 .downloads()

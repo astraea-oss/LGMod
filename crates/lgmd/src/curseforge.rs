@@ -7,12 +7,14 @@ use crate::{
     secret_store::{Place, SecretStore, StoreError},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use lgm_core::credentials::{Redactor, Secret};
+use lgm_core::{
+    child_environment::CURSEFORGE_API_KEY as VARIABLE,
+    credentials::{Redactor, Secret},
+};
 use lgm_proto::daemon as proto;
 use serde::Deserialize;
 use std::{path::Path, sync::Arc};
 
-const VARIABLE: &str = "LGMOD_CURSEFORGE_API_KEY";
 const REPLY_LIMIT: u64 = 32 << 20;
 /// Files or projects per request.
 const BATCH: usize = 500;

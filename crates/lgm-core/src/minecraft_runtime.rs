@@ -57,6 +57,10 @@ fn writes_elsewhere(argument: &str) -> bool {
         | "-XX:+HeapDumpAfterFullGC"
         | "-XX:LogFile"
         | "-XX:+LogVMOutput"
+        | "-XX:+LogCompilation"
+        | "-XX:+UsePerfData"
+        | "-XX:+PerfDataSaveToFile"
+        | "-XX:PerfDataSaveFile"
         | "-XX:StartFlightRecording"
         | "-XX:FlightRecorderOptions"
         // These read more options from a file.
@@ -227,6 +231,9 @@ mod tests {
             "-Xloggc:/tmp/gc.log",
             "-Xlog:all:file=/tmp/all.log",
             "-Xlog:gc:gc.log",
+            "-XX:+LogCompilation",
+            "-XX:+UsePerfData",
+            "-XX:+PerfDataSaveToFile",
         ] {
             let settings = arguments(&["-XX:+UseG1GC", refused]);
             settings.validate().unwrap();

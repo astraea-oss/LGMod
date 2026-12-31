@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use fs2::FileExt;
 use lgm_core::paths::AppPaths;
 use lgm_core::{
+    child_environment::without_secrets,
     credentials::Redactor,
     game_id::GameId,
     integration::{Capability, GameIntegration, Integration, LaunchMode},
@@ -1399,7 +1400,7 @@ impl Lgmd for DaemonService {
                 let _ = deactivate_inner(&paths, &database, &session.id);
                 return Err(error);
             }
-            match ProcessCommand::new("steam")
+            match without_secrets(&mut ProcessCommand::new("steam"))
                 .args(Integration::parse(&app_id)?.launch_arguments()?)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1950,6 +1951,7 @@ fn activate_inner(
         bail!(error);
     }
     let mut worker_command = ProcessCommand::new(&worker);
+    without_secrets(&mut worker_command);
     worker_command.arg("--prepared-verification-receipt").arg(
         paths
             .generations_dir
@@ -2389,6 +2391,7 @@ fn complete_redmod_inner(
         lgm_core::session_report::write_atomic(&directory.join("redmod.json"), &record)?;
         wait_for_worker_exit(&directory, &session.id);
         let mut worker_command = ProcessCommand::new(worker_executable()?);
+        without_secrets(&mut worker_command);
         worker_command
             .args(["--gameplay", "--generation"])
             .arg(&manifest)

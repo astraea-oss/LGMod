@@ -74,6 +74,48 @@ mod tests {
         }
     }
 
+    /// Java's and this expression syntax agree on everything the filter uses.
+    #[test]
+    fn the_filter_removes_credentials_and_leaves_ordinary_lines_alone() {
+        let filtered = without_credentials(include_str!(
+            "../tests/fixtures/minecraft/client-1.21.2.xml"
+        ))
+        .unwrap();
+        // %replace{pattern}{expression}{replacement}, where Log4j counts braces.
+        let start = filtered.find("%xEx}{").unwrap() + "%xEx}{".len();
+        let (expression, rest) = filtered[start..].split_once('}').unwrap();
+        let replacement = rest.strip_prefix('{').unwrap().split_once('}').unwrap().0;
+        let expression = regex::Regex::new(&expression.replace("&quot;", "\"")).unwrap();
+        let clean = |line: &str| expression.replace_all(line, replacement).into_owned();
+        const SECRET: &str = "Abc-123_def.456";
+        for before in [
+            "[main/INFO]: Launching with --accessToken ",
+            "arguments: [--username, Alex, --accessToken, ",
+            "--refresh_token=",
+            "{\"accessToken\":\"",
+            "{\"access_token\": \"",
+            "Authorization: Bearer ",
+            "Session ID is token:",
+            "java.io.IOException: refused\n\tat a.B(C.java:1) XBL3.0 x=",
+        ] {
+            assert_eq!(
+                clean(&format!("{before}{SECRET} --version 1")),
+                format!("{before}[redacted] --version 1")
+            );
+        }
+        assert_eq!(
+            clean("got eyJhbGciOi.eyJzdWIi.c2lnbmF0dXJl back"),
+            "got [redacted] back"
+        );
+        for ordinary in [
+            "[main/INFO]: Setting user: Alex",
+            "Loaded 7 recipes in 12:30:01",
+            "Registered tokens for 3 mods",
+        ] {
+            assert_eq!(clean(ordinary), ordinary);
+        }
+    }
+
     #[test]
     fn an_unknown_configuration_is_not_guessed_at() {
         for other in [

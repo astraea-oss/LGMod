@@ -474,3 +474,45 @@ async fn live_modpack_import_can_be_prepared() {
     let ready = fixture.act(id, "prepare", "", "");
     println!("{:?}", ready.map(|ready| ready["prepared"].clone()));
 }
+
+#[tokio::test]
+async fn a_pack_that_unpacks_to_too_much_is_refused_before_any_download() {
+    let fixture = Fixture::new();
+    let index = json!({"formatVersion": 1, "game": "minecraft", "versionId": "1.0", "name": "Pack",
+        "files": [fixture.listed("mods/a.jar", b"never fetched")],
+        "dependencies": {"minecraft": "1.21.1"}})
+    .to_string();
+    let path = fixture.temp.path().join("bomb.mrpack");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("modrinth.index.json", options).unwrap();
+    zip.write_all(index.as_bytes()).unwrap();
+    zip.start_file(
+        "overrides/zeros",
+        options.compression_method(zip::CompressionMethod::Bzip2),
+    )
+    .unwrap();
+    zip.write_all(&vec![0; 8 << 20]).unwrap();
+    zip.finish().unwrap();
+    let operation = fixture.import(&path, None, &[]).await;
+    assert_eq!(operation.state, "failed");
+    assert!(operation.error.unwrap().contains("ratio"));
+    assert!(fixture.server.requests().is_empty());
+    fixture.assert_nothing_left();
+}
+
+#[test]
+fn an_import_needs_room_for_its_downloads_and_its_own_files() {
+    let download = |size| Download {
+        name: String::new(),
+        target: Target::Path("mods/a.jar".into()),
+        sources: vec![],
+        size,
+        enabled: true,
+    };
+    let downloads = [download(30), download(12)];
+    let needed = SPARE_SPACE + 100 + 42;
+    ensure_fits(needed, 100, &downloads).unwrap();
+    assert!(ensure_fits(needed - 1, 100, &downloads).is_err());
+    assert!(ensure_fits(u64::MAX - 1, 100, &[download(u64::MAX)]).is_err());
+}

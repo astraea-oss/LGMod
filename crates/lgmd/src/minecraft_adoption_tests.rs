@@ -313,6 +313,64 @@ fn an_original_that_changed_after_the_commit_or_cannot_be_trashed_is_kept() {
 }
 
 #[test]
+fn an_original_that_was_started_after_the_commit_is_not_trashed() {
+    let (fixture, _other) = Fixture::crossing();
+    let java = fixture.temp.path().join("java");
+    fs::copy("/bin/sleep", &java).unwrap();
+    let game = fixture.source().join("minecraft");
+    let running = Arc::new(Mutex::new(None));
+    let started = running.clone();
+    let finished = fixture.run(
+        true,
+        Some(Box::new(move |step| {
+            if step == "registered" {
+                let child = Command::new(&java).arg("60").current_dir(&game).spawn()?;
+                *started.lock().unwrap() = Some(child);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(())
+        })),
+    );
+    let mut child = running.lock().unwrap().take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let message = finished.unwrap().message;
+    assert!(
+        message.contains("still at") && message.contains("running"),
+        "{message}"
+    );
+    assert_eq!(Fixture::world(&fixture.source()), b"unchanged world");
+}
+
+#[test]
+fn the_reservation_is_released_while_the_journal_can_still_be_found() {
+    for move_files in [false, true] {
+        let fixture = Fixture::new();
+        let (data, reservations) = (
+            fixture.paths.data_dir.clone(),
+            fixture.paths.reservations_dir.clone(),
+        );
+        let seen = Arc::new(Mutex::new(false));
+        let observed = seen.clone();
+        fixture
+            .run(
+                move_files,
+                Some(Box::new(move |step| {
+                    if step == "released" {
+                        assert_eq!(unfinished(&data)?.len(), 1);
+                        assert!(ReservationStore::open(&reservations)?.list()?.is_empty());
+                        *observed.lock().unwrap() = true;
+                    }
+                    Ok(())
+                })),
+            )
+            .unwrap();
+        assert!(*seen.lock().unwrap());
+        fixture.assert_clean("finished");
+    }
+}
+
+#[test]
 fn failures_up_to_the_commit_leave_the_original_and_its_workspace() {
     for crossing in [false, true] {
         for move_files in [false, true] {

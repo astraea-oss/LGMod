@@ -319,6 +319,8 @@ export type MinecraftSession = {
   exitSignal?: number | null;
   // Paths inside the game directory.
   crashReports?: string[];
+  // LGMod started Java itself, so it has the game's log.
+  direct?: boolean;
 };
 
 export type MinecraftWorkspaceSnapshot = {

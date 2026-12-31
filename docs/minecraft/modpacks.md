@@ -15,8 +15,10 @@ loadout, so they can be switched off or removed. Files the modpack brings itself
 are normal files of the instance, and win over listed ones with the same path.
 
 A modpack is untrusted. Absolute paths, `..`, links, names that differ only in case,
-and archives that unpack to more than 8 GiB are refused before anything is
-downloaded.
+and archives that say they unpack to more than 8 GiB, or to over 1000 times their
+size, are refused before anything is downloaded. So is a modpack that does not fit
+on the disk. The size limits apply again to the real contents while they are
+unpacked.
 
 ## Modrinth
 
@@ -59,6 +61,7 @@ lgm minecraft minecraft:<id> skip_download --mod-id 123-456
 from [CurseForge for Studios](https://console.curseforge.com/). The key is stored
 in the desktop keyring or, if the user agrees, in an owner-only file.
 It is sent to `api.curseforge.com` only, never shown again, and removed from logs.
+Games, launchers and loader installers that LGMod starts do not inherit it.
 
 The environment variable `LGMOD_CURSEFORGE_API_KEY` of the daemon takes precedence
 over a stored key. It is meant for development and for systems without a keyring:

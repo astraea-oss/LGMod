@@ -64,8 +64,10 @@ and last the instance's own, which therefore win.
 
 Arguments that make Java write reports elsewhere are refused, and left out with a
 note when they come from Prism: `-XX:ErrorFile`, heap dumps, flight recordings,
-`-Xloggc` and `-Xlog` with a file, and options that read more options from a file.
-Such files can contain the account's token.
+`-Xloggc` and `-Xlog` with a file, compilation logs, performance data, and options
+that read more options from a file. Such files can contain the account's token.
+LGMod turns Java's performance data off (`-XX:-UsePerfData`), because Java keeps
+its command line in it, in `/tmp`. Tools like `jps` therefore do not list the game.
 
 ## The access token
 
@@ -89,10 +91,12 @@ the token. LGMod limits that in two ways:
    configuration of their own, and one LGMod does not know, are not filtered.
 2. When the game has ended, the worker removes the token from every log and report
    written since the session began, also from logs packed as `.log.gz`. Until then,
-   what got past the filter is on disk. A file that is open is never rewritten.
+   what got past the filter is on disk. A file that a Java process still has open
+   is never rewritten.
 
 What could not be checked is named in the session's result: files behind a link,
-damaged ones, those over 4 GB of text, and those a program still has open. Core
+damaged or unreadable ones, those over 4 GB of text, and those Java still has open.
+Recovering an interrupted session also names those that are gone by then. Core
 dumps and files that mods write elsewhere are not checked.
 
 If the worker died first, the token died with it. Once the game has ended too, the
@@ -106,7 +110,7 @@ recognises whenever it shows a report.
 The **Output** tab follows the game log, shows how the game ended and lists its
 crash reports (`crash-reports/` and the JVM's `hs_err_pid*.log`). The log is in
 the session's folder, in at most two parts of 8 MiB each, so a very long log
-loses its beginning. Games started by another launcher have no log here.
+loses its beginning. Sessions that another launcher started have no log here.
 
 ## Checking with the real game
 

@@ -2,7 +2,7 @@
 //! game wrote afterwards. Unmounting still needs the user, who has to confirm
 //! that the instance is closed; this does not.
 use super::*;
-use lgmfs::minecraft_reports::redact_session;
+use lgmfs::minecraft_reports::{Unchecked, redact_session};
 
 const CHECKED: &str = "minecraft-redacted.json";
 const INTERVAL: Duration = Duration::from_secs(20);
@@ -38,6 +38,25 @@ fn redact(paths: &AppPaths, database: &Database) -> Result<()> {
     Ok(())
 }
 
+/// Adds what was unchecked right after the game ended and is gone by now, so
+/// that nobody can check it any more.
+pub(crate) fn add_missed(plan: &Plan, unchecked: &mut Unchecked) {
+    let Ok(file) = minecraft::plain_file(&plan.session_dir.join(CHECKED), 16 << 20) else {
+        return;
+    };
+    let (Ok(missed), Some(game)) = (
+        serde_json::from_reader::<_, Vec<(String, String)>>(file),
+        &plan.instance.game_directory,
+    ) else {
+        return;
+    };
+    unchecked.files.extend(
+        missed
+            .into_iter()
+            .filter(|(name, _)| game.join(name).symlink_metadata().is_err()),
+    );
+}
+
 /// The session, if its worker is gone and its files were not checked yet.
 fn abandoned(paths: &AppPaths, id: &str) -> Option<Session> {
     if paths.sessions_dir.join(id).join(CHECKED).exists() {
@@ -62,12 +81,7 @@ fn redact_one(paths: &AppPaths, id: &str) -> Result<()> {
         return Ok(());
     };
     let plan = session_plan(paths, &session)?;
-    let game = plan
-        .instance
-        .game_directory
-        .as_ref()
-        .context("Missing game directory")?;
-    if !runtime::java_processes(game)?.is_empty() {
+    if runtime::game_running(&plan)? {
         return Ok(());
     }
     let unchecked = redact_session(&plan, &Redactor::default());
@@ -135,5 +149,55 @@ mod tests {
             fs::read_to_string(game.join("hs_err_pid7.log")).unwrap(),
             LINE
         );
+    }
+
+    #[test]
+    fn a_game_whose_java_has_another_name_still_counts_as_running() {
+        let (_temp, paths, database, instances) = setup();
+        let (game, state) = interrupted_session(&paths, &database, &instances);
+        let report = game.join("hs_err_pid7.log");
+        fs::write(&report, LINE).unwrap();
+        let java = game.join("my-jvm");
+        fs::copy("/bin/sleep", &java).unwrap();
+        let mut running = Command::new(&java).arg("60").spawn().unwrap();
+        let mut session: Session = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+        session.game = Some(runtime::process(running.id()).unwrap());
+        lgm_core::session_report::write_atomic(&state, &session).unwrap();
+
+        redact(&paths, &database).unwrap();
+        let untouched = fs::read_to_string(&report).unwrap();
+        let plan = session_plan(&paths, &session).unwrap();
+        let recovered = lgmfs::minecraft::recover(&plan, &Redactor::default());
+        running.kill().unwrap();
+        running.wait().unwrap();
+        assert_eq!(untouched, LINE);
+        assert!(recovered.unwrap_err().to_string().contains("still running"));
+
+        redact(&paths, &database).unwrap();
+        assert!(!fs::read_to_string(&report).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn recovery_still_names_what_was_unchecked_and_is_gone_now() {
+        let (_temp, paths, database, instances) = setup();
+        let (game, state) = interrupted_session(&paths, &database, &instances);
+        fs::create_dir(game.join("logs")).unwrap();
+        let elsewhere = instances.join("elsewhere.log");
+        fs::write(&elsewhere, LINE).unwrap();
+        for name in ["gone.log", "kept.log"] {
+            std::os::unix::fs::symlink(&elsewhere, game.join("logs").join(name)).unwrap();
+        }
+        redact(&paths, &database).unwrap();
+        fs::remove_file(game.join("logs/gone.log")).unwrap();
+        let session: Session = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+        let plan = session_plan(&paths, &session).unwrap();
+        let mut unchecked = lgmfs::minecraft::recover(&plan, &Redactor::default()).unwrap();
+        add_missed(&plan, &mut unchecked);
+        let names: Vec<_> = unchecked
+            .files
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(names, ["logs/kept.log", "logs/gone.log"]);
     }
 }

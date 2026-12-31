@@ -3,6 +3,7 @@
 use crate::minecraft_reports;
 use anyhow::{Context, Result, ensure};
 use lgm_core::{
+    child_environment::for_game,
     credentials::{Redactor, Secret},
     minecraft_instance::Origin,
     minecraft_launch::{DirectLaunch, argument_file},
@@ -100,13 +101,10 @@ impl Game {
             // Also how a running game is recognised, and where Java puts
             // reports of its own crashes.
             .current_dir(directory)
-            // Java would add these to the arguments chosen for the instance.
-            .env_remove("JDK_JAVA_OPTIONS")
-            .env_remove("JAVA_TOOL_OPTIONS")
-            .env_remove("_JAVA_OPTIONS")
             .stdin(Stdio::null())
             .stdout(writer.try_clone()?)
             .stderr(writer);
+        for_game(&mut command);
         let started = SystemTime::now();
         let child = command
             .spawn()

@@ -189,6 +189,7 @@ impl Fixture {
             .stdout(Stdio::null())
             .stderr(fs::File::create(self.plan.session_dir.join("worker.log")).unwrap())
             .env("JAVA_TOOL_OPTIONS", "-Dinherited=true")
+            .env("LGMOD_CURSEFORGE_API_KEY", "fixture-key")
             .spawn()
             .unwrap();
         let mut input = worker.stdin.take().unwrap();
@@ -293,7 +294,7 @@ fn java_gets_the_token_privately_and_nothing_saves_it() {
         r#"
 cat "$ARGUMENT_FILE" > config/received
 printf '%s' "$ARGUMENTS" > config/command-line
-printf '%s' "$JAVA_TOOL_OPTIONS" > config/environment
+printf '%s' "$JAVA_TOOL_OPTIONS$LGMOD_CURSEFORGE_API_KEY" > config/environment
 cp mods/imported.jar config/seen.jar
 token=$(sed -n '/accessToken/{n;s/"//g;p}' "$ARGUMENT_FILE")
 echo "Session ID is token:$token:uuid"
@@ -312,6 +313,7 @@ sleep 1
     assert!(running.game.is_some());
     let finished = fixture.wait("finished");
     assert_eq!((finished.exit_code, finished.exit_signal), (Some(0), None));
+    assert!(finished.direct);
     assert!(finished.crash_reports.is_empty());
     assert_eq!(
         fixture.read("config/received"),

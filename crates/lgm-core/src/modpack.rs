@@ -2,7 +2,8 @@
 //! list of files to download and a folder of files to unpack. Everything in
 //! them is untrusted; nothing here downloads or runs anything.
 use crate::{
-    extract::Tree,
+    archive::ensure_ratio,
+    extract::{Limits, Tree},
     minecraft::plain_file,
     minecraft_instance::{Loader, ModLoader},
 };
@@ -203,6 +204,24 @@ impl Archive {
             .into_values()
             .map(|(path, file, _)| (path, file))
             .collect())
+    }
+
+    /// How much [`Self::unpack`] will write, by what the archive says itself.
+    /// Refuses what cannot stay within `limits`, which still apply to the real
+    /// contents while they are written.
+    pub fn unpacked_size(&mut self, limits: Limits) -> Result<u64> {
+        let (mut total, mut compressed) = (0u64, 0u64);
+        for index in self.contents()?.into_values().flatten() {
+            let entry = self.zip.by_index_raw(index)?;
+            total = total.saturating_add(entry.size());
+            compressed = compressed.saturating_add(entry.compressed_size());
+            ensure!(
+                entry.size() <= limits.file_bytes && total <= limits.total_bytes,
+                "The modpack unpacks to more than the allowed size"
+            );
+        }
+        ensure_ratio(total, compressed)?;
+        Ok(total)
     }
 
     /// The paths that [`Self::unpack`] writes, relative to the game folder.

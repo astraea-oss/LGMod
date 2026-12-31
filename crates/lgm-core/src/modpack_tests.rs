@@ -330,3 +330,44 @@ fn real_modpacks_are_read_and_unpacked() {
         );
     }
 }
+
+#[test]
+fn a_pack_that_unpacks_to_too_much_is_refused_by_what_it_declares() {
+    let index = index(vec![]).to_string();
+    let size = |content: &str, limits| {
+        let (_temp, path) = pack(&[
+            (MODRINTH_INDEX, &index),
+            ("overrides/a", content),
+            ("overrides/b", content),
+        ]);
+        Archive::open(&path).unwrap().unpacked_size(limits)
+    };
+    assert_eq!(size(&"x".repeat(1000), LIMITS).unwrap(), 2000);
+    assert!(size(&"x".repeat(1001), LIMITS).is_err());
+    let total = Limits {
+        total_bytes: 1999,
+        ..LIMITS
+    };
+    assert!(size(&"x".repeat(1000), total).is_err());
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("bomb");
+    let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+    let options = SimpleFileOptions::default();
+    zip.start_file(MODRINTH_INDEX, options).unwrap();
+    zip.write_all(index.as_bytes()).unwrap();
+    let dense = options.compression_method(zip::CompressionMethod::Bzip2);
+    zip.start_file("overrides/zeros", dense).unwrap();
+    zip.write_all(&vec![0; 8 << 20]).unwrap();
+    zip.finish().unwrap();
+    let generous = Limits {
+        entries: 100,
+        file_bytes: 1 << 30,
+        total_bytes: 1 << 30,
+    };
+    let error = Archive::open(&path)
+        .unwrap()
+        .unpacked_size(generous)
+        .unwrap_err();
+    assert!(error.to_string().contains("ratio"), "{error}");
+}

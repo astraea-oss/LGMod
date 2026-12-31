@@ -36,14 +36,7 @@ fn publish(plan: &Plan, state: &mut Session) -> Result<()> {
 /// Ends a session: removes tokens from the game's files, unmounts, and gives
 /// the instance back. Returns which files could not be checked.
 pub fn recover(plan: &Plan, redactor: &Redactor) -> Result<Unchecked> {
-    if !runtime::java_processes(
-        plan.instance
-            .game_directory
-            .as_ref()
-            .context("Missing game directory")?,
-    )?
-    .is_empty()
-    {
+    if runtime::game_running(plan)? {
         bail!("Minecraft is still running");
     }
     let unchecked = minecraft_reports::redact_session(plan, redactor);
@@ -351,6 +344,7 @@ pub fn run(path: &Path, expected_hash: &str) -> Result<()> {
         state: "preparing".into(),
         worker: Some(runtime::process(std::process::id())?),
         plan_sha256: expected_hash.into(),
+        direct: plan.launch_mode == LaunchMode::MinecraftDirect,
         ..Default::default()
     };
     publish(&plan, &mut state)?;

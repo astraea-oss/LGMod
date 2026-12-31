@@ -9,6 +9,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use lgm_core::{
     baseline::{ObservedBaseline, hash_file},
+    child_environment::without_secrets,
     credentials::{Redactor, Secret},
     game_id::GameId,
     java_runtime::Requirement,
@@ -1060,6 +1061,7 @@ fn begin_session(
         state: "starting".into(),
         updated_at: runtime::now(),
         plan_sha256: hash_file(&path)?,
+        direct: plan.direct.is_some(),
         ..Default::default()
     };
     lgm_core::session_report::write_atomic(&plan.session_dir.join("minecraft-state.json"), &state)?;
@@ -1078,7 +1080,7 @@ fn start_worker(plan: &Plan, state: Session, token: Option<&Secret>) -> Result<(
             .mode(0o600)
             .open(plan.session_dir.join("minecraft-worker.log"))?;
         let mut command = Command::new(worker);
-        command
+        without_secrets(&mut command)
             .arg("--minecraft-session")
             .arg(plan.session_dir.join("minecraft-plan.json"))
             .arg(&state.plan_sha256)
@@ -1402,14 +1404,7 @@ pub fn execute(
                 );
             }
             let plan = session_plan(paths, &session)?;
-            if !runtime::java_processes(
-                plan.instance
-                    .game_directory
-                    .as_ref()
-                    .context("Missing game directory")?,
-            )?
-            .is_empty()
-            {
+            if runtime::game_running(&plan)? {
                 bail!("The instance is still running; close it before recovery");
             }
             if session.worker.as_ref().is_some_and(runtime::alive) {
@@ -1418,7 +1413,8 @@ pub fn execute(
                     &true,
                 )?;
             } else {
-                let unchecked = lgmfs::minecraft::recover(&plan, &Redactor::default())?;
+                let mut unchecked = lgmfs::minecraft::recover(&plan, &Redactor::default())?;
+                abandoned::add_missed(&plan, &mut unchecked);
                 let recovered = Session {
                     state: "finished".into(),
                     detail: format!(

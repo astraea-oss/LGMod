@@ -83,7 +83,7 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
   const active=!!snapshot?.session&&!finished.has(snapshot.session.state);
   useEffect(()=>{if(!active)return;const timer=window.setInterval(()=>void action('inspect',{},true),2000);return()=>window.clearInterval(timer);},[active,action]);
   const pick=async(payloadKind=kind)=>{try{const path=await transport.dialogs.open({multiple:false,directory:false,filters:[{name:payloadKind==='mods'?'Minecraft mod':'Minecraft pack',extensions:[payloadKind==='mods'?'jar':'zip']}]});if(typeof path==='string'){setKind(payloadKind);setPending(path);setTab('mods');}}catch(failure){setError(String(failure));}};
-  const recover=async()=>{if(await transport.dialogs.confirm(`Close this Minecraft instance${direct?'':' and its launcher'} before continuing. Recover the interrupted session?`,{title:'Recover Minecraft session',kind:'warning'}))void action('recover',{overrideWarnings:true});};
+  const recover=async()=>{if(await transport.dialogs.confirm(`Close this Minecraft instance${snapshot?.session?.direct?'':' and its launcher'} before continuing. Recover the interrupted session?`,{title:'Recover Minecraft session',kind:'warning'}))void action('recover',{overrideWarnings:true});};
   const issues=snapshot?.inventory.issues||[],blockers=issues.filter(i=>i.severity==='blocker'),warnings=issues.filter(i=>i.severity==='warning');
   const jars=snapshot?.inventory.jars||[];
   const allRows=minecraftModRows(snapshot,owner);
@@ -167,6 +167,6 @@ export function MinecraftWorkspace({instance,instancesDirectory,tab,onTabChange:
       <details className="mc-dependency-details"><summary>Declared dependencies</summary>{jars.filter(j=>j.enabled).flatMap(j=>j.mods).map(m=><div key={m.id}><strong>{m.name||m.id}</strong>{m.dependencies.length?m.dependencies.map((d,i)=><p key={i}>{d.id} · <code>{JSON.stringify(d.range)}</code> · {d.kind}</p>):<p>No declared dependencies</p>}</div>)}</details>
     </section>}
     {tab==='settings'&&<MinecraftSettings instance={instance} snapshot={snapshot} workspace={workspace} locked={locked} transport={transport} onSaved={()=>Promise.all([onChanged(),action('inspect')])}/>}
-    {tab==='output'&&<section id="mc-output" role="tabpanel" aria-label="Instance session output" className="mc-workspace-panel">{snapshot?.session?<MinecraftOutput key={snapshot.session.id} gameId={instance.gameId} session={snapshot.session} active={active} logged={direct} transport={transport}/>:<div className="empty mc-empty">No LGMod session yet</div>}</section>}
+    {tab==='output'&&<section id="mc-output" role="tabpanel" aria-label="Instance session output" className="mc-workspace-panel">{snapshot?.session?<MinecraftOutput key={snapshot.session.id} gameId={instance.gameId} session={snapshot.session} active={active} logged={!!snapshot.session.direct} transport={transport}/>:<div className="empty mc-empty">No LGMod session yet</div>}</section>}
   </>;
 }

@@ -42,6 +42,16 @@ struct Written {
     files: Vec<PathBuf>,
     /// Links are never followed: they can lead anywhere.
     links: Vec<PathBuf>,
+    /// Could not be looked at, and why.
+    failed: Vec<(PathBuf, String)>,
+}
+impl Written {
+    /// What does not exist, or not any more, is not missed.
+    fn fail(&mut self, path: &Path, error: &std::io::Error) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            self.failed.push((path.to_owned(), error.to_string()));
+        }
+    }
 }
 /// Files written directly in a plain folder.
 fn written_since(directory: &Path, since: SystemTime, wanted: fn(&str) -> bool) -> Written {
@@ -54,26 +64,45 @@ fn written_since(directory: &Path, since: SystemTime, wanted: fn(&str) -> bool) 
             found.links.push(directory.to_owned());
             return found;
         }
-        _ => return found,
+        Ok(_) => return found,
+        Err(error) => {
+            found.fail(directory, &error);
+            return found;
+        }
     }
-    for entry in fs::read_dir(directory)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|entry| wanted(&entry.file_name().to_string_lossy()))
-    {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            found.fail(directory, &error);
+            return found;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                found.fail(directory, &error);
+                continue;
+            }
+        };
+        if !wanted(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
         let path = entry.path();
         // Of what a link leads to, if it is one.
-        if !fs::metadata(&path)
-            .and_then(|metadata| metadata.modified())
-            .is_ok_and(|time| time >= since)
-        {
-            continue;
+        match fs::metadata(&path).and_then(|metadata| metadata.modified()) {
+            Ok(time) if time >= since => {}
+            Ok(_) => continue,
+            Err(error) => {
+                found.fail(&path, &error);
+                continue;
+            }
         }
         match entry.file_type() {
             Ok(kind) if kind.is_file() => found.files.push(path),
             Ok(kind) if kind.is_symlink() => found.links.push(path),
-            _ => {}
+            Ok(_) => {}
+            Err(error) => found.fail(&path, &error),
         }
     }
     found.files.sort();
@@ -129,6 +158,9 @@ pub fn redact(game: &Path, since: SystemTime, redactor: &Redactor) -> Unchecked 
         files.extend(found.files);
         for link in found.links {
             missed(&link, "it is a link to another place".into());
+        }
+        for (path, reason) in found.failed {
+            missed(&path, format!("it cannot be read: {reason}"));
         }
     }
     let open = if files.is_empty() {
@@ -311,5 +343,26 @@ mod tests {
         assert!(unchecked.warning().contains("logs/huge.log"));
         assert_eq!(fs::read_to_string(&target).unwrap(), TOKEN);
         assert_eq!(fs::read_dir(game.path("logs")).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn a_folder_or_file_that_cannot_be_looked_at_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let game = Game::new();
+        assert_eq!(game.redact(), Unchecked::default(), "missing is not unread");
+        fs::write(game.path("logs/latest.log"), TOKEN).unwrap();
+        let mode = |mode| {
+            fs::set_permissions(game.path("logs"), fs::Permissions::from_mode(mode)).unwrap()
+        };
+        // Names cannot be listed; then they can, but not what they stand for.
+        for (denied, name) in [(0o000, "logs"), (0o400, "logs/latest.log")] {
+            mode(denied);
+            let unchecked = game.redact();
+            mode(0o700);
+            assert_eq!(unchecked.files.len(), 1, "{unchecked:?}");
+            assert_eq!(unchecked.files[0].0, name);
+            assert!(unchecked.warning().contains("cannot be read"));
+        }
+        assert_eq!(game.redact(), Unchecked::default());
     }
 }

@@ -1,9 +1,11 @@
 pub mod archive;
 pub mod baseline;
+pub mod child_environment;
 pub mod crash;
 pub mod credentials;
 pub mod desktop_settings;
 pub mod diagnostics;
+pub mod disk_space;
 pub mod extract;
 pub mod forge_installer;
 pub mod game_id;

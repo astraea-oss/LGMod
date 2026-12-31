@@ -24,10 +24,8 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::{
-            ffi::OsStrExt,
-            fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
-        },
+        unix::ffi::OsStrExt,
+        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
     },
     path::{Component, Path, PathBuf},
     time::{Duration, SystemTime},
@@ -227,7 +225,7 @@ impl Adoption {
         let prepared = adoption.prepare();
         match prepared {
             Ok(()) => Ok(adoption),
-            Err(error) => match adoption.roll_back() {
+            Err(error) => match adoption.roll_back(|| Ok(())) {
                 Ok(()) => Err(error),
                 Err(left) => Err(error.context(format!("{left:#}"))),
             },
@@ -256,6 +254,13 @@ impl Adoption {
     }
     pub fn source(&self) -> &Path {
         &self.journal.source
+    }
+    /// The original's game folder, which Java runs in.
+    pub fn source_game(&self) -> PathBuf {
+        match &self.journal.game_folder {
+            Some(folder) => self.journal.source.join(folder),
+            None => self.journal.source.clone(),
+        }
     }
     pub fn staging(&self) -> PathBuf {
         self.root.join(&self.journal.staging)
@@ -546,7 +551,16 @@ impl Adoption {
     /// Restores the state before [`Self::begin`]. It can be repeated after a
     /// crash or a failure. An error means that files are still in LGMod's
     /// folder; the journal then stays, and the next start tries again.
-    pub fn roll_back(mut self) -> Result<()> {
+    ///
+    /// `release` gives up what the caller still holds for this operation. It
+    /// runs before the journal goes, so that a crash cannot leave it behind.
+    pub fn roll_back(mut self, release: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.undo()?;
+        release()?;
+        self.finish()
+    }
+
+    fn undo(&mut self) -> Result<()> {
         // First of all, or a restart would try to complete what this undoes.
         // Not written needlessly: a full disk may be the reason for undoing.
         self.journal.published = None;
@@ -562,7 +576,7 @@ impl Adoption {
             self.step("withdrawn")?;
         }
         if !exists(&staging)? {
-            return self.finish();
+            return Ok(());
         }
         if self.journal.copying {
             self.ensure_original().with_context(|| {
@@ -585,8 +599,7 @@ impl Adoption {
             fs::remove_dir(&staging)?;
         }
         sync_directory(&self.root)?;
-        self.step("rolled back")?;
-        self.finish()
+        self.step("rolled back")
     }
 
     fn return_original(&mut self, staging: &Path) -> Result<()> {
@@ -891,19 +904,7 @@ impl Copier<'_> {
         if std::mem::replace(&mut self.space_checked, true) {
             return Ok(());
         }
-        let path = CString::new(
-            target
-                .parent()
-                .context("Invalid target")?
-                .as_os_str()
-                .as_bytes(),
-        )?;
-        let mut status = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        if unsafe { libc::statvfs(path.as_ptr(), status.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error()).context("Cannot check the free disk space");
-        }
-        let status = unsafe { status.assume_init() };
-        let free = status.f_bavail * status.f_frsize;
+        let free = crate::disk_space::free(target.parent().context("Invalid target")?)?;
         ensure!(
             free >= self.remaining.saturating_add(SPARE_BYTES),
             "Not enough disk space: the copy needs {} MB, and {} MB are free",

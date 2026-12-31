@@ -150,7 +150,8 @@ impl Work<'_> {
         let adopted = match result {
             Ok(adopted) => adopted,
             Err(error) => {
-                let undone = adoption.roll_back();
+                let undone = adoption.roll_back(|| reservations.release(&operation, &token));
+                // Also when it stays: the journal remembers it for the next start.
                 let _ = reservations.release(&operation, &token);
                 return Err(match undone {
                     Ok(()) => error,
@@ -163,10 +164,7 @@ impl Work<'_> {
         };
         // Nothing below may undo it any more, nor turn it into a failure.
         drop(held);
-        let kept = self.complete(adoption, workspace.prepared.as_ref());
-        if let Err(error) = reservations.release(&operation, &token) {
-            tracing::warn!(%error, "the reservation of an adopted instance was not released");
-        }
+        let kept = self.complete(adoption, workspace.prepared.as_ref(), &reservations);
         Ok(Finished {
             result_id: adopted.game_id.to_string(),
             message: match (mode, kept) {
@@ -203,16 +201,22 @@ impl Work<'_> {
 
     /// What is left after the commit point. Returns what the user should know
     /// about an original that could not be removed.
-    fn complete(&self, mut adoption: Adoption, prepared: Option<&Prepared>) -> Option<String> {
+    fn complete(
+        &self,
+        mut adoption: Adoption,
+        prepared: Option<&Prepared>,
+        reservations: &ReservationStore,
+    ) -> Option<String> {
         let mut kept = None;
         // Past the commit point, only a crash still matters to tests.
         let _ = adoption.observe("registered");
         if adoption.leaves_original() && adoption.source().exists() {
             let source = adoption.source().to_owned();
+            let game = adoption.source_game();
             let result = adoption
                 .ensure_unchanged()
                 // A game started in the meantime plays the original.
-                .and_then(|()| ensure_unused(self.paths, &[], [&source, &source], "removing it"))
+                .and_then(|()| ensure_unused(self.paths, &[], [&source, &game], "removing it"))
                 .and_then(|()| (self.move_to_trash)(&source));
             if let Err(error) = result {
                 kept = Some(format!(
@@ -229,7 +233,10 @@ impl Work<'_> {
             let _ = fs::remove_dir_all(self.paths.sessions_dir.join(&prepared.session_id));
         }
         let _ = adoption.observe("original removed");
-        if let Err(error) = adoption.finish() {
+        // The journal goes last: without it, nothing would release this later.
+        let released = reservations.release(adoption.operation(), adoption.token());
+        let _ = adoption.observe("released");
+        if let Err(error) = released.and_then(|()| adoption.finish()) {
             tracing::warn!(%error, "a finished adoption is checked again at the next start");
         }
         kept
@@ -293,13 +300,13 @@ fn recover_with(
             let (operation, token) = (adoption.operation().to_owned(), adoption.token().to_owned());
             if adoption.published().is_some() {
                 work.register(&adoption)?;
-                if let Some(kept) = work.complete(adoption, None) {
+                if let Some(kept) = work.complete(adoption, None, &reservations) {
                     tracing::warn!("{kept}");
                 }
+                Ok(())
             } else {
-                adoption.roll_back()?;
+                adoption.roll_back(|| reservations.release(&operation, &token))
             }
-            reservations.release(&operation, &token)
         });
         if let Err(error) = result {
             tracing::warn!("an interrupted adoption needs attention: {error:#}");
