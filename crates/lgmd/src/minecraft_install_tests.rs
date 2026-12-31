@@ -37,7 +37,7 @@ int main(int count, char **arguments) {
         return 0;
     }
     setenv("ARGUMENT_FILE", arguments[1] + 1, 1);
-    int status = system("/bin/sh ./config/game.sh");
+    int status = system("exec /bin/sh ./config/game.sh");
     return WIFEXITED(status) ? WEXITSTATUS(status) : 99;
 }
 "#;

@@ -36,7 +36,7 @@ int main(int count, char **arguments) {
     for (int i = 1; i < count; i++) { strcat(line, arguments[i]); strcat(line, "\n"); }
     setenv("ARGUMENTS", line, 1);
     if (count > 1 && arguments[1][0] == '@') setenv("ARGUMENT_FILE", arguments[1] + 1, 1);
-    int status = system("/bin/sh ./config/game.sh");
+    int status = system("exec /bin/sh ./config/game.sh");
     return WIFEXITED(status) ? WEXITSTATUS(status) : 99;
 }
 "#;
