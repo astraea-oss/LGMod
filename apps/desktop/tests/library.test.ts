@@ -40,7 +40,7 @@ import { createFakeTransport } from "./fake-transport.ts";
 // --- Game identity & library entries ---
 
 test("UI accepts canonical namespaces and never aliases numeric Prism folders to Steam", () => {
-  for (const id of ["steam:1091500", "steam:18446744073709551615", "prism:1091500", "prism:My pack 日本語", "prism:26.3(1)"]) {
+  for (const id of ["steam:1091500", "steam:18446744073709551615", "prism:1091500", "prism:My pack 日本語", "prism:26.3(1)", "minecraft:1091500", "minecraft:my-pack", "curseforge:All the Mods 10"]) {
     assert(isGameId(id), id);
   }
   for (const id of [
@@ -57,24 +57,26 @@ test("UI accepts canonical namespaces and never aliases numeric Prism folders to
     "prism:a\\b",
     "prism:a\u0085b",
     "prism:" + "界".repeat(67),
+    "minecraft:",
+    "minecraft:../escape",
+    "minecraft:prism:a",
+    "curseforge:..",
+    "curseforge:a/b",
+    "Minecraft:pack",
     "family:minecraft",
   ]) {
     assert(!isGameId(id), String(id));
   }
 });
 
-test("the game library contains no Minecraft before discovery or after an empty/failed scan", () => {
+test("Minecraft is offered once instances were scanned, even when none exist yet", () => {
   const game = { gameId: "steam:1091500" as GameId, name: "Cyberpunk 2077" };
-  for (const scan of [
-    null,
-    { instancesDirectory: "/p", instances: [], issues: [] },
-    { instancesDirectory: "/p", instances: [], issues: [{ instanceId: "unknown", detail: "Invalid metadata" }] },
-  ]) {
-    assert.deepEqual(
-      gameLibraryEntries([game], scan).map((entry) => entry.id),
-      [game.gameId],
-    );
-    assert.deepEqual(gameLibraryEntries([], scan), []);
+  assert.deepEqual(gameLibraryEntries([game], null).map((entry) => entry.id), [game.gameId]);
+  // The first native instance is created from this entry.
+  for (const issues of [[], [{ instanceId: "unknown", detail: "Invalid metadata" }]]) {
+    const scan = { instancesDirectory: "/p", instances: [], issues };
+    assert.deepEqual(gameLibraryEntries([game], scan).map((entry) => entry.id), [game.gameId, "family:minecraft"]);
+    assert.deepEqual(gameLibraryEntries([], scan).map((entry) => entry.id), ["family:minecraft"]);
   }
 });
 
@@ -101,11 +103,10 @@ test("discovered Minecraft joins the same sorted library once, independently of 
   );
 });
 
-test("a genuine external Minecraft Instance is visible without native Prism metadata", () => {
+test("a CurseForge instance alone makes Minecraft visible", () => {
   const scan = {
     instancesDirectory: "/p",
-    instances: [],
-    externalInstallations: [{ name: "Existing pack", source: "CurseForge" }] as never[],
+    instances: [{ gameId: "curseforge:existing", origin: "curseforge" }] as never[],
     issues: [],
   };
   assert.deepEqual(

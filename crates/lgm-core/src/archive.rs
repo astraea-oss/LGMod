@@ -634,8 +634,10 @@ fn enforce_limits(entries: &[RawEntry], archive_size: u64) -> Result<()> {
     if total > MAX_TOTAL_SIZE {
         bail!("archive expands beyond the 8 GiB import limit");
     }
-    let compressed = compressed_total.max(archive_size).max(1);
-    if total / compressed > MAX_COMPRESSION_RATIO {
+    ensure_ratio(total, compressed_total.max(archive_size))
+}
+pub(crate) fn ensure_ratio(unpacked: u64, compressed: u64) -> Result<()> {
+    if unpacked > compressed.max(1).saturating_mul(MAX_COMPRESSION_RATIO) {
         bail!("archive compression ratio exceeds the safety limit");
     }
     Ok(())

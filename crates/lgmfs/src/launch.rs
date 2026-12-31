@@ -419,20 +419,8 @@ fn monitor_loop(
         retain_game_exit(registration);
         // On adoption this monitor is not the launcher's parent, but it can
         // still retain a final pidfd/proc observation without reaping it.
-        if launcher.is_none()
-            && registration.launcher_exit.is_none()
-            && let Some(identity) = registration.launcher.clone()
-            && let Some(exit) = observed_exit(&identity)
-        {
-            retain_exit_observation(
-                registration,
-                "launcher",
-                "final_exit",
-                "proc_stat_after_process_pidfd",
-                &identity,
-                Some(exit.clone()),
-            );
-            registration.launcher_exit = Some(exit);
+        if launcher.is_none() {
+            retain_adopted_launcher_exit(registration);
         }
         let matches = tagged_processes(&registration.token, &registration.expected_executable);
         if heartbeat.elapsed() >= Duration::from_secs(1) {
@@ -468,10 +456,12 @@ fn monitor_loop(
             // this liveness check. Take its final status before finishing.
             retain_game_exit(registration);
             let since = shutdown_since.get_or_insert_with(Instant::now);
-            if registration.launcher_exit.is_none()
-                && (launcher.is_some()
-                    || registration.launcher.as_ref().is_some_and(process_is_alive))
-            {
+            let launcher_finished = if launcher.is_some() {
+                registration.launcher_exit.is_some()
+            } else {
+                adopted_launcher_finished(registration)
+            };
+            if !launcher_finished {
                 if since.elapsed() >= Duration::from_secs(15) {
                     if let Some(identity) = registration.launcher.clone() {
                         retain_exit_observation(
@@ -507,6 +497,35 @@ fn monitor_loop(
         }
         thread::sleep(POLL_INTERVAL);
     }
+}
+
+fn retain_adopted_launcher_exit(registration: &mut LaunchRegistration) {
+    if registration.launcher_exit.is_none()
+        && let Some(identity) = registration.launcher.clone()
+        && let Some(exit) = observed_exit(&identity)
+    {
+        retain_exit_observation(
+            registration,
+            "launcher",
+            "final_exit",
+            "proc_stat_after_process_pidfd",
+            &identity,
+            Some(exit.clone()),
+        );
+        registration.launcher_exit = Some(exit);
+    }
+}
+
+/// The launcher may have exited since this pass sampled it. Never report it
+/// gone without first taking the final status, or that evidence is lost.
+fn adopted_launcher_finished(registration: &mut LaunchRegistration) -> bool {
+    if registration.launcher_exit.is_none()
+        && registration.launcher.as_ref().is_some_and(process_is_alive)
+    {
+        return false;
+    }
+    retain_adopted_launcher_exit(registration);
+    true
 }
 
 fn retain_game_exit(registration: &mut LaunchRegistration) {
@@ -777,20 +796,54 @@ mod tests {
         directory
     }
 
+    /// Keeps a `cat` of the returned FIFO alive until the monitor has recorded
+    /// it as running. A fixed lifetime would race the monitor's first scan,
+    /// which follows a synced write that can take over 100 ms. The game is
+    /// released after 8 seconds regardless, so a failure leaves no process.
+    fn game_until_running(registration: &Path) -> (PathBuf, thread::JoinHandle<()>) {
+        let gate = registration.with_extension("gate");
+        let name = std::ffi::CString::new(gate.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (registration, fifo) = (registration.to_owned(), gate.clone());
+        let release = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                let late = Instant::now() >= deadline;
+                let running = LaunchRegistration::read(&registration)
+                    .is_ok_and(|record| record.state == LaunchState::Running);
+                // Opening fails until the game has the FIFO open; closing the
+                // only writer then ends `cat` with status 0.
+                let released = (running || late)
+                    && OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&fifo)
+                        .is_ok();
+                if released || late {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        (gate, release)
+    }
+
     #[test]
     fn clean_abnormal_and_unknown_exit_evidence_are_distinct() {
         let runtime = runtime_directory();
         let path = runtime.path().join("launch.json");
+        let (gate, release) = game_until_running(&path);
         launch_and_monitor(
             &path,
             "exit-fixture".into(),
-            "token".into(),
-            "sleep".into(),
+            format!("token-{}", Uuid::new_v4()),
+            "cat".into(),
             None,
-            Duration::from_secs(2),
-            &["/bin/sleep".into(), "0.15".into()],
+            Duration::from_secs(10),
+            &["/bin/cat".into(), gate.into()],
         )
         .unwrap();
+        release.join().unwrap();
         let mut result = LaunchRegistration::read(&path).unwrap();
         assert_eq!(result.exit_status(), "clean");
         assert!(result.settings_publishable());
@@ -945,24 +998,30 @@ mod tests {
         let registration = runtime.path().join("launch.json");
         let visibility_probe = runtime.path().join("visible-from-process");
         fs::write(&visibility_probe, b"probe").unwrap();
+        let (gate, release) = game_until_running(&registration);
         launch_and_monitor(
             &registration,
             "session-one".into(),
             format!("token-{}", Uuid::new_v4()),
-            "sleep".into(),
+            "cat".into(),
             Some(visibility_probe),
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             &[
                 OsString::from("/bin/sh"),
                 OsString::from("-c"),
-                OsString::from("sleep 0.2 &"),
+                OsString::from("cat \"$0\" &"),
+                gate.clone().into(),
             ],
         )
         .unwrap();
+        release.join().unwrap();
         let result = LaunchRegistration::read(&registration).unwrap();
         assert_eq!(result.state, LaunchState::Finished);
         assert!(result.visibility_confirmed);
-        assert_eq!(result.game.unwrap().command, "sleep 0.2");
+        assert_eq!(
+            result.game.unwrap().command,
+            format!("cat {}", gate.display())
+        );
     }
 
     #[test]
@@ -1016,6 +1075,42 @@ mod tests {
     }
 
     #[test]
+    fn adopted_launcher_exiting_after_it_was_sampled_keeps_its_exit() {
+        let mut launcher = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let identity = process_identity(launcher.id()).unwrap();
+        let mut registration = LaunchRegistration {
+            version: REGISTRATION_VERSION,
+            session_id: "adopt-race".into(),
+            token: "fixture-token".into(),
+            expected_executable: "not-tagged-fixture".into(),
+            state: LaunchState::Running,
+            launcher: Some(identity.clone()),
+            game: None,
+            visibility_probe: None,
+            visibility_confirmed: false,
+            game_exit: None,
+            launcher_exit: None,
+            exit_observations: vec![],
+            updated_unix_seconds: 0,
+        };
+        // The monitor samples a live launcher, which then exits before the
+        // same pass decides whether the launcher is gone.
+        retain_adopted_launcher_exit(&mut registration);
+        assert!(!adopted_launcher_finished(&mut registration));
+        assert!(registration.launcher_exit.is_none());
+        launcher.kill().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while process_is_alive(&identity) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(adopted_launcher_finished(&mut registration));
+        let waited = ExitOutcome::from_status(launcher.wait().unwrap());
+        assert_eq!(registration.launcher_exit, Some(waited));
+        assert_eq!(registration.exit_status(), "abnormal");
+    }
+
+    #[test]
     fn timeout_is_durable_and_ambiguous() {
         let runtime = runtime_directory();
         let registration = runtime.path().join("launch.json");
@@ -1042,8 +1137,9 @@ mod tests {
         let runtime = runtime_directory();
         let path = runtime.path().join("launch.json");
         let token = format!("token-{}", Uuid::new_v4());
-        let mut child = Command::new("/bin/sleep")
-            .arg("0.2")
+        let (gate, release) = game_until_running(&path);
+        let mut child = Command::new("/bin/cat")
+            .arg(&gate)
             .env(SESSION_TOKEN_ENV, &token)
             .spawn()
             .unwrap();
@@ -1051,7 +1147,7 @@ mod tests {
             version: REGISTRATION_VERSION,
             session_id: "adopt-session".into(),
             token,
-            expected_executable: "sleep".into(),
+            expected_executable: "cat".into(),
             state: LaunchState::Launching,
             launcher: None,
             game: None,
@@ -1063,7 +1159,8 @@ mod tests {
             updated_unix_seconds: 0,
         };
         registration.write_atomic(&path).unwrap();
-        adopt_and_monitor(&path, Duration::from_secs(2)).unwrap();
+        adopt_and_monitor(&path, Duration::from_secs(10)).unwrap();
+        release.join().unwrap();
         child.wait().unwrap();
         let result = LaunchRegistration::read(&path).unwrap();
         assert_eq!(result.state, LaunchState::Finished);

@@ -17,18 +17,31 @@ impl GameId {
         }
         Ok(Self(format!("steam:{app_id}")))
     }
-    pub fn prism(instance: &str) -> Result<Self> {
-        if instance.is_empty()
-            || instance.len() > 200
-            || matches!(instance, "." | "..")
-            || instance.starts_with('-')
-            || instance
+    /// An LGMod-native Minecraft Instance.
+    pub fn minecraft(id: &str) -> Result<Self> {
+        Self::instance("minecraft", id)
+    }
+    /// An external Prism Launcher instance folder.
+    pub fn prism(folder: &str) -> Result<Self> {
+        Self::instance("prism", folder)
+    }
+    /// An external CurseForge instance folder.
+    pub fn curseforge(folder: &str) -> Result<Self> {
+        Self::instance("curseforge", folder)
+    }
+    /// Local instance IDs are joined to a data root and passed to launchers.
+    fn instance(platform: &str, id: &str) -> Result<Self> {
+        if id.is_empty()
+            || id.len() > 200
+            || matches!(id, "." | "..")
+            || id.starts_with('-')
+            || id
                 .chars()
                 .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
         {
-            bail!("Prism instance ID must be a safe, nonempty folder name");
+            bail!("Minecraft instance ID must be a safe, nonempty folder name");
         }
-        Ok(Self(format!("prism:{instance}")))
+        Ok(Self(format!("{platform}:{id}")))
     }
     pub fn from_legacy_steam(app_id: &str) -> Result<Self> {
         format!("steam:{app_id}").parse()
@@ -71,7 +84,9 @@ impl FromStr for GameId {
                 }
                 Self::steam(parsed)
             }
+            "minecraft" => Self::minecraft(local),
             "prism" => Self::prism(local),
+            "curseforge" => Self::curseforge(local),
             _ => bail!("Unsupported game identity platform"),
         }
     }
@@ -98,6 +113,10 @@ mod tests {
             "prism:1091500",
             "prism:26.3(1)",
             "prism:My pack 日本語",
+            "minecraft:1091500",
+            "minecraft:my-pack",
+            "curseforge:1091500",
+            "curseforge:All the Mods 10 (1)",
         ] {
             let id: GameId = value.parse().unwrap();
             assert_eq!(id.to_string(), value);
@@ -106,10 +125,17 @@ mod tests {
                 id
             );
         }
-        assert_ne!(
+        let same_local_id = [
             GameId::steam(1091500).unwrap(),
-            GameId::prism("1091500").unwrap()
+            GameId::minecraft("1091500").unwrap(),
+            GameId::prism("1091500").unwrap(),
+            GameId::curseforge("1091500").unwrap(),
+        ];
+        assert_eq!(
+            same_local_id.each_ref().map(GameId::platform),
+            ["steam", "minecraft", "prism", "curseforge"]
         );
+        assert!(same_local_id.iter().all(|id| id.local_id() == "1091500"));
         assert_eq!(
             GameId::from_legacy_steam("1091500").unwrap().as_str(),
             "steam:1091500"
@@ -117,24 +143,43 @@ mod tests {
     }
     #[test]
     fn unsafe_and_ambiguous_identities_are_rejected() {
-        for value in [
+        let mut rejected = [
             "1091500",
             "steam:0",
             "steam:01091500",
             "steam:-1",
             "steam:18446744073709551616",
-            "prism:",
-            "prism:..",
-            "prism:../escape",
-            "prism:a\\b",
-            "prism:-help",
-            "prism:a:b",
-            "prism:a\nb",
             "unknown:1",
-        ] {
+            "Minecraft:pack",
+            "PRISM:pack",
+            " minecraft:pack",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        for platform in ["minecraft", "prism", "curseforge"] {
+            for local in [
+                "",
+                ".",
+                "..",
+                "../escape",
+                "/absolute",
+                "a/b",
+                "a\\b",
+                "-help",
+                "a:b",
+                "prism:a",
+                "a\nb",
+                "a\0b",
+                "a\u{85}b",
+                &"界".repeat(67),
+            ] {
+                rejected.push(format!("{platform}:{local}"));
+            }
+        }
+        for value in rejected {
             assert!(value.parse::<GameId>().is_err(), "{value:?}");
             assert!(
-                serde_json::from_str::<GameId>(&serde_json::to_string(value).unwrap()).is_err()
+                serde_json::from_str::<GameId>(&serde_json::to_string(&value).unwrap()).is_err()
             );
         }
     }

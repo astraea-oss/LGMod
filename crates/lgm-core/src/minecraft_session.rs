@@ -1,10 +1,14 @@
-//! Frozen native Prism session contract shared by daemon and independent worker.
-use crate::{baseline::ObservedBaseline, prism::PrismInstance};
+//! Frozen Minecraft session contract shared by daemon and independent worker.
+use crate::{
+    baseline::ObservedBaseline, integration::LaunchMode, minecraft_instance::MinecraftInstance,
+    minecraft_launch::DirectLaunch,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
+    ffi::OsStr,
     fs,
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -19,18 +23,35 @@ pub struct RootProjection {
     pub root: PathBuf,
     pub baseline: ObservedBaseline,
     pub files: Vec<FileProjection>,
+    /// The folder is missing. The session creates it, only to mount over it,
+    /// and removes it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Plan {
     pub session_id: String,
     pub token: String,
-    pub instance: PrismInstance,
+    pub instance: MinecraftInstance,
     pub metadata_sha256: String,
     pub roots: Vec<RootProjection>,
     pub store_root: PathBuf,
     pub reservation_dir: PathBuf,
     pub session_dir: PathBuf,
-    pub prism_executable: PathBuf,
+    /// Frozen so a restarted daemon or worker never picks another backend.
+    #[serde(default = "prism_launch")]
+    pub launch_mode: LaunchMode,
+    /// Set only for Prism launches.
+    #[serde(default)]
+    pub prism_executable: Option<PathBuf>,
+    /// The Java command of one direct launch. Prepared templates have none: it
+    /// is chosen for every session, from settings that may change in between.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<DirectLaunch>,
+}
+/// Plans written before direct launches existed always used Prism.
+fn prism_launch() -> LaunchMode {
+    LaunchMode::Prism
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -53,7 +74,21 @@ pub struct Session {
     pub launch_requested: bool,
     pub updated_at: u64,
     pub exit_code: Option<i32>,
+    /// Set instead of `exit_code` when a signal ended the game.
+    #[serde(default)]
+    pub exit_signal: Option<i32>,
+    /// Reports this session left behind, relative to the game directory.
+    #[serde(default)]
+    pub crash_reports: Vec<String>,
     pub plan_sha256: String,
+    /// LGMod started Java itself and has the game's log. Otherwise another
+    /// launcher did.
+    #[serde(default)]
+    pub direct: bool,
+    /// Device and inode of the game's folder when the session began. Later,
+    /// something else can be at its path.
+    #[serde(default)]
+    pub game_folder: Option<(u64, u64)>,
 }
 pub fn now() -> u64 {
     std::time::SystemTime::now()
@@ -91,6 +126,21 @@ pub fn alive(expected: &Process) -> bool {
             .unwrap_or(true)
     })
 }
+/// Whether `process`, a folder in /proc, runs Java. Its program can have any
+/// name, but always has the virtual machine's library loaded.
+pub fn is_java(process: &Path) -> bool {
+    // Not as text: other mapped files can have any name.
+    named_java(process)
+        || fs::read(process.join("maps")).is_ok_and(|maps| {
+            let library = b"/libjvm.so";
+            maps.windows(library.len()).any(|part| part == library)
+        })
+}
+fn named_java(process: &Path) -> bool {
+    fs::read_link(process.join("exe"))
+        .is_ok_and(|exe| exe.file_name().is_some_and(|n| n == "java" || n == "javaw"))
+}
+/// Every Java process of this user that plays in this folder.
 pub fn java_processes(game_directory: &Path) -> Result<Vec<Process>> {
     let target = game_directory.canonicalize()?;
     let mut result = Vec::new();
@@ -104,26 +154,41 @@ pub fn java_processes(game_directory: &Path) -> Result<Vec<Process>> {
         if meta.uid() != unsafe { libc::geteuid() } {
             continue;
         }
-        let exe = match fs::read_link(entry.path().join("exe")) {
-            Ok(p) => p,
-            Err(_) => continue,
+        let path = entry.path();
+        let named = named_java(&path);
+        let command = match fs::read(path.join("cmdline")) {
+            Ok(command) => command,
+            Err(_) if !named => continue,
+            Err(error) => {
+                return Err(error)
+                    .context("Cannot inspect a Java process; close it before continuing");
+            }
         };
-        if !exe.file_name().is_some_and(|n| n == "java" || n == "javaw") {
+        let mut arguments = command.split(|byte| *byte == 0);
+        let argument = arguments.find_map(|argument| {
+            let rest = argument.strip_prefix(b"--gameDir")?;
+            match rest.strip_prefix(b"=") {
+                Some(value) => Some(value),
+                None if rest.is_empty() => Some(&b""[..]),
+                None => None,
+            }
+        });
+        // Without `=`, it is the next argument.
+        let argument = match argument {
+            Some(b"") => arguments.next(),
+            other => other,
+        };
+        let working = fs::read_link(path.join("cwd")).ok();
+        // Before any other program's folder is looked at, which may be on a
+        // server that does not answer.
+        if !named && (argument.is_none() && working.as_ref() != Some(&target) || !is_java(&path)) {
             continue;
         }
-        let command = fs::read(entry.path().join("cmdline"))
-            .context("Cannot inspect a Java process; close it before continuing")?;
-        let args = command
-            .split(|b| *b == 0)
-            .map(|s| String::from_utf8_lossy(s).into_owned())
-            .collect::<Vec<_>>();
-        let argument = args
-            .windows(2)
-            .find_map(|p| (p[0] == "--gameDir").then_some(p[1].as_str()))
-            .or_else(|| args.iter().find_map(|s| s.strip_prefix("--gameDir=")));
-        let directory = argument
-            .map(PathBuf::from)
-            .or_else(|| fs::read_link(entry.path().join("cwd")).ok());
+        // A relative one is meant from where the game runs.
+        let directory = match argument.map(|argument| Path::new(OsStr::from_bytes(argument))) {
+            Some(argument) => Some(working.unwrap_or_default().join(argument)),
+            None => working,
+        };
         if directory.and_then(|p| p.canonicalize().ok()).as_ref() == Some(&target) {
             let p = process(pid)?;
             if alive(&p) {
@@ -133,14 +198,37 @@ pub fn java_processes(game_directory: &Path) -> Result<Vec<Process>> {
     }
     Ok(result)
 }
-pub fn metadata_hash(instance: &PrismInstance) -> Result<String> {
+/// What the session's worker last recorded.
+pub fn recorded(plan: &Plan) -> Option<Session> {
+    let state = plan.session_dir.join("minecraft-state.json");
+    serde_json::from_reader(crate::minecraft::plain_file(&state, 1024 * 1024).ok()?).ok()
+}
+/// Device and inode of the game's folder, whatever leads to it.
+pub fn folder_identity(directory: &Path) -> Result<(u64, u64)> {
+    let metadata = directory.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+/// Whether this session's game may still run: the process its worker recorded,
+/// whatever its program is called, or any Java that uses the instance.
+pub fn game_running(plan: &Plan) -> Result<bool> {
+    let recorded = recorded(plan).and_then(|session| session.game);
+    if recorded.as_ref().is_some_and(alive) {
+        return Ok(true);
+    }
+    let game = plan
+        .instance
+        .game_directory
+        .as_ref()
+        .context("Missing game directory")?;
+    Ok(!java_processes(game)?.is_empty())
+}
+pub fn metadata_hash(instance: &MinecraftInstance) -> Result<String> {
     // Prism updates playtime/last-launch/runtime bookkeeping in instance.cfg
     // during a normal launch. Freeze integration identity and requested loader
     // metadata, not the unrelated launcher-owned bookkeeping bytes.
-    let current = crate::prism::read_instance(&instance.instance_directory, &instance.instance_id)?;
-    metadata_fingerprint(&current)
+    metadata_fingerprint(&instance.reread()?)
 }
-fn metadata_fingerprint(current: &PrismInstance) -> Result<String> {
+fn metadata_fingerprint(current: &MinecraftInstance) -> Result<String> {
     use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(&(
         &current.game_id,
@@ -156,11 +244,11 @@ fn metadata_fingerprint(current: &PrismInstance) -> Result<String> {
 }
 impl Plan {
     pub fn verify_metadata(&self) -> Result<()> {
-        let current = crate::prism::read_instance(
-            &self.instance.instance_directory,
-            &self.instance.instance_id,
-        )
-        .context("Cannot read Prism instance metadata")?;
+        let owner = self.instance.origin().owner();
+        let current = self
+            .instance
+            .reread()
+            .with_context(|| format!("Cannot read {owner} instance metadata"))?;
         if metadata_fingerprint(&current)? == self.metadata_sha256 {
             return Ok(());
         }
@@ -192,17 +280,35 @@ impl Plan {
         if changes.is_empty() {
             changes.push("frozen metadata fingerprint".to_owned());
         }
-        bail!("Prism instance metadata changed: {}", changes.join(", "));
+        bail!("{owner} instance metadata changed: {}", changes.join(", "));
     }
 
     pub fn validate(&self) -> Result<()> {
-        let id: crate::game_id::GameId = self.instance.game_id.as_str().parse()?;
-        if id.platform() != "prism"
-            || id.local_id() != self.instance.instance_id
+        if self.instance.game_id.local_id() != self.instance.instance_id
             || self.session_id.is_empty()
             || self.token.is_empty()
         {
-            bail!("Invalid Prism session identity");
+            bail!("Invalid Minecraft session identity");
+        }
+        let capabilities = self.instance.capabilities();
+        let supported = match self.launch_mode {
+            LaunchMode::Prism => {
+                capabilities.can_launch_prism
+                    && self.prism_executable.is_some()
+                    && self.direct.is_none()
+            }
+            LaunchMode::MinecraftDirect => {
+                capabilities.can_launch_direct
+                    && self.prism_executable.is_none()
+                    && self.direct.as_ref().is_none_or(|direct| {
+                        direct.java.is_absolute()
+                            && direct.natives_directory == self.session_dir.join("natives")
+                    })
+            }
+            LaunchMode::Steam | LaunchMode::Unavailable => false,
+        };
+        if !supported {
+            bail!("This instance has no supported launch backend");
         }
         let game = self
             .instance
@@ -225,11 +331,17 @@ impl Plan {
             {
                 bail!("Unapproved or duplicate Minecraft projection root");
             }
-            if root.root.symlink_metadata()?.file_type().is_symlink() {
-                bail!("Projection root is a symlink");
-            }
-            if root.baseline.root != root.root || !root.baseline.verify()?.is_clean() {
-                bail!("Underlying instance files changed; prepare again");
+            if root.create {
+                if root.root.symlink_metadata().is_ok() {
+                    bail!("A mod or pack folder appeared; prepare again");
+                }
+            } else {
+                if root.root.symlink_metadata()?.file_type().is_symlink() {
+                    bail!("Projection root is a symlink");
+                }
+                if root.baseline.root != root.root || !root.baseline.verify()?.is_clean() {
+                    bail!("Underlying instance files changed; prepare again");
+                }
             }
             let mut destinations = std::collections::BTreeSet::new();
             for file in &root.files {
@@ -280,9 +392,56 @@ mod tests {
             store_root: temp.path().join("store"),
             reservation_dir: temp.path().join("reservations"),
             session_dir: temp.path().join("session"),
-            prism_executable: "/fixture/prism".into(),
+            launch_mode: LaunchMode::Prism,
+            prism_executable: Some("/fixture/prism".into()),
+            direct: None,
         };
         (temp, plan)
+    }
+    #[test]
+    fn plans_written_before_launch_modes_still_load_as_prism_sessions() {
+        let (_temp, plan) = fixture();
+        let mut old = serde_json::to_value(&plan).unwrap();
+        old.as_object_mut().unwrap().remove("launch_mode");
+        let old: Plan = serde_json::from_value(old).unwrap();
+        assert_eq!(old.launch_mode, LaunchMode::Prism);
+        assert_eq!(old.prism_executable, plan.prism_executable);
+        old.verify_metadata().unwrap();
+    }
+    #[test]
+    fn curseforge_plans_freeze_metadata_but_cannot_enter_prism() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("pack");
+        fs::create_dir_all(root.join("mods")).unwrap();
+        let metadata = root.join("minecraftinstance.json");
+        fs::write(
+            &metadata,
+            br#"{"gameTypeID":432,"name":"Pack","gameVersion":"1.21.1"}"#,
+        )
+        .unwrap();
+        let (_other, mut plan) = fixture();
+        plan.instance = crate::minecraft_discovery::discover(temp.path())
+            .unwrap()
+            .remove(0);
+        plan.metadata_sha256 = metadata_hash(&plan.instance).unwrap();
+        plan.verify_metadata().unwrap();
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("no supported launch backend")
+        );
+        fs::write(
+            &metadata,
+            br#"{"gameTypeID":432,"name":"Pack","gameVersion":"1.21.2"}"#,
+        )
+        .unwrap();
+        assert!(
+            plan.verify_metadata()
+                .unwrap_err()
+                .to_string()
+                .contains("CurseForge instance metadata changed: Minecraft version")
+        );
     }
     #[test]
     fn automatic_java_selection_and_cached_runtime_updates_keep_the_plan_valid() {
@@ -360,5 +519,55 @@ mod tests {
         )
         .unwrap();
         assert_ne!(metadata_hash(&instance).unwrap(), hash);
+    }
+
+    #[test]
+    fn a_game_is_found_whatever_its_program_is_called() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().canonicalize().unwrap();
+        let library = game.join("libjvm.so");
+        let source = game.join("empty.c");
+        fs::write(&source, "").unwrap();
+        let built = std::process::Command::new("cc")
+            .args(["-shared", "-o"])
+            .args([&library, &source])
+            .status();
+        assert!(built.unwrap().success());
+        let program = game.join("my-runtime");
+        let source = game.join("wait.c");
+        fs::write(
+            &source,
+            "#include <unistd.h>\nint main(void) { sleep(60); return 0; }\n",
+        )
+        .unwrap();
+        let built = std::process::Command::new("cc")
+            .arg("-o")
+            .args([&program, &source])
+            .status();
+        assert!(built.unwrap().success());
+        let found = |java: bool, directory: &Path, arguments: &[&str]| {
+            let mut command = std::process::Command::new(&program);
+            if java {
+                command.env("LD_PRELOAD", &library);
+            }
+            let mut child = command
+                .args(arguments)
+                .current_dir(directory)
+                .spawn()
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let found = java_processes(&game);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            found.unwrap().iter().any(|p| p.pid == child.id())
+        };
+        let (root, own) = (Path::new("/"), game.to_str().unwrap());
+        assert!(found(true, &game, &[]));
+        assert!(found(true, &game, &["--gameDir", "."]));
+        assert!(found(true, root, &["Main", "--gameDir", own]));
+        assert!(found(true, root, &[&format!("--gameDir={own}")]));
+        assert!(!found(true, root, &[]), "another folder");
+        assert!(!found(true, &game, &["--gameDir", "/"]), "plays elsewhere");
+        assert!(!found(false, &game, &[]), "a shell or file manager");
     }
 }

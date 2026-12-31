@@ -1,6 +1,6 @@
 //! Static inspection of pre-1.13 Forge metadata. Never loads or executes Java.
 use super::{Dependency, METADATA_LIMIT, ModMetadata, zip_bytes};
-use crate::prism::Loader;
+use crate::minecraft_instance::Loader;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

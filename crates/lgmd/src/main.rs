@@ -13,6 +13,8 @@ use anyhow::{Context, Result, bail};
 use fs2::FileExt;
 use lgm_core::paths::AppPaths;
 use lgm_core::{
+    child_environment::without_secrets,
+    credentials::Redactor,
     game_id::GameId,
     integration::{Capability, GameIntegration, Integration, LaunchMode},
 };
@@ -43,25 +45,77 @@ use tokio_stream::Stream;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status, transport::Server};
 
+mod accounts;
 mod cleanup;
+mod curseforge;
 mod database;
+mod download;
+mod download_batch;
 mod identity;
+mod java_runtimes;
+mod keyring;
+mod logging;
 mod minecraft;
+mod minecraft_install;
+mod minecraft_instances;
+mod minecraft_launch;
+mod minecraft_loaders;
+mod minecraft_versions;
 mod minecraft_workspace;
 mod mod_matching;
 mod modrinth;
 mod nexus;
 mod nexus_updates;
+mod operations;
+mod secret_store;
 mod source_operation;
 
+use accounts::Accounts;
 use database::Database;
+use lgm_proto::daemon as proto;
 use uuid::Uuid;
 
 #[derive(Clone)]
 struct DaemonService {
     paths: Arc<AppPaths>,
     database: Arc<Database>,
+    accounts: Arc<Accounts>,
+    curseforge: Arc<curseforge::Keys>,
     started_unix_seconds: u64,
+}
+
+fn precondition(error: anyhow::Error) -> Status {
+    Status::failed_precondition(format!("{error:#}"))
+}
+
+impl DaemonService {
+    fn new(
+        paths: Arc<AppPaths>,
+        database: Arc<Database>,
+        accounts: Accounts,
+        curseforge: curseforge::Keys,
+    ) -> Self {
+        Self {
+            paths,
+            database,
+            accounts: Arc::new(accounts),
+            curseforge: Arc::new(curseforge),
+            started_unix_seconds: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        }
+    }
+
+    #[cfg(test)]
+    fn fixture(paths: AppPaths, database: Database) -> Self {
+        let database = Arc::new(database);
+        let accounts =
+            Accounts::new(database.clone(), &paths.data_dir, Redactor::default()).unwrap();
+        let curseforge =
+            curseforge::Keys::new(database.clone(), &paths.data_dir, Redactor::default());
+        Self::new(Arc::new(paths), database, accounts, curseforge)
+    }
 }
 
 // tonic owns this by-value error contract at the RPC boundary.
@@ -94,6 +148,7 @@ fn capabilities_message(integration: &impl GameIntegration) -> lgm_proto::daemon
         launch_mode: match integration.launch_mode() {
             LaunchMode::Steam => "steam",
             LaunchMode::Prism => "prism",
+            LaunchMode::MinecraftDirect => "minecraft_direct",
             LaunchMode::Unavailable => "unavailable",
         }
         .into(),
@@ -117,7 +172,18 @@ impl Lgmd for DaemonService {
     ) -> Result<Response<lgm_proto::daemon::MinecraftWorkspaceReply>, Status> {
         let paths = self.paths.clone();
         let database = self.database.clone();
-        let request = request.into_inner();
+        let mut request = request.into_inner();
+        if request.action == "refresh_versions" {
+            // Network work stays outside the workspace lock.
+            let api = minecraft_versions::Api::new().map_err(precondition)?;
+            let catalog = minecraft_versions::catalog(&paths, &api, true)
+                .await
+                .map_err(precondition)?;
+            if let Some(error) = catalog.refresh_error {
+                return Err(Status::unavailable(error));
+            }
+            request.action = "inspect".into();
+        }
         let workspace_json = if matches!(
             request.action.as_str(),
             "identify_sources" | "refresh_sources"
@@ -204,12 +270,30 @@ impl Lgmd for DaemonService {
         request: Request<lgm_proto::daemon::ListPrismInstancesRequest>,
     ) -> Result<Response<lgm_proto::daemon::ListPrismInstancesReply>, Status> {
         let directory = request.into_inner().instances_directory;
-        let discovered = tokio::task::spawn_blocking(move || minecraft::discover(&directory))
+        let discovered = tokio::task::spawn_blocking(move || minecraft::list_prism(&directory))
             .await
             .map_err(|error| Status::internal(format!("Prism discovery task failed: {error}")))?
             .map_err(|error| {
                 Status::invalid_argument(format!("Prism discovery failed: {error:#}"))
             })?;
+        Ok(Response::new(discovered))
+    }
+
+    async fn list_minecraft_instances(
+        &self,
+        request: Request<lgm_proto::daemon::ListMinecraftInstancesRequest>,
+    ) -> Result<Response<lgm_proto::daemon::ListMinecraftInstancesReply>, Status> {
+        let directory = request.into_inner().instances_directory;
+        let (paths, database) = (self.paths.clone(), self.database.clone());
+        let discovered =
+            tokio::task::spawn_blocking(move || minecraft::list(&paths, &database, &directory))
+                .await
+                .map_err(|error| {
+                    Status::internal(format!("Minecraft discovery task failed: {error}"))
+                })?
+                .map_err(|error| {
+                    Status::invalid_argument(format!("Minecraft discovery failed: {error:#}"))
+                })?;
         Ok(Response::new(discovered))
     }
 
@@ -228,6 +312,307 @@ impl Lgmd for DaemonService {
         Ok(Response::new(
             lgm_proto::daemon::DeleteMinecraftInstanceReply {},
         ))
+    }
+
+    async fn create_minecraft_instance(
+        &self,
+        request: Request<proto::CreateMinecraftInstanceRequest>,
+    ) -> Result<Response<proto::MinecraftInstance>, Status> {
+        let api = minecraft_versions::Api::new().map_err(precondition)?;
+        minecraft_instances::create(
+            self.paths.clone(),
+            self.database.clone(),
+            request.into_inner(),
+            &api,
+        )
+        .await
+        .map(Response::new)
+        .map_err(precondition)
+    }
+
+    async fn update_minecraft_instance(
+        &self,
+        request: Request<proto::UpdateMinecraftInstanceRequest>,
+    ) -> Result<Response<proto::MinecraftInstance>, Status> {
+        let api = minecraft_versions::Api::new().map_err(precondition)?;
+        minecraft_instances::update(
+            self.paths.clone(),
+            self.database.clone(),
+            request.into_inner(),
+            &api,
+        )
+        .await
+        .map(Response::new)
+        .map_err(precondition)
+    }
+
+    async fn get_minecraft_runtime_settings(
+        &self,
+        request: Request<proto::GetMinecraftRuntimeSettingsRequest>,
+    ) -> Result<Response<proto::MinecraftRuntimeSettings>, Status> {
+        let (paths, database) = (self.paths.clone(), self.database.clone());
+        tokio::task::spawn_blocking(move || {
+            minecraft_instances::runtime_settings(&paths, &database, request.get_ref())
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+        .map(Response::new)
+        .map_err(precondition)
+    }
+
+    async fn set_minecraft_runtime_settings(
+        &self,
+        request: Request<proto::SetMinecraftRuntimeSettingsRequest>,
+    ) -> Result<Response<proto::MinecraftRuntimeSettings>, Status> {
+        let (paths, database) = (self.paths.clone(), self.database.clone());
+        tokio::task::spawn_blocking(move || {
+            minecraft_instances::set_runtime_settings(&paths, &database, request.into_inner())
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+        .map(Response::new)
+        .map_err(precondition)
+    }
+
+    async fn list_minecraft_versions(
+        &self,
+        request: Request<proto::ListMinecraftVersionsRequest>,
+    ) -> Result<Response<proto::ListMinecraftVersionsReply>, Status> {
+        let api = minecraft_versions::Api::new().map_err(precondition)?;
+        minecraft_instances::list_versions(&self.paths, &api, request.into_inner().refresh)
+            .await
+            .map(Response::new)
+            .map_err(precondition)
+    }
+
+    async fn list_minecraft_loader_versions(
+        &self,
+        request: Request<proto::ListMinecraftLoaderVersionsRequest>,
+    ) -> Result<Response<proto::ListMinecraftLoaderVersionsReply>, Status> {
+        let upstream = minecraft_install::Upstream::official().map_err(precondition)?;
+        minecraft_instances::list_loader_versions(&self.paths, &upstream, request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(precondition)
+    }
+
+    async fn list_minecraft_accounts(
+        &self,
+        _request: Request<lgm_proto::daemon::ListMinecraftAccountsRequest>,
+    ) -> Result<Response<lgm_proto::daemon::MinecraftAccounts>, Status> {
+        Ok(Response::new(self.accounts.list()?))
+    }
+
+    async fn set_minecraft_client_id(
+        &self,
+        request: Request<lgm_proto::daemon::SetMinecraftClientIdRequest>,
+    ) -> Result<Response<lgm_proto::daemon::MinecraftAccounts>, Status> {
+        Ok(Response::new(
+            self.accounts
+                .set_client_id(&request.into_inner().client_id)?,
+        ))
+    }
+
+    async fn start_minecraft_sign_in(
+        &self,
+        request: Request<lgm_proto::daemon::StartMinecraftSignInRequest>,
+    ) -> Result<Response<lgm_proto::daemon::MinecraftSignIn>, Status> {
+        Ok(Response::new(
+            self.accounts
+                .start_sign_in(request.into_inner().allow_file_storage)
+                .await?,
+        ))
+    }
+
+    async fn get_minecraft_sign_in(
+        &self,
+        request: Request<lgm_proto::daemon::MinecraftSignInRequest>,
+    ) -> Result<Response<lgm_proto::daemon::MinecraftSignIn>, Status> {
+        Ok(Response::new(
+            self.accounts.sign_in(&request.into_inner().sign_in_id)?,
+        ))
+    }
+
+    async fn cancel_minecraft_sign_in(
+        &self,
+        request: Request<lgm_proto::daemon::MinecraftSignInRequest>,
+    ) -> Result<Response<lgm_proto::daemon::MinecraftSignIn>, Status> {
+        Ok(Response::new(
+            self.accounts
+                .cancel_sign_in(&request.into_inner().sign_in_id)?,
+        ))
+    }
+
+    async fn set_active_minecraft_account(
+        &self,
+        request: Request<lgm_proto::daemon::MinecraftAccountRequest>,
+    ) -> Result<Response<lgm_proto::daemon::MinecraftAccounts>, Status> {
+        Ok(Response::new(
+            self.accounts.set_active(&request.into_inner().account_id)?,
+        ))
+    }
+
+    async fn remove_minecraft_account(
+        &self,
+        request: Request<lgm_proto::daemon::MinecraftAccountRequest>,
+    ) -> Result<Response<lgm_proto::daemon::MinecraftAccounts>, Status> {
+        Ok(Response::new(
+            self.accounts
+                .remove(&request.into_inner().account_id)
+                .await?,
+        ))
+    }
+
+    async fn check_minecraft_account(
+        &self,
+        request: Request<lgm_proto::daemon::CheckMinecraftAccountRequest>,
+    ) -> Result<Response<lgm_proto::daemon::MinecraftAccountCheck>, Status> {
+        Ok(Response::new(
+            self.accounts.check(request.into_inner()).await?,
+        ))
+    }
+
+    async fn start_minecraft_launch(
+        &self,
+        request: Request<proto::StartMinecraftLaunchRequest>,
+    ) -> Result<Response<Operation>, Status> {
+        let upstream = minecraft_install::Upstream::official().map_err(precondition)?;
+        minecraft_launch::start(
+            self.paths.clone(),
+            self.database.clone(),
+            self.accounts.clone(),
+            upstream,
+            request.into_inner(),
+        )
+        .await
+        .map(|operation| Response::new(stored_operation_message(operation)))
+    }
+
+    async fn start_minecraft_adoption(
+        &self,
+        request: Request<proto::StartMinecraftAdoptionRequest>,
+    ) -> Result<Response<Operation>, Status> {
+        minecraft_workspace::adoption::start(
+            self.paths.clone(),
+            self.database.clone(),
+            request.into_inner(),
+        )
+        .map(|operation| Response::new(stored_operation_message(operation)))
+        .map_err(precondition)
+    }
+
+    async fn preview_minecraft_modpack(
+        &self,
+        request: Request<proto::PreviewMinecraftModpackRequest>,
+    ) -> Result<Response<proto::MinecraftModpack>, Status> {
+        minecraft_workspace::modpack::preview(&self.curseforge, request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(precondition)
+    }
+
+    async fn start_minecraft_modpack_import(
+        &self,
+        request: Request<proto::StartMinecraftModpackImportRequest>,
+    ) -> Result<Response<Operation>, Status> {
+        minecraft_workspace::modpack::Sources::official()
+            .and_then(|sources| {
+                minecraft_workspace::modpack::start(
+                    self.paths.clone(),
+                    self.database.clone(),
+                    self.curseforge.clone(),
+                    sources,
+                    request.into_inner(),
+                )
+            })
+            .map(|operation| Response::new(stored_operation_message(operation)))
+            .map_err(precondition)
+    }
+
+    async fn get_curse_forge_key(
+        &self,
+        _request: Request<proto::GetCurseForgeKeyRequest>,
+    ) -> Result<Response<proto::CurseForgeKey>, Status> {
+        self.curseforge
+            .status()
+            .map(Response::new)
+            .map_err(precondition)
+    }
+
+    async fn set_curse_forge_key(
+        &self,
+        request: Request<proto::SetCurseForgeKeyRequest>,
+    ) -> Result<Response<proto::CurseForgeKey>, Status> {
+        self.curseforge
+            .set(request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(precondition)
+    }
+
+    async fn get_minecraft_log(
+        &self,
+        request: Request<proto::GetMinecraftLogRequest>,
+    ) -> Result<Response<proto::MinecraftLogExcerpt>, Status> {
+        let (paths, database) = (self.paths.clone(), self.database.clone());
+        tokio::task::spawn_blocking(move || {
+            minecraft_launch::log(&paths, &database, request.into_inner())
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+        .map(Response::new)
+        .map_err(precondition)
+    }
+
+    async fn get_minecraft_crash_report(
+        &self,
+        request: Request<proto::GetMinecraftCrashReportRequest>,
+    ) -> Result<Response<proto::MinecraftCrashReport>, Status> {
+        let (paths, database) = (self.paths.clone(), self.database.clone());
+        tokio::task::spawn_blocking(move || {
+            minecraft_launch::crash_report(&paths, &database, request.into_inner())
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+        .map(Response::new)
+        .map_err(precondition)
+    }
+
+    async fn list_java_runtimes(
+        &self,
+        _request: Request<lgm_proto::daemon::ListJavaRuntimesRequest>,
+    ) -> Result<Response<lgm_proto::daemon::ListJavaRuntimesReply>, Status> {
+        java_runtimes::list(self.paths.clone(), self.database.clone())
+            .await
+            .map(Response::new)
+            .map_err(|error| Status::internal(format!("{error:#}")))
+    }
+
+    async fn resolve_java_runtime(
+        &self,
+        request: Request<lgm_proto::daemon::ResolveJavaRuntimeRequest>,
+    ) -> Result<Response<lgm_proto::daemon::ResolveJavaRuntimeReply>, Status> {
+        java_runtimes::resolve(self.paths.clone(), request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(|error| Status::failed_precondition(format!("{error:#}")))
+    }
+
+    async fn start_java_download(
+        &self,
+        request: Request<lgm_proto::daemon::StartJavaDownloadRequest>,
+    ) -> Result<Response<Operation>, Status> {
+        java_runtimes::Adoptium::new()
+            .and_then(|source| {
+                java_runtimes::start_download(
+                    self.paths.clone(),
+                    self.database.clone(),
+                    source,
+                    request.into_inner().major,
+                )
+            })
+            .map(|operation| Response::new(stored_operation_message(operation)))
+            .map_err(|error| Status::failed_precondition(format!("{error:#}")))
     }
 
     async fn list_game_sessions(
@@ -1015,7 +1400,7 @@ impl Lgmd for DaemonService {
                 let _ = deactivate_inner(&paths, &database, &session.id);
                 return Err(error);
             }
-            match ProcessCommand::new("steam")
+            match without_secrets(&mut ProcessCommand::new("steam"))
                 .args(Integration::parse(&app_id)?.launch_arguments()?)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1566,6 +1951,7 @@ fn activate_inner(
         bail!(error);
     }
     let mut worker_command = ProcessCommand::new(&worker);
+    without_secrets(&mut worker_command);
     worker_command.arg("--prepared-verification-receipt").arg(
         paths
             .generations_dir
@@ -2005,6 +2391,7 @@ fn complete_redmod_inner(
         lgm_core::session_report::write_atomic(&directory.join("redmod.json"), &record)?;
         wait_for_worker_exit(&directory, &session.id);
         let mut worker_command = ProcessCommand::new(worker_executable()?);
+        without_secrets(&mut worker_command);
         worker_command
             .args(["--gameplay", "--generation"])
             .arg(&manifest)
@@ -3268,7 +3655,12 @@ fn recover_absent_projection(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let redactor = Redactor::default();
     tracing_subscriber::fmt()
+        .with_writer(logging::RedactingWriter::new(
+            redactor.clone(),
+            std::io::stdout,
+        ))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "lgmd=info".into()),
@@ -3291,14 +3683,32 @@ async fn main() -> Result<()> {
     if let Err(error) = reconcile_gameplay(&paths, &database) {
         tracing::warn!(%error, "startup recovery needs attention");
     }
+    if let Err(error) = java_runtimes::sweep(&paths) {
+        tracing::warn!(%error, "interrupted Java downloads were not removed");
+    }
+    if let Err(error) =
+        lgm_core::minecraft_cache::Cache::open(&paths.data_dir).and_then(|cache| cache.sweep())
+    {
+        tracing::warn!(%error, "interrupted Minecraft downloads were not removed");
+    }
+    if let Err(error) = minecraft_workspace::adoption::recover(&paths, &database) {
+        tracing::warn!(%error, "interrupted adoptions were not checked");
+    }
+    if let Err(error) = lgm_core::minecraft_native::clear_drafts(
+        &lgm_core::minecraft_native::instances_directory(&paths.data_dir),
+    ) {
+        tracing::warn!(%error, "interrupted modpack imports were not removed");
+    }
     let listener = UnixListener::bind(&paths.socket)
         .with_context(|| format!("bind {}", paths.socket.display()))?;
     fs::set_permissions(&paths.socket, fs::Permissions::from_mode(0o600))?;
-    let service = DaemonService {
-        paths: paths.clone(),
-        database: database.clone(),
-        started_unix_seconds: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-    };
+    let accounts = Accounts::new(database.clone(), &paths.data_dir, redactor.clone())?;
+    let curseforge = curseforge::Keys::new(database.clone(), &paths.data_dir, redactor);
+    let service = DaemonService::new(paths.clone(), database.clone(), accounts, curseforge);
+    tokio::spawn(minecraft_workspace::abandoned::watch(
+        paths.clone(),
+        database.clone(),
+    ));
     let monitoring_paths = paths.clone();
     tokio::spawn(async move {
         loop {
@@ -3551,11 +3961,7 @@ mod tests {
         let games_before = database.list_games().unwrap().len();
         let mods_before = database.list_mods("steam:1091500").unwrap().len();
         let original = fs::read(game.join("original.bin")).unwrap();
-        let service = DaemonService {
-            paths: Arc::new(paths),
-            database: Arc::new(database),
-            started_unix_seconds: 0,
-        };
+        let service = DaemonService::fixture(paths, database);
         let reply = service
             .list_prism_instances(Request::new(lgm_proto::daemon::ListPrismInstancesRequest {
                 instances_directory: root.display().to_string(),
@@ -3565,8 +3971,27 @@ mod tests {
             .into_inner();
         assert_eq!(reply.instances.len(), 1);
         assert_eq!(reply.instances[0].game_id, "prism:1091500");
+        let listed = service
+            .list_minecraft_instances(Request::new(
+                lgm_proto::daemon::ListMinecraftInstancesRequest {
+                    instances_directory: root.display().to_string(),
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.instances.len(), 1);
+        assert_eq!(listed.instances[0].game_id, "prism:1091500");
+        assert_eq!(listed.instances[0].origin, "prism");
         assert!(reply.instances[0].can_import); // Dedicated workspace RPC; generic Steam actions remain denied below.
-        for id in ["prism:1091500", "prism:other", "steam:1086940", "1091500"] {
+        for id in [
+            "prism:1091500",
+            "prism:other",
+            "minecraft:1091500",
+            "curseforge:1091500",
+            "steam:1086940",
+            "1091500",
+        ] {
             let expected = if id == "1091500" {
                 tonic::Code::InvalidArgument
             } else {
@@ -4149,11 +4574,7 @@ mod tests {
         database
             .request_launch("empty-loadout", "fixture-launch-token")
             .unwrap();
-        let service = DaemonService {
-            paths: Arc::new(paths),
-            database: Arc::new(database),
-            started_unix_seconds: 0,
-        };
+        let service = DaemonService::fixture(paths, database);
         let ticket = service
             .claim_launch(Request::new(ClaimLaunchRequest {
                 game_app_id: "steam:1091500".into(),
@@ -4204,11 +4625,7 @@ mod tests {
         zip.write_all(b"mapped payload").unwrap();
         zip.finish().unwrap();
         let preview = lgm_core::archive::preview_archive(&archive).unwrap();
-        let service = DaemonService {
-            paths: Arc::new(paths),
-            database: Arc::new(database),
-            started_unix_seconds: 0,
-        };
+        let service = DaemonService::fixture(paths, database);
         let imported = service
             .import_archive(Request::new(ImportArchiveRequest {
                 path: archive.display().to_string(),
@@ -4334,11 +4751,7 @@ mod tests {
                 .join(format!("{}.zip", imported.archive_hash)),
         )
         .unwrap();
-        let service = DaemonService {
-            paths: Arc::new(paths),
-            database: Arc::new(database),
-            started_unix_seconds: 0,
-        };
+        let service = DaemonService::fixture(paths, database);
         let operation = service
             .start_import(Request::new(ImportArchiveRequest {
                 path: archive.display().to_string(),
@@ -4397,11 +4810,7 @@ mod tests {
         };
         let first = write_archive("Suit-500-1-0-1600000000.zip", b"version one");
         let second = write_archive("Suit-500-2-0-1700000000.zip", b"version two");
-        let service = DaemonService {
-            paths: Arc::new(paths),
-            database: Arc::new(database),
-            started_unix_seconds: 0,
-        };
+        let service = DaemonService::fixture(paths, database);
         let import = |archive: &Path, update: &str| {
             let preview = lgm_core::archive::preview_archive(archive).unwrap();
             service.import_archive(Request::new(ImportArchiveRequest {
@@ -4730,8 +5139,18 @@ mod tests {
                 )
                 .unwrap();
                 if id != "build-failed" {
-                    let command = ["/bin/bash", "-c", "exec -a redMod.exe /usr/bin/sleep 0.15"]
-                        .map(std::ffi::OsString::from);
+                    // The tool ends once the monitor has recorded it as running.
+                    // A fixed lifetime would race the monitor's first scan. The
+                    // loop is bounded so a failure leaves no process.
+                    let command = [
+                        "/bin/bash",
+                        "-c",
+                        "exec -a redMod.exe /bin/bash -c 'for ((i = 0; i < 1000; i++)); do \
+                         [[ $(<\"$0\") == *\\\"running\\\"* ]] && exit 0; \
+                         /usr/bin/sleep 0.01; done; exit 9' \"$0\"",
+                        directory.join("redmod-process.json").to_str().unwrap(),
+                    ]
+                    .map(std::ffi::OsString::from);
                     assert_eq!(
                         lgmfs::launch::launch_tool_and_monitor(
                             &directory.join("redmod-process.json"),

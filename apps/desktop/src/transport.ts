@@ -1,6 +1,6 @@
 import type { NexusUpdate } from "./NexusUpdateDetails.tsx";
 
-export type GameId = `steam:${string}` | `prism:${string}`;
+export type GameId = `steam:${string}` | `minecraft:${string}` | `prism:${string}` | `curseforge:${string}`;
 
 export type DaemonStatus = {
   connected: boolean;
@@ -222,14 +222,31 @@ export type DesktopPreferences = {
   effectiveBackend: string;
 };
 
+export type MinecraftOrigin = "native" | "prism" | "curseforge";
+
+// What LGMod supports for the instance's origin; canImport and canLaunch say
+// whether those actions can run right now.
+export type MinecraftCapabilities = {
+  canEditMetadata: boolean;
+  canLaunchDirect: boolean;
+  canLaunchPrism: boolean;
+  canAdopt: boolean;
+};
+
+export type LoaderId = "vanilla" | "fabric" | "quilt" | "neoforge" | "forge";
+
 export type MinecraftInstance = {
   gameId: GameId;
+  origin: MinecraftOrigin;
+  capabilities: MinecraftCapabilities;
   instanceId: string;
   name: string;
   instanceDirectory: string;
   gameDirectory: string;
   minecraftVersion: string;
   loader: string;
+  /** Empty when the loader is not confirmed. */
+  loaderId: LoaderId | "";
   loaderVersion: string;
   javaOverride: string;
   warnings: string[];
@@ -238,13 +255,22 @@ export type MinecraftInstance = {
   lastPlayed?: number;
 };
 
-export type ExternalMinecraftInstallation = Omit<MinecraftInstance, "gameId"> & { source: string };
-export type MinecraftEntry = MinecraftInstance | ExternalMinecraftInstallation;
+// Null and empty values are chosen automatically.
+export type MinecraftRuntimeSettings = {
+  javaPath: string | null;
+  minMemoryMb: number | null;
+  maxMemoryMb: number | null;
+  jvmArguments: string[];
+  window: { width: number; height: number } | null;
+};
+
+export type MinecraftVersion = { id: string; kind: string };
+export type MinecraftLoaderVersion = { version: string; stable: boolean };
+type InstanceMetadata = { name: string; minecraftVersion: string; loader: string; loaderVersion: string };
 
 export type MinecraftSnapshot = {
   instancesDirectory: string;
   instances: MinecraftInstance[];
-  externalInstallations?: ExternalMinecraftInstallation[];
   issues: { instanceId: string; detail: string }[];
 };
 
@@ -281,36 +307,187 @@ export type ModrinthSource = {
   error: string | null;
 };
 
+export type MinecraftSession = {
+  id: string;
+  state: string;
+  detail: string;
+  visibilityConfirmed: boolean;
+  worker: { pid: number } | null;
+  game: { pid: number } | null;
+  // Missing from sessions of older services.
+  exitCode?: number | null;
+  exitSignal?: number | null;
+  // Paths inside the game directory.
+  crashReports?: string[];
+  // LGMod started Java itself, so it has the game's log.
+  direct?: boolean;
+};
+
 export type MinecraftWorkspaceSnapshot = {
+  // Missing only from services older than runtime settings.
+  runtimeSettings?: MinecraftRuntimeSettings;
+  systemMemoryMb?: number | null;
   inventory: {
     jars: { path: string; filename: string; enabled: boolean; mods: MinecraftMod[]; issues: string[] }[];
     issues: { owner: string; dependency: string; requirement: string; installed: string; severity: string; detail: string }[];
   };
-  managedMods: { id: string; filename: string; kind: string; source: string; enabled: boolean; mods: MinecraftMod[] }[];
+  managedMods: { id: string; filename: string; kind: string; source: string; enabled: boolean; mods: MinecraftMod[]; unverified?: boolean }[];
   configurations: { id: string; name: string }[];
   modrinthSources?: Record<string, ModrinthSource>;
   prepared: boolean;
   projectionRoots: string[];
-  session: {
-    id: string;
-    state: string;
-    detail: string;
-    visibilityConfirmed: boolean;
-    worker: { pid: number } | null;
-    game: { pid: number } | null;
-  } | null;
+  session: MinecraftSession | null;
+  // Operation that is installing and starting the instance.
+  launchOperation?: string | null;
   canLaunch: boolean;
+  // Who would start the game now, and what the user chose. Null is automatic.
+  launcher?: MinecraftLauncher | null;
+  launcherChoice?: MinecraftLauncher | null;
+  launcherReason?: string;
+  launchProblem?: string | null;
+  // What LGMod does differently from the instance's own launcher.
+  launchNotes?: string[];
+  // What the instance's own launcher sets where runtimeSettings is automatic.
+  launcherSettings?: MinecraftRuntimeSettings;
+  adoptionOperation?: string | null;
+  manualDownloads?: ManualDownload[];
+  manualLinks?: { name: string; url: string }[];
+};
+
+export type MinecraftLauncher = "direct" | "prism";
+
+/** A modpack file that only the user can download. */
+export type ManualDownload = {
+  id: string;
+  projectId: number;
+  fileId: number;
+  name: string | null;
+  filename: string | null;
+  sha1: string | null;
+  url: string;
+  required: boolean;
+  reason: string;
+};
+
+export type MinecraftModpack = {
+  format: "modrinth" | "curseforge";
+  name: string;
+  version: string;
+  minecraftVersion: string;
+  loader: string;
+  loaderVersion: string;
+  fileCount: number;
+  optionalFiles: string[];
+  notes: string[];
+};
+
+export type CurseForgeKeyStatus = {
+  storage: "" | "keyring" | "file" | "environment";
+  storageConfirmationRequired: boolean;
+  detail: string;
+};
+
+export type MinecraftAccount = {
+  id: string;
+  profileId: string;
+  username: string;
+  active: boolean;
+  /** Unix seconds; 0 when ownership is not verified. */
+  ownershipVerifiedAt: number;
+  storage: "keyring" | "file";
+};
+
+export type MinecraftAccounts = {
+  accounts: MinecraftAccount[];
+  clientId: string;
+  clientIdSource: "none" | "saved" | "environment";
+  /** Why signing in is impossible; empty when it is possible. */
+  clientIdProblem: string;
+};
+
+export type MinecraftSignIn = {
+  id: string;
+  state: "storage_confirmation_required" | "waiting" | "verifying" | "saving" | "succeeded" | "failed" | "cancelled";
+  userCode: string;
+  verificationUri: string;
+  expiresAt: number;
+  detail: string;
+};
+
+export type JavaRuntime = {
+  source: "managed" | "system";
+  executable: string;
+  major: number;
+  version: string;
+  vendor: string;
+  architecture: string;
+  headless: boolean;
+};
+
+export type JavaSnapshot = {
+  runtimes: JavaRuntime[];
+  downloads: OperationSummary[];
+  architecture: string;
+};
+
+export type JavaResolution = {
+  requiredMajor: number;
+  selection: "override" | "managed" | "system" | "download";
+  runtime: JavaRuntime | null;
+  warnings: string[];
 };
 
 export type DesktopCommandMap = {
   library_snapshot: { args: undefined; result: LibrarySnapshot };
   minecraft_library: { args: { instancesDirectory: string | null }; result: MinecraftSnapshot };
-  delete_minecraft_instance: { args: { instancesDirectory: string; instanceId: string; instanceDirectory: string }; result: void };
+  delete_minecraft_instance: { args: { instancesDirectory: string; instanceId: string; instanceDirectory: string; gameId: GameId }; result: void };
+  create_minecraft_instance: { args: InstanceMetadata; result: MinecraftInstance };
+  update_minecraft_instance: { args: { gameId: GameId } & InstanceMetadata; result: MinecraftInstance };
+  set_minecraft_runtime_settings: {
+    args: { gameId: GameId; instancesDirectory: string; settings: MinecraftRuntimeSettings };
+    result: void;
+  };
+  minecraft_versions: { args: { refresh: boolean }; result: { versions: MinecraftVersion[]; refreshError: string } };
+  minecraft_loader_versions: {
+    args: { loader: string; minecraftVersion: string };
+    result: { available: boolean; versions: MinecraftLoaderVersion[] };
+  };
   minecraft_workspace: {
     args: { gameId: GameId; instancesDirectory: string; action: string } & Record<string, unknown>;
     result: MinecraftWorkspaceSnapshot;
   };
   open_minecraft_modrinth_page: { args: { gameId: GameId; instancesDirectory: string; modId: string; version: boolean }; result: void };
+  open_forge_support_page: { args: undefined; result: void };
+  start_minecraft_launch: {
+    args: { gameId: GameId; instancesDirectory: string; offline: boolean };
+    result: { operation: OperationSummary | null; offlineReason: string };
+  };
+  start_minecraft_adoption: {
+    args: { gameId: GameId; instancesDirectory: string; instanceDirectory: string; moveFiles: boolean };
+    result: OperationSummary;
+  };
+  preview_minecraft_modpack: { args: { path: string }; result: MinecraftModpack };
+  start_minecraft_modpack_import: { args: { path: string; name: string; skipFiles: string[] }; result: OperationSummary };
+  curse_forge_key: { args: undefined; result: CurseForgeKeyStatus };
+  set_curse_forge_key: { args: { key: string; allowFileStorage: boolean }; result: CurseForgeKeyStatus };
+  open_minecraft_download_page: {
+    args: { gameId: GameId; instancesDirectory: string; downloadId: string | null; link: number | null };
+    result: void;
+  };
+  minecraft_log: { args: { gameId: GameId; sessionId: string; position: number | null }; result: { start: number; end: number; text: string } };
+  minecraft_crash_report: { args: { gameId: GameId; sessionId: string; name: string }; result: { text: string; path: string; shortened: boolean } };
+  minecraft_accounts: { args: undefined; result: MinecraftAccounts };
+  set_minecraft_client_id: { args: { clientId: string }; result: MinecraftAccounts };
+  set_active_minecraft_account: { args: { accountId: string }; result: MinecraftAccounts };
+  remove_minecraft_account: { args: { accountId: string }; result: MinecraftAccounts };
+  check_minecraft_account: { args: { accountId: string }; result: void };
+  start_minecraft_sign_in: { args: { allowFileStorage: boolean }; result: MinecraftSignIn };
+  minecraft_sign_in: { args: { signInId: string }; result: MinecraftSignIn };
+  cancel_minecraft_sign_in: { args: { signInId: string }; result: MinecraftSignIn };
+  open_minecraft_sign_in_page: { args: { signInId: string }; result: void };
+  java_runtimes: { args: undefined; result: JavaSnapshot };
+  resolve_java_runtime: { args: { minecraftVersion: string; javaOverride: string }; result: JavaResolution };
+  download_java_runtime: { args: { major: number }; result: OperationSummary };
   discover_games: { args: undefined; result: GameSummary[] };
   add_game: { args: { path: string }; result: GameSummary };
   game_art: { args: { gameId: string; kind: string }; result: ArrayBuffer };
@@ -400,6 +577,8 @@ export type DialogPort = {
   confirm(message: string, options?: DialogConfirmOptions): Promise<boolean>;
 };
 
+export type ClipboardPort = { writeText(text: string): Promise<void> };
+
 export type DesktopTransport = {
   invoke<K extends DesktopCommandName>(
     command: K,
@@ -408,4 +587,7 @@ export type DesktopTransport = {
   storage: StoragePort;
   sleep(ms: number): Promise<void>;
   dialogs: DialogPort;
+  clipboard: ClipboardPort;
+  /** Calls back with the paths of files dropped on the window, until disposed. */
+  onFilesDropped(handler: (paths: string[]) => void): () => void;
 };

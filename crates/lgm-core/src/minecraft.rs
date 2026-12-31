@@ -1,5 +1,5 @@
 //! Bounded, data-only Minecraft mod inspection. Payloads are never executed.
-use crate::prism::{Loader, PrismInstance};
+use crate::minecraft_instance::{Loader, MinecraftInstance};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -97,6 +97,35 @@ fn zip_bytes<R: Read + Seek>(
         bail!("Archive entry grew beyond inspection limit");
     }
     Ok(Some(bytes))
+}
+/// Fabric Loader accepts line breaks and other control characters inside
+/// strings, and published mods rely on it.
+fn lenient_json(bytes: &[u8]) -> Result<Value> {
+    let strict = match serde_json::from_slice(bytes) {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    let mut repaired = Vec::with_capacity(bytes.len() + 64);
+    let (mut inside, mut escaped) = (false, false);
+    for &byte in bytes {
+        match byte {
+            b'"' if !escaped => inside = !inside,
+            0..0x20 if inside => {
+                // A backslash before it is already written.
+                repaired.extend_from_slice(if escaped {
+                    b"n".as_slice()
+                } else {
+                    b"\\n".as_slice()
+                });
+                escaped = false;
+                continue;
+            }
+            _ => {}
+        }
+        escaped = inside && !escaped && byte == b'\\';
+        repaired.push(byte);
+    }
+    serde_json::from_slice(&repaired).map_err(|_| strict.into())
 }
 fn text(value: &Value, key: &str) -> Result<String> {
     let value = value
@@ -242,7 +271,7 @@ fn inspect_zip<R: Read + Seek>(
     } else if selected == Some("fabric.mod.json") {
         let bytes = zip_bytes(&mut zip, "fabric.mod.json", METADATA_LIMIT)?
             .context("Missing selected Fabric descriptor")?;
-        let value: Value = serde_json::from_slice(&bytes)?;
+        let value = lenient_json(&bytes)?;
         let mut dependencies = Vec::new();
         for (key, kind) in [
             ("depends", "required"),
@@ -395,6 +424,21 @@ fn inspect_zip<R: Read + Seek>(
         }
     }
     if out.is_empty() && depth == 0 {
+        // Libraries and services of the loader itself, such as the one that
+        // starts Essential, declare no mod.
+        let service = matches!(
+            manifest_fields.get("FMLModType").map(String::as_str),
+            Some("LIBRARY" | "GAMELIBRARY" | "LANGPROVIDER")
+        ) || names.iter().any(|name| {
+            name.strip_prefix("META-INF/services/").is_some_and(|api| {
+                api.starts_with("cpw.mods.modlauncher.api.")
+                    || api.starts_with("net.minecraftforge.forgespi.")
+                    || api.starts_with("net.neoforged.neoforgespi.")
+            })
+        });
+        if service && matches!(loader, Some(Loader::Forge | Loader::NeoForge)) {
+            return Ok(out);
+        }
         if names.contains("plugin.yml") || names.contains("paper-plugin.yml") {
             bail!("Server plugin descriptor found; this archive is not a supported client mod");
         }
@@ -406,7 +450,7 @@ fn inspect_zip<R: Read + Seek>(
     Ok(out)
 }
 
-pub fn inventory(instance: &PrismInstance) -> Result<Inventory> {
+pub fn inventory(instance: &MinecraftInstance) -> Result<Inventory> {
     let root = instance
         .game_directory
         .as_ref()
@@ -466,6 +510,8 @@ fn compare(a: &str, b: &str) -> Option<std::cmp::Ordering> {
         let base = numeric(base)?;
         let qualifier = match qualifier {
             None => None,
+            // "1.2-" is Fabric's way to include every pre-release of 1.2.
+            Some("") => Some((0, vec![])),
             Some(q) => {
                 let (rank, suffix) = [("alpha", 0), ("beta", 1), ("rc", 2), ("snapshot", 3)]
                     .into_iter()
@@ -500,6 +546,20 @@ fn compare(a: &str, b: &str) -> Option<std::cmp::Ordering> {
             (Some(_), None) => std::cmp::Ordering::Less,
             (Some(a), Some(b)) => a.cmp(&b),
         }
+    })
+}
+/// A release compared with any version that `target` may name. Whatever stands
+/// behind its hyphen is a pre-release, which comes before the release.
+fn compare_release(release: &str, target: &str) -> Option<std::cmp::Ordering> {
+    let base = target.split_once('-').map_or(target, |(base, _)| base);
+    let (mut a, mut b) = (numeric(release)?, numeric(base)?);
+    let len = a.len().max(b.len());
+    a.resize(len, 0);
+    b.resize(len, 0);
+    Some(if base == target {
+        a.cmp(&b)
+    } else {
+        a.cmp(&b).then(std::cmp::Ordering::Greater)
     })
 }
 /// Unsupported/snapshot ordering stays unknown; it is never guessed as semver.
@@ -612,7 +672,7 @@ fn matches_using(
                 "<" => order.is_lt(),
                 "=" => order.is_eq(),
                 "^" | "~" => {
-                    let mut upper = numeric(target)?;
+                    let mut upper = numeric(target.strip_suffix('-').unwrap_or(target))?;
                     let index = if op == "~" {
                         usize::from(upper.len() > 1)
                     } else {
@@ -672,8 +732,8 @@ fn any_ranges(
     }
 }
 
-pub fn check_dependencies(instance: &PrismInstance, jars: &[Jar]) -> Vec<DependencyIssue> {
-    check_dependencies_with_versions(instance, jars, &BTreeMap::new())
+pub fn check_dependencies(instance: &MinecraftInstance, jars: &[Jar]) -> Vec<DependencyIssue> {
+    check_dependencies_with_versions(instance, jars, &BTreeMap::new(), None)
 }
 /// Mojang's manifest is published newest first. No snapshot/pre-release is
 /// interpreted as semantic versioning. Missing catalog entries remain unknown.
@@ -694,17 +754,24 @@ pub fn version_catalog(bytes: &[u8]) -> Result<BTreeMap<String, usize>> {
     }
     Ok(out)
 }
+/// `java` is the major version the instance will run on, where that is known.
 pub fn check_dependencies_with_versions(
-    instance: &PrismInstance,
+    instance: &MinecraftInstance,
     jars: &[Jar],
     versions: &BTreeMap<String, usize>,
+    java: Option<u32>,
 ) -> Vec<DependencyIssue> {
+    let owner = instance.origin().owner();
+    let java_unchecked = format!("Java version is managed by {owner} and has not been checked");
     let mut out = Vec::new();
     let mut providers: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
     providers.insert(
         "minecraft".into(),
-        vec![(instance.minecraft_version.clone(), "Prism".into(), false)],
+        vec![(instance.minecraft_version.clone(), owner.into(), false)],
     );
+    if let Some(java) = java {
+        providers.insert("java".into(), vec![(java.to_string(), owner.into(), false)]);
+    }
     if let Some(loader) = &instance.loader {
         let id = match loader.kind {
             Loader::Fabric => "fabricloader",
@@ -714,7 +781,7 @@ pub fn check_dependencies_with_versions(
         };
         providers.insert(
             id.into(),
-            vec![(loader.version.clone(), "Prism".into(), false)],
+            vec![(loader.version.clone(), owner.into(), false)],
         );
     }
     if instance
@@ -729,14 +796,18 @@ pub fn check_dependencies_with_versions(
             .is_some_and(|v| v < 13)
     {
         // FML and MCP are supplied by legacy Forge, but their independent
-        // versions are not declared in Prism's loader component.
+        // versions are not declared by the instance's loader component.
         for id in ["fml", "mcp"] {
             providers.insert(
                 id.into(),
-                vec![("unresolved".into(), "Prism / Forge".into(), false)],
+                vec![("unresolved".into(), format!("{owner} / Forge"), false)],
             );
         }
     }
+    let on_quilt = instance
+        .loader
+        .as_ref()
+        .is_some_and(|l| l.kind == Loader::Quilt);
     let enabled: Vec<_> = jars
         .iter()
         .filter(|j| j.enabled && j.issues.is_empty())
@@ -902,10 +973,8 @@ pub fn check_dependencies_with_versions(
                     matches_using(version, &d.range, &|a, b| {
                         if let (Some(a), Some(b)) = (versions.get(a), versions.get(b)) {
                             Some(b.cmp(a))
-                        } else if numeric(a).is_some() && numeric(b).is_some() {
-                            compare(a, b)
                         } else {
-                            None
+                            compare_release(a, b)
                         }
                     })
                 } else {
@@ -932,26 +1001,34 @@ pub fn check_dependencies_with_versions(
                 if installed.is_none() || result == Some(false) {
                     continue;
                 }
+                // The loader makes the final decision when the game starts.
+                let certain = results.contains(&Some(true));
                 (
-                    if d.kind == "incompatible" {
+                    if d.kind == "incompatible" && certain {
                         "blocker"
                     } else {
                         "warning"
                     },
-                    "Conflicting mod is present",
+                    if certain {
+                        "Conflicting mod is present"
+                    } else {
+                        "Possibly conflicting mod is present; its version cannot be compared"
+                    },
                 )
             } else if installed.is_none() {
                 if d.kind != "required" {
                     continue;
                 }
-                (
-                    if d.id == "java" { "warning" } else { "blocker" },
-                    if d.id == "java" {
-                        "Java version is managed by Prism and has not been checked"
-                    } else {
-                        "Required dependency is missing or disabled"
-                    },
-                )
+                if d.id == "java" {
+                    ("warning", java_unchecked.as_str())
+                } else if on_quilt && d.id == "fabricloader" {
+                    (
+                        "warning",
+                        "Quilt provides its own version of Fabric Loader, which has not been checked",
+                    )
+                } else {
+                    ("blocker", "Required dependency is missing or disabled")
+                }
             } else if result == Some(true) {
                 continue;
             } else {
@@ -1017,8 +1094,8 @@ mod tests {
         )
         .unwrap()
     }
-    pub(super) fn instance() -> PrismInstance {
-        PrismInstance {
+    pub(super) fn instance() -> MinecraftInstance {
+        MinecraftInstance {
             game_id: "prism:test".parse().unwrap(),
             instance_id: "test".into(),
             name: "Test".into(),
@@ -1026,12 +1103,13 @@ mod tests {
             instance_directory: "/instances/test".into(),
             game_directory: Some("/instances/test/minecraft".into()),
             minecraft_version: "1.21.1".into(),
-            loader: Some(crate::prism::ModLoader {
+            loader: Some(crate::minecraft_instance::ModLoader {
                 kind: Loader::Fabric,
                 version: "0.16.0".into(),
             }),
             java_override: None,
             last_played: 0,
+            unclassified: false,
             warnings: vec![],
         }
     }
@@ -1132,7 +1210,7 @@ mod tests {
     #[test]
     fn connector_requires_enabled_matching_neoforge_components_and_keeps_missing_dependencies() {
         let mut instance = instance();
-        instance.loader = Some(crate::prism::ModLoader {
+        instance.loader = Some(crate::minecraft_instance::ModLoader {
             kind: Loader::NeoForge,
             version: "21.1.231".into(),
         });
@@ -1324,6 +1402,83 @@ mod tests {
         assert!(check_dependencies(&instance(), &jars).is_empty());
     }
     #[test]
+    fn fabric_pre_release_bounds_and_line_breaks_in_strings_are_understood() {
+        for (version, range, expected) in [
+            ("0.6.13+mc1.21.1", "<0.6.0-", Some(false)),
+            ("0.6.0-beta.1", ">=0.6.0-", Some(true)),
+            ("0.6.0-beta.1", "<0.6.0-", Some(false)),
+            ("0.5.9", "<0.6.0-", Some(true)),
+            ("1.21.1", "~1.21-", Some(true)),
+            ("1.21.1", "~1.21 <1.21.2-", Some(true)),
+            ("custom", "<0.6.0-", None),
+        ] {
+            assert_eq!(
+                matches_range(version, &json!(range)),
+                expected,
+                "{version} {range}"
+            );
+        }
+        let mods = |id: &str, extra: &str| {
+            let text = format!(
+                "{{\"id\":\"{id}\",\"version\":\"1.0-custom\",\"description\":\"two\nlines \\\" \t\"{extra}}}"
+            );
+            Jar {
+                path: format!("{id}.jar").into(),
+                filename: format!("{id}.jar"),
+                enabled: true,
+                mods: parse(&[("fabric.mod.json", text.into_bytes())]).unwrap(),
+                issues: vec![],
+            }
+        };
+        assert!(parse(&[("fabric.mod.json", b"{\"id\":\"a\nb\"".to_vec())]).is_err());
+        let instance = instance();
+        let issues = |depends: &str| {
+            let jars = [mods("a", depends), mods("b", "")];
+            check_dependencies(&instance, &jars)
+                .into_iter()
+                .map(|issue| (issue.dependency, issue.severity))
+                .collect::<Vec<_>>()
+        };
+        for understood in [">=1.21-beta.2", ">=1.15-alpha.19.38.b", "~1.21- <1.21.2-"] {
+            let depends = format!(",\"depends\":{{\"minecraft\":\"{understood}\"}}");
+            assert_eq!(issues(&depends), [], "{understood}");
+        }
+        assert_eq!(
+            issues(",\"depends\":{\"minecraft\":\">=1.21.2-alpha.24.33.a\"}"),
+            [("minecraft".to_owned(), "warning".to_owned())]
+        );
+        // An unclear conflict is for the player to review; a clear one is not.
+        for (range, severity) in [("<2.0", "warning"), ("*", "blocker")] {
+            assert_eq!(
+                issues(&format!(",\"breaks\":{{\"b\":\"{range}\"}}")),
+                [("b".to_owned(), severity.to_owned())]
+            );
+        }
+    }
+    #[test]
+    fn loader_libraries_and_services_need_no_mod_descriptor() {
+        let inspect = |loader, name: &str, content: &str| {
+            let bytes = jar(&[(name, content.into())]);
+            inspect_zip(Cursor::new(bytes), 0, &mut 0, Some(loader))
+        };
+        let manifest = "Manifest-Version: 1.0\nFMLModType: LIBRARY\n";
+        let service = "META-INF/services/cpw.mods.modlauncher.api.ITransformationService";
+        for loader in [Loader::Forge, Loader::NeoForge] {
+            assert!(
+                inspect(loader, "META-INF/MANIFEST.MF", manifest)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                inspect(loader, service, "example.Service")
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(inspect(loader, "META-INF/MANIFEST.MF", "FMLModType: MOD\n").is_err());
+        }
+        assert!(inspect(Loader::Fabric, service, "example.Service").is_err());
+    }
+    #[test]
     fn supports_ranges_without_inventing_snapshot_ordering() {
         for (version, range, expected) in [
             ("1.21.1", ">=1.21 <1.22", true),
@@ -1491,12 +1646,17 @@ mod catalog_tests {
             "Version range requires review"
         );
         assert!(
-            check_dependencies_with_versions(&instance, std::slice::from_ref(&jar), &versions)
-                .is_empty()
+            check_dependencies_with_versions(
+                &instance,
+                std::slice::from_ref(&jar),
+                &versions,
+                None
+            )
+            .is_empty()
         );
         instance.minecraft_version = "1.20.6".into();
         assert_eq!(
-            check_dependencies_with_versions(&instance, &[jar], &versions)[0].severity,
+            check_dependencies_with_versions(&instance, &[jar], &versions, None)[0].severity,
             "warning"
         );
     }

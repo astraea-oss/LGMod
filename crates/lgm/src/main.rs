@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use lgm_core::paths::AppPaths;
+use lgm_core::{game_id::GameId, paths::AppPaths};
 use lgm_proto::{
     API_VERSION,
     daemon::{
@@ -20,6 +20,13 @@ use lgm_proto::{
         StatusRequest, VerifyGenerationRequest, lgmd_client::LgmdClient,
     },
 };
+
+mod account;
+mod curseforge;
+mod instances;
+mod java;
+mod launch;
+mod operations;
 
 #[derive(Parser)]
 #[command(name = "lgm", about = "LGMod command-line client")]
@@ -36,15 +43,21 @@ enum Command {
     Status,
     /// Refresh Steam discovery and list registered games.
     Games,
-    /// Read native Prism and external Minecraft profile metadata without changes or launches.
+    /// Read Prism and CurseForge instance metadata without changes or launches.
     PrismInstances {
         #[arg(long)]
         instances_dir: Option<PathBuf>,
     },
-    /// Inspect/manage one native Prism instance; prints the shared workspace JSON.
+    /// Create, configure or delete Minecraft instances.
+    Instances {
+        #[command(subcommand)]
+        command: instances::InstanceCommand,
+    },
+    /// Inspect/manage one Minecraft instance; prints the shared workspace JSON.
     Minecraft {
+        /// Instance ID such as minecraft:<id>, prism:<folder> or curseforge:<folder>. A bare folder name means Prism.
         instance: String,
-        #[arg(default_value="inspect",value_parser=["inspect","identify_sources","refresh_sources","refresh_versions","import","enable","enable_all","remove","save_configuration","apply_configuration","delete_configuration","prepare","launch","recover"])]
+        #[arg(default_value="inspect",value_parser=["inspect","identify_sources","refresh_sources","refresh_versions","import","enable","enable_all","remove","save_configuration","apply_configuration","delete_configuration","prepare","launch","recover","set_launcher","add_download","skip_download"])]
         action: String,
         #[arg(long)]
         instances_dir: Option<PathBuf>,
@@ -54,13 +67,35 @@ enum Command {
         mod_id: Option<String>,
         #[arg(long,default_value="true",action=clap::ArgAction::Set)]
         enabled: bool,
+        /// With set_launcher: direct, prism, or empty to let LGMod decide.
         #[arg(long)]
         name: Option<String>,
         #[arg(long,default_value="mods",value_parser=["mods","resourcepacks","shaderpacks"])]
         kind: String,
-        /// Explicitly allow reviewed version warnings (or acknowledge closed Prism for recovery).
+        /// Explicitly allow reviewed version warnings (or acknowledge a closed game for recovery).
         #[arg(long)]
         override_warnings: bool,
+        /// With launch: the account to play with, instead of the default one.
+        #[arg(long)]
+        account: Option<String>,
+        /// With launch: play without contacting Microsoft, with an account that was checked before.
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Manage the Microsoft accounts Minecraft starts with.
+    Account {
+        #[command(subcommand)]
+        command: account::AccountCommand,
+    },
+    /// Manage the API key that lets LGMod look up the files of CurseForge modpacks.
+    CurseforgeKey {
+        #[command(subcommand)]
+        command: curseforge::KeyCommand,
+    },
+    /// List, download and check Java runtimes for Minecraft.
+    Java {
+        #[command(subcommand)]
+        command: java::JavaCommand,
     },
     /// Check whether the REDmod DLC tool is installed; never run deployment.
     RedmodStatus,
@@ -153,6 +188,15 @@ enum Command {
     },
 }
 
+/// Folder names cannot contain a colon, so a namespace is never ambiguous.
+fn minecraft_id(value: &str) -> Result<GameId> {
+    if value.contains(':') {
+        value.parse()
+    } else {
+        GameId::prism(value)
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let arguments = Arguments::parse();
@@ -163,72 +207,41 @@ async fn main() -> Result<()> {
             .clone()
             .map(Ok)
             .unwrap_or_else(lgm_core::prism::default_instances_directory)?;
-        let discovery = lgm_core::prism::discover(&directory)?;
-        let external = lgm_core::minecraft_discovery::external_profiles(&directory)?;
+        let discovery = lgm_core::minecraft_instance::discover_external(&directory)?;
         println!(
-            "Native Prism instances: {}",
+            "Minecraft instances: {}",
             discovery.instances_directory.display()
         );
         for instance in &discovery.instances {
-            let loader = instance
+            let owner = instance.origin().owner();
+            let version = instance
                 .loader
                 .as_ref()
-                .map(|loader| format!("{:?} {}", loader.kind, loader.version))
-                .unwrap_or_else(|| {
-                    if instance
-                        .warnings
-                        .iter()
-                        .any(|warning| warning.starts_with("Unclassified component"))
-                    {
-                        "Loader unconfirmed (custom components)".into()
-                    } else {
-                        "Vanilla".into()
-                    }
-                });
+                .map(|loader| format!(" {}", loader.version))
+                .unwrap_or_default();
             println!(
-                "{} — {}\n  Minecraft {} · {}\n  game: {}",
+                "{} — {} ({owner})\n  Minecraft {} · {}{version}\n  game: {}",
                 instance.game_id,
                 instance.name,
                 instance.minecraft_version,
-                loader,
+                instance.loader_label(),
                 instance
                     .game_directory
                     .as_ref()
                     .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| "not created by Prism yet".into())
+                    .unwrap_or_else(|| format!("not created by {owner} yet"))
             );
             for warning in &instance.warnings {
                 println!("  review: {warning}");
             }
         }
-        for profile in &external {
-            println!(
-                "External profile: {} — {}\n  Minecraft {} · {} {}\n  game: {}\n  Read-only discovery; not a native Prism instance.",
-                profile.name,
-                profile.source,
-                profile.minecraft_version,
-                profile.loader,
-                profile.loader_version,
-                profile.game_directory
-            );
-        }
-        let issues: Vec<_> = discovery
-            .issues
-            .iter()
-            .filter(|issue| {
-                !external
-                    .iter()
-                    .any(|profile| profile.instance_id == issue.instance_id)
-            })
-            .collect();
-        for issue in &issues {
+        for issue in &discovery.issues {
             println!("Needs review: {} — {}", issue.instance_id, issue.detail);
         }
         println!(
-            "{} native instance(s), {} external profile(s), {} issue(s). Use lgm minecraft <folder-id> to inspect a native instance loadout.",
+            "{} instance(s), {} issue(s). Use lgm minecraft <instance-id> to inspect an instance loadout.",
             discovery.instances.len(),
-            external.len(),
-            issues.len()
+            discovery.issues.len()
         );
         return Ok(());
     }
@@ -249,6 +262,7 @@ async fn main() -> Result<()> {
         );
     }
     match arguments.command {
+        Command::Instances { command } => instances::run(&mut client, command).await?,
         Command::Minecraft {
             instance,
             action,
@@ -259,14 +273,22 @@ async fn main() -> Result<()> {
             name,
             kind,
             override_warnings,
+            account,
+            offline,
         } => {
-            let id = lgm_core::game_id::GameId::prism(&instance)?;
+            let id = minecraft_id(&instance)?;
+            let instances_directory = instances_dir
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            if action == "launch"
+                && launch::is_direct(&mut client, &id, &instances_directory).await?
+            {
+                return launch::run(&mut client, id, instances_directory, account, offline).await;
+            }
             let result = client
                 .minecraft_workspace(lgm_proto::daemon::MinecraftWorkspaceRequest {
                     game_id: id.to_string(),
-                    instances_directory: instances_dir
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default(),
+                    instances_directory,
                     action,
                     path: path.map(|p| p.display().to_string()).unwrap_or_default(),
                     mod_id: mod_id.unwrap_or_default(),
@@ -279,6 +301,9 @@ async fn main() -> Result<()> {
                 .into_inner();
             println!("{}", result.workspace_json);
         }
+        Command::Account { command } => account::run(&mut client, command).await?,
+        Command::CurseforgeKey { command } => curseforge::run(&mut client, command).await?,
+        Command::Java { command } => java::run(&mut client, command).await?,
         Command::PrismInstances { .. } => unreachable!("handled before daemon connection"),
         Command::Ping => {
             let reply = client

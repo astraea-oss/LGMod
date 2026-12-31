@@ -1,11 +1,10 @@
 import { normaliseModColumns, sortModRows, type ColumnId, type ColumnPreferences, type ModColumn, type ModSort } from "./library.ts";
 import type {
   DesktopTransport,
-  ExternalMinecraftInstallation,
   GameId,
-  MinecraftEntry,
   MinecraftInstance,
   MinecraftMod,
+  MinecraftOrigin,
   MinecraftSnapshot,
   MinecraftWorkspaceSnapshot,
   ModrinthSource,
@@ -14,10 +13,9 @@ import type {
 } from "./transport.ts";
 
 export type {
-  ExternalMinecraftInstallation,
-  MinecraftEntry,
   MinecraftInstance,
   MinecraftMod,
+  MinecraftOrigin,
   MinecraftSnapshot,
   MinecraftWorkspaceSnapshot,
   ModrinthSource,
@@ -52,7 +50,7 @@ export const instanceColumns: (InstanceColumn & { id: InstanceColumnId })[] = [
   { id: "loader", label: "Loader", width: 96, min: 75, max: 260 },
   { id: "lastPlayed", label: "Last played", width: 148, min: 100, max: 360 },
   { id: "state", label: "Status", width: 102, min: 80, max: 260 },
-  { id: "source", label: "Source", width: 94, min: 75, max: 260 },
+  { id: "source", label: "Origin", width: 94, min: 75, max: 260 },
   { id: "instanceId", label: "Instance ID", width: 140, min: 100, max: 600 },
   { id: "javaOverride", label: "Java", width: 160, min: 100, max: 900 },
 ];
@@ -63,14 +61,36 @@ export function instanceColumnWidth(id: InstanceResizableColumnId, value: number
   return Number.isFinite(value) ? Math.max(column.min, Math.min(column.max, Math.round(value))) : column.width;
 }
 
-export function instanceKey(instance: MinecraftEntry): string {
-  // Names may repeat; different native data roots may also reuse folder IDs.
-  // Discovery resolves the root before preferences are associated with it.
-  return JSON.stringify(["gameId" in instance ? instance.gameId : instance.source, instance.instanceDirectory]);
+const originLabels: Record<MinecraftOrigin, string> = { native: "LGMod", prism: "Prism", curseforge: "CurseForge" };
+
+/** The application that owns the instance's own files and metadata. */
+export function instanceOwner(instance: Pick<MinecraftInstance, "origin">): string {
+  return originLabels[instance.origin];
 }
 
-export function instanceState(instance: MinecraftEntry): "External" | "Needs review" {
-  return instance.warnings.length || !instance.gameDirectory ? "Needs review" : "External";
+/** Null only while the instance is being read. */
+export const launcherLabel = (launcher: MinecraftWorkspaceSnapshot["launcher"]): string =>
+  launcher === "prism" ? "Prism" : launcher === "direct" ? "LGMod" : "Unavailable";
+
+/** Who will start the game and why, to read before pressing Play. */
+export function launcherSummary(
+  snapshot: Pick<MinecraftWorkspaceSnapshot, "canLaunch" | "launcher" | "launcherReason"> | null | undefined,
+): string {
+  if (!snapshot?.canLaunch || !snapshot.launcher) return "";
+  const starts = `Starts with ${launcherLabel(snapshot.launcher)}`;
+  return snapshot.launcherReason ? `${starts}: ${snapshot.launcherReason}` : starts;
+}
+
+export function instanceKey(instance: MinecraftInstance): string {
+  // Names may repeat; different native data roots may also reuse folder IDs.
+  // Discovery resolves the root before preferences are associated with it.
+  // CurseForge keys predate CurseForge identities; saved pins depend on them.
+  return JSON.stringify([instance.origin === "curseforge" ? "CurseForge" : instance.gameId, instance.instanceDirectory]);
+}
+
+export function instanceState(instance: MinecraftInstance): "Native" | "External" | "Needs review" {
+  if (instance.warnings.length || !instance.gameDirectory) return "Needs review";
+  return instance.origin === "native" ? "Native" : "External";
 }
 
 export function normaliseInstancePreferences(raw?: unknown): InstancePreferences {
@@ -124,20 +144,19 @@ export function lastPlayedLabel(value?: number, precise = false): string {
 }
 
 export function selectInstances(
-  instances: MinecraftEntry[],
+  instances: MinecraftInstance[],
   preferences: InstancePreferences,
   { query = "", filter = "all", loader = "all", group = "none" }: { query?: string; filter?: string; loader?: string; group?: string } = {},
-): MinecraftEntry[] {
+): MinecraftInstance[] {
   const text = query.trim().toLocaleLowerCase();
   const pinned = new Set(preferences.pinned);
   const archived = new Set(preferences.archived);
-  const sourceOf = (instance: MinecraftEntry) => ("source" in instance ? instance.source : "Prism");
-  const value = (instance: MinecraftEntry) => {
+  const value = (instance: MinecraftInstance) => {
     if (preferences.sort.column === "state") return instanceState(instance);
-    if (preferences.sort.column === "source") return sourceOf(instance);
+    if (preferences.sort.column === "source") return instanceOwner(instance);
     return instance[preferences.sort.column];
   };
-  const compare = (a: MinecraftEntry, b: MinecraftEntry) => {
+  const compare = (a: MinecraftInstance, b: MinecraftInstance) => {
     if (preferences.sort.column === "lastPlayed") {
       const left = playedTimestamp(a.lastPlayed);
       const right = playedTimestamp(b.lastPlayed);
@@ -155,7 +174,7 @@ export function selectInstances(
     .filter((instance) => filter !== "review" || instanceState(instance) === "Needs review")
     .filter((instance) => loader === "all" || instance.loader === loader)
     .filter((instance) =>
-      [instance.name, instance.instanceId, instance.minecraftVersion, instance.loader, sourceOf(instance)]
+      [instance.name, instance.instanceId, instance.minecraftVersion, instance.loader, instanceOwner(instance)]
         .join(" ")
         .toLocaleLowerCase()
         .includes(text),
@@ -181,6 +200,8 @@ export type MinecraftModRow = {
   owner: string;
   sourceStatus: string;
   modrinth: ModrinthSource | null;
+  /** The user picked this file for a modpack that does not say what it contains. */
+  unverified: boolean;
   modId: string;
   enabled: boolean;
   kind: string;
@@ -212,7 +233,10 @@ const sourceLabels: Record<string, string> = {
   unchecked: "Not checked",
 };
 
-export function minecraftModRows(snapshot: MinecraftWorkspaceSnapshot | null | undefined): MinecraftModRow[] {
+export function minecraftModRows(
+  snapshot: MinecraftWorkspaceSnapshot | null | undefined,
+  instanceOwnerLabel = "",
+): MinecraftModRow[] {
   const imports = new Map((snapshot?.managedMods || []).map((mod) => [mod.source, mod]));
   const rows = [
     ...(snapshot?.inventory.jars || []).map((jar) => ({
@@ -255,9 +279,10 @@ export function minecraftModRows(snapshot: MinecraftWorkspaceSnapshot | null | u
             ? "Resource pack"
             : "Shader pack",
       source,
-      owner: row.managed ? "LGMod" : "Prism",
+      owner: row.managed ? "LGMod" : instanceOwnerLabel,
       sourceStatus,
       modrinth,
+      unverified: imports.get("path" in row ? row.path : row.source)?.unverified === true,
       modId: row.mods
         .filter((mod) => (!mod.bundled || mod === primary) && !["coremod", "tweaker"].includes(mod.legacyForge?.kind ?? ""))
         .map((mod) => mod.id)
@@ -326,11 +351,12 @@ export function loadMinecraftLibrary(transport: DesktopTransport, root?: string 
 export async function deleteMinecraftInstance(
   transport: DesktopTransport,
   instancesDirectory: string,
-  instance: MinecraftEntry,
+  instance: MinecraftInstance,
   onConfirmed?: () => void,
 ): Promise<boolean> {
+  const elsewhere = instance.origin === "native" ? "" : ` It will also disappear from ${instanceOwner(instance)}.`;
   const confirmed = await transport.dialogs.confirm(
-    `Move “${instance.name}” to Trash?\n\nIts entire folder, including worlds, mods and settings, will be moved to the system Trash. It will also disappear from its launcher. You can restore the folder from Trash.\n\n${instance.instanceDirectory}`,
+    `Move “${instance.name}” to Trash?\n\nIts entire folder, including worlds, mods and settings, will be moved to the system Trash.${elsewhere} You can restore the folder from Trash.\n\n${instance.instanceDirectory}`,
     { title: "Delete Minecraft instance", kind: "warning", okLabel: "Move to Trash", cancelLabel: "Cancel" },
   );
   if (!confirmed) return false;
@@ -339,18 +365,21 @@ export async function deleteMinecraftInstance(
     instancesDirectory,
     instanceId: instance.instanceId,
     instanceDirectory: instance.instanceDirectory,
+    gameId: instance.gameId,
   });
   return true;
 }
 
+/** An instance's workspace: its identity and the folder of external instances. */
+export type Workspace = { gameId: GameId; instancesDirectory: string };
+
 export function runMinecraftWorkspaceAction(
   transport: DesktopTransport,
-  gameId: GameId,
-  instancesDirectory: string,
+  workspace: Workspace,
   action: string,
   extra: Record<string, unknown> = {},
 ): Promise<MinecraftWorkspaceSnapshot> {
-  return transport.invoke("minecraft_workspace", { gameId, instancesDirectory, action, ...extra });
+  return transport.invoke("minecraft_workspace", { ...workspace, action, ...extra });
 }
 
 export function summariseSourceIdentification(result: MinecraftWorkspaceSnapshot, modId = ""): string {
@@ -366,10 +395,9 @@ export function summariseSourceIdentification(result: MinecraftWorkspaceSnapshot
 
 export function openMinecraftModrinthPage(
   transport: DesktopTransport,
-  gameId: GameId,
-  instancesDirectory: string,
+  workspace: Workspace,
   modId: string,
   version: boolean,
 ): Promise<void> {
-  return transport.invoke("open_minecraft_modrinth_page", { gameId, instancesDirectory, modId, version });
+  return transport.invoke("open_minecraft_modrinth_page", { ...workspace, modId, version });
 }

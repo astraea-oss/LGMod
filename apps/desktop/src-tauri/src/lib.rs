@@ -1,3 +1,5 @@
+mod minecraft_instances;
+
 use std::{path::Path, process::Stdio, time::Duration};
 
 use lgm_core::{
@@ -21,6 +23,11 @@ use lgm_proto::{
     },
 };
 use serde::Serialize;
+
+mod accounts;
+mod java;
+mod launch;
+mod modpacks;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -173,25 +180,36 @@ struct MinecraftLibrary {
     instances_directory: String,
     instances: Vec<MinecraftInstance>,
     issues: Vec<MinecraftDiscoveryIssue>,
-    external_installations: Vec<lgm_core::minecraft_discovery::ExternalInstallation>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MinecraftInstance {
     game_id: String,
+    origin: String,
+    capabilities: MinecraftCapabilities,
     instance_id: String,
     name: String,
     instance_directory: String,
     game_directory: String,
     minecraft_version: String,
     loader: String,
+    loader_id: String,
     loader_version: String,
     java_override: String,
     warnings: Vec<String>,
     can_import: bool,
     can_launch: bool,
     last_played: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MinecraftCapabilities {
+    can_edit_metadata: bool,
+    can_launch_direct: bool,
+    can_launch_prism: bool,
+    can_adopt: bool,
 }
 
 #[derive(Serialize)]
@@ -222,55 +240,60 @@ async fn minecraft_library(
         ));
     }
     let result = client
-        .list_prism_instances(lgm_proto::daemon::ListPrismInstancesRequest {
+        .list_minecraft_instances(lgm_proto::daemon::ListMinecraftInstancesRequest {
             instances_directory: instances_directory.unwrap_or_default(),
         })
         .await
         .map_err(|error| error.message().to_owned())?
         .into_inner();
-    let profile_root = std::path::PathBuf::from(&result.instances_directory);
-    let external_installations = tokio::task::spawn_blocking(move || {
-        lgm_core::minecraft_discovery::external_profiles(&profile_root)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())?;
     Ok(MinecraftLibrary {
         instances_directory: result.instances_directory,
         instances: result
             .instances
             .into_iter()
-            .map(|instance| MinecraftInstance {
-                game_id: instance.game_id,
-                instance_id: instance.instance_id,
-                name: instance.name,
-                instance_directory: instance.instance_directory,
-                game_directory: instance.game_directory,
-                minecraft_version: instance.minecraft_version,
-                loader: instance.loader,
-                loader_version: instance.loader_version,
-                java_override: instance.java_override,
-                warnings: instance.warnings,
-                can_import: instance.can_import,
-                can_launch: instance.can_launch,
-                last_played: instance.last_played,
-            })
+            .map(MinecraftInstance::from)
             .collect(),
         issues: result
             .issues
             .into_iter()
-            .filter(|issue| {
-                !external_installations
-                    .iter()
-                    .any(|profile| profile.instance_id == issue.instance_id)
-            })
             .map(|issue| MinecraftDiscoveryIssue {
                 instance_id: issue.instance_id,
                 detail: issue.detail,
             })
             .collect(),
-        external_installations,
     })
+}
+
+impl From<lgm_proto::daemon::MinecraftInstance> for MinecraftInstance {
+    fn from(instance: lgm_proto::daemon::MinecraftInstance) -> Self {
+        Self {
+            game_id: instance.game_id,
+            origin: instance.origin,
+            capabilities: capabilities(instance.capabilities.unwrap_or_default()),
+            instance_id: instance.instance_id,
+            name: instance.name,
+            instance_directory: instance.instance_directory,
+            game_directory: instance.game_directory,
+            minecraft_version: instance.minecraft_version,
+            loader: instance.loader,
+            loader_id: instance.loader_id,
+            loader_version: instance.loader_version,
+            java_override: instance.java_override,
+            warnings: instance.warnings,
+            can_import: instance.can_import,
+            can_launch: instance.can_launch,
+            last_played: instance.last_played,
+        }
+    }
+}
+
+fn capabilities(value: lgm_proto::daemon::MinecraftCapabilities) -> MinecraftCapabilities {
+    MinecraftCapabilities {
+        can_edit_metadata: value.can_edit_metadata,
+        can_launch_direct: value.can_launch_direct,
+        can_launch_prism: value.can_launch_prism,
+        can_adopt: value.can_adopt,
+    }
 }
 
 #[tauri::command]
@@ -278,6 +301,7 @@ async fn delete_minecraft_instance(
     instances_directory: String,
     instance_id: String,
     instance_directory: String,
+    game_id: GameId,
 ) -> Result<(), String> {
     let paths = AppPaths::discover().map_err(|error| error.to_string())?;
     let mut client = connect_or_start(&paths).await?;
@@ -299,6 +323,7 @@ async fn delete_minecraft_instance(
             instances_directory,
             instance_id,
             instance_directory,
+            game_id: game_id.to_string(),
         })
         .await
         .map_err(|error| error.message().to_owned())?;
@@ -1896,8 +1921,35 @@ pub fn run() {
             library_snapshot,
             minecraft_library,
             delete_minecraft_instance,
+            minecraft_instances::create_minecraft_instance,
+            minecraft_instances::update_minecraft_instance,
+            minecraft_instances::set_minecraft_runtime_settings,
+            minecraft_instances::minecraft_versions,
+            minecraft_instances::minecraft_loader_versions,
             minecraft_workspace,
             open_minecraft_modrinth_page,
+            accounts::minecraft_accounts,
+            accounts::set_minecraft_client_id,
+            accounts::set_active_minecraft_account,
+            accounts::remove_minecraft_account,
+            accounts::check_minecraft_account,
+            accounts::start_minecraft_sign_in,
+            accounts::minecraft_sign_in,
+            accounts::cancel_minecraft_sign_in,
+            accounts::open_minecraft_sign_in_page,
+            java::java_runtimes,
+            java::resolve_java_runtime,
+            java::download_java_runtime,
+            modpacks::start_minecraft_adoption,
+            modpacks::preview_minecraft_modpack,
+            modpacks::start_minecraft_modpack_import,
+            modpacks::curse_forge_key,
+            modpacks::set_curse_forge_key,
+            modpacks::open_minecraft_download_page,
+            launch::open_forge_support_page,
+            launch::start_minecraft_launch,
+            launch::minecraft_log,
+            launch::minecraft_crash_report,
             game_art,
             add_game,
             discover_games,

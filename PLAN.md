@@ -20,7 +20,10 @@ remain fully reversible.
 | Topic            | Decision                                              | Rationale |
 |------------------|-------------------------------------------------------|-----------|
 | Stack            | Rust + Tauri (GUI), Rust daemon + CLI                 | Owner comfort; Rust is ideal for file/archive work |
-| Target games     | Cyberpunk 2077, then Minecraft (Prism), Baldur's Gate 3; FF14 as a Penumbra handoff | Primary personal use cases; Minecraft first because it is simplest and proves non-Steam support |
+| Target games     | Cyberpunk 2077, then Minecraft, Baldur's Gate 3; FF14 as a Penumbra handoff | Primary personal use cases; Minecraft first because it is simplest and proves non-Steam support |
+| Minecraft instances | LGMod creates, configures and starts its own; plays Prism's and CurseForge's in place or adopts them ([spec #11](https://github.com/astraea-oss/LGMod/issues/11), supersedes "the launcher owns instances") | One app from choosing a version to playing; other launchers' files stay untouched |
+| Minecraft launch | LGMod installs the game, loader and Java from their official servers and runs `java` itself; Prism is an optional launcher, and the default for its own instances until an account is signed in to LGMod | Exact process, exit code and log; existing Prism users keep playing while the Microsoft client ID awaits approval |
+| Minecraft accounts | Microsoft device code sign-in with verified ownership; offline play only for accounts verified before | Mojang's review rules |
 | Runtime focus    | Native Linux + Proton/Wine from the start             | Both matter for the chosen games |
 | Mod sources      | Manual/local archives + Nexus Mods (v1 REST, v2 GraphQL, selected v3) | v3 lacks download links, search and update feeds; free-user flows first, Premium later |
 | Nexus discovery UX | Use the user's web browser; defer in-app browse/search | Little added value for the current free-account workflow; reconsider only alongside tested Premium direct downloads and a clear benefit |
@@ -284,12 +287,12 @@ As of 2026-10-17 this trait does not exist in code: CP77 is hard-wired through
 second game, extract it (multi-game step 0):
 
 - Replace Steam-only app IDs with typed game identities (`steam:<appid>`,
-  `prism:<instance>`) across the database, proto, bridge and UI.
+  `minecraft:<id>`, `prism:<folder>`, `curseforge:<folder>`) across the database, proto, bridge and UI.
 - Move discovery, typed roots, layout detection/mapping, write policy,
   generated outputs, load order, launch, running-process detection, session
   logs and the Nexus game domain behind `GameIntegration`.
-- Launch modes: Steam handshake (CP77, BG3), external launcher (Prism) and
-  mount-only (existing `activate`).
+- Launch modes: Steam handshake (CP77, BG3), LGMod starting Java itself
+  (Minecraft), external launcher (Prism) and mount-only (existing `activate`).
 - Load order becomes a core concept rather than REDmod-only.
 - The UI shows per-game capabilities (e.g. a load-order tab only where used).
 - CP77 tests and the recorded real-game acceptance checks must still pass
@@ -313,6 +316,9 @@ mod/pack management and native Prism launch/recovery are implemented. Explicit
 Modrinth hash identification now provides cached source/version details for
 installed JARs without changing loadouts or preparation. Next: reviewed Modrinth
 downloads/updates and `.mrpack` imports.
+Since then, spec #11 made Minecraft independent of Prism: native instances,
+accounts, Java Runtimes, direct launch with all loaders, adoption, and modpack
+imports. The Prism-only statements in this handoff describe the state before it.
 Track the staged implementation in [`docs/minecraft/README.md`](docs/minecraft/README.md).
 
 Implementation branch: `feature/minecraft-instances`. The read-only desktop hub
@@ -338,7 +344,7 @@ do not interrupt Minecraft work to diagnose it unless requested.
 | Game            | Runtime        | Mod types                                   | Load order mechanism                      | Status |
 |-----------------|----------------|---------------------------------------------|-------------------------------------------|--------|
 | Cyberpunk 2077  | Proton (Steam) | Archive (.archive), REDmod, CET (lua), RED4ext (dll), TweakXL/ArchiveXL | REDmod deploy order; CET none | v0.1 |
-| Minecraft        | Native (Java, Prism) | Fabric/Forge/NeoForge/Quilt jars, resource packs, shader packs | Per-instance, loader-managed           | v0.2 |
+| Minecraft        | Native (Java) | Fabric/Forge/NeoForge/Quilt jars, resource packs, shader packs | Per-instance, loader-managed           | v0.2 |
 | Baldur's Gate 3 | Proton         | .pak mods (+ Script Extender)               | Generated modsettings.lsx                 | v0.3 |
 | Final Fantasy XIV | Proton (XIVLauncher) | Penumbra .pmp/.ttmp2 packs (handoff, no projection) | Managed by Penumbra             | Post |
 
@@ -388,20 +394,24 @@ do not interrupt Minecraft work to diagnose it unless requested.
 ### Minecraft specifics (v0.2)
 
 The simplest projection model and the first non-Steam game, so it validates the
-typed game identity and external-launcher launch mode.
+typed game identity and launching without Steam. Spec #11 settled what follows;
+terms are defined in [`GLOSSARY.md`](GLOSSARY.md).
 
-- Three layers. **Instance** (owned by the launcher): a game directory with a
-  fixed Minecraft version, loader and loader version; each instance is one game
-  in the library and LGMod never creates or edits instances. **Mod files**
+- Three layers. **Instance**: a game directory with a fixed Minecraft version,
+  loader and loader version; each instance is one game in the library. LGMod
+  creates, edits and deletes native instances (`minecraft:<id>`). Prism's and
+  CurseForge's stay theirs: LGMod plays them in place, keeps its own settings for
+  them in SQLite, and never writes their metadata files. Adopting one copies or
+  moves it into a native instance. **Mod files**
   (LGMod store): one jar per mod version/loader target, stored once and shared
   across instances by content hash, with recorded compatibility metadata.
   **Profiles**: named enabled sets within one instance, building on the
   existing mod configurations (API 14) and later full v0.2 profiles.
-- Discovery: native Prism Launcher (`~/.local/share/PrismLauncher/instances`)
-  first, reading Minecraft/loader versions from `mmc-pack.json`; the Prism
-  Flatpak is not supported initially. Official-launcher profiles
-  (`launcher_profiles.json` plus `versions/<id>/<id>.json` `inheritsFrom`) and
-  manual registration follow. Observed Prism 11 layout (2026-10-17): the
+- Discovery: LGMod's own instances (`$XDG_DATA_HOME/lgmod/minecraft/instances`),
+  CurseForge instances (`minecraftinstance.json`), and native Prism Launcher (`~/.local/share/PrismLauncher/instances`),
+  reading Minecraft/loader versions from `mmc-pack.json`; the Prism
+  Flatpak is not supported initially. Discovering the official launcher's
+  profiles is deferred. Observed Prism 11 layout (2026-10-17): the
   instance ID is the folder name used by `--launch`, `instance.cfg` holds the
   display name, `uuid` and Java path, and the game directory is `minecraft/`
   (older instances use `.minecraft/`). A vanilla instance has no loader
@@ -422,16 +432,24 @@ typed game identity and external-launcher launch mode.
   `shaderpacks/` roots. The current implementation leaves `config/`, `options.txt`,
   `saves/`, `logs/` and `crash-reports/` as writable native game state. Full profile
   isolation and captured settings replay follow with the v0.2 profile work.
-  Absent payload roots block preparation for enabled imports, without creating
-  directories or falling back to a projection over worlds.
-- Launch with `prismlauncher --launch <instance>` while the view is mounted and
-  track the Java process, confirming its game directory. The official launcher
-  cannot be told which profile to start, so LGMod mounts, opens it, and warns if
-  the started Java process does not match the expected game directory/version.
-- Out of scope: installing loaders and managing Java; the launcher owns both.
-- Sources: **Modrinth** (no-auth read API) and `.mrpack` import first;
-  CurseForge later (API key required; some authors block third-party
-  downloads).
+  A direct launch of an external instance may create a missing payload root for
+  the session (invariant 9); a launch through Prism blocks preparation instead.
+  Neither falls back to a projection over worlds.
+- Launch: LGMod installs what the version needs, mounts the view and lets the
+  session worker start `java`, which gives it the exact process, output and exit
+  code. An account with verified ownership is required. Prism's instances can also
+  be started with `prismlauncher --launch <folder>`; LGMod then recognises the Java
+  process by its game directory. Automatic uses that while no account is signed in
+  to LGMod, and for instances only Prism can start. An explicit choice wins.
+- Loaders: Vanilla, Fabric, Quilt, NeoForge, Forge from 1.13, and old Forge from
+  1.7.10 to 1.12.2, installed by LGMod from the loaders' own servers.
+- Java: LGMod finds installed Java Runtimes and downloads Temurin for the version
+  Minecraft declares; an instance can choose its own.
+- Sources: **Modrinth** (no-auth read API); `.mrpack` and CurseForge `.zip`
+  imports into native instances. CurseForge files need the user's own API key, or
+  the user downloads them; some authors allow only the latter.
+- Out of scope for now: an in-app mod browser and automatic mod updates, managers
+  for worlds, servers and screenshots, and the official launcher's profiles.
 
 ### BG3 specifics (v0.3)
 
@@ -514,6 +532,11 @@ Non-negotiable rules for anything that touches game directories:
    cover setup, build-to-gameplay transitions, play, and recovery. Missing mod
    directories exist only in an approved ancestor projection; LGMod never
    creates underlying mountpoints to satisfy an install layout.
+   One narrow exception: while a session that starts an external Minecraft
+   instance directly holds the instance's reservation, it may create a missing
+   `mods/`, `resourcepacks/` or `shaderpacks/` folder, empty, to mount over. It
+   records the folder's identity (inode) and afterwards removes exactly that
+   folder, and only if it is still empty. No other folder and no file qualifies.
 
 ## Security model
 
@@ -544,6 +567,22 @@ Non-negotiable rules for anything that touches game directories:
   run inside the game, not LGMod. The narrowly allowed process launches are
   trusted system/game integrations such as the `nxm://` browser handler and the
   game-provided `redmod.exe`; arguments are structured and never shell-expanded.
+- Java and Minecraft are started directly by the session worker, without a shell.
+  The account's token reaches the worker through a pipe and Java through an
+  anonymous file (Java 8: its command line). It is never in plans, SQLite,
+  environment variables or LGMod's logs. Files the game writes are cleaned of it
+  afterwards; see [`direct-launch.md`](docs/minecraft/direct-launch.md).
+- **Forge and NeoForge installer steps** are the one case where LGMod runs
+  downloaded third-party programs. They are part of installing the loader, and
+  come from the loader's and Mojang's official hosts only, over HTTPS. Installer
+  and step jars are verified against published hashes where there are any, and
+  otherwise against the hash of the first download. Archive sizes and entries,
+  run time and saved output are bounded, and Cancel ends the whole process group.
+  From Forge 1.21 on, one step fetches Mojang's mappings from Mojang by itself,
+  outside LGMod's host list; its result has a published hash.
+  Steps write to a staging folder, from which only complete results move into the
+  cache. They run as the user, **without a sandbox**, so choosing Forge or NeoForge
+  means trusting its developers as much as playing with it does.
 
 ## Storage layout & data model
 
@@ -817,8 +856,10 @@ Cache management is exposed as `lgm cache status|gc`, with `--dry-run` support.
 - **Multi-game step 0** (may start alongside M3/M4): extract
   `GameIntegration`, typed game identities, launch modes and core load order
   (see Projection strategy). CP77 acceptance evidence is rerun afterwards.
-- **v0.2**: Minecraft support (Prism instances first;
-  Fabric/Forge/NeoForge/Quilt) + Modrinth and `.mrpack` import;
+- **v0.2**: Minecraft support without another launcher (native instances,
+  accounts, Java, direct launch with Fabric/Forge/NeoForge/Quilt; Prism and
+  CurseForge instances in place or adopted) + Modrinth, `.mrpack` and CurseForge
+  `.zip` import;
   profiles/loadouts; optional copy/symlink `Materializer` compatibility
   backends; self-updater.
 - **v0.3**: BG3 support under Proton (pak metadata, generated

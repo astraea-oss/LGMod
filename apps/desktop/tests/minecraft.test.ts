@@ -8,8 +8,11 @@ import {
   instanceColumnWidth,
   instanceKey,
   instanceNameColumn,
+  instanceOwner,
   instanceState,
   lastPlayedLabel,
+  launcherLabel,
+  launcherSummary,
   loadMinecraftLibrary,
   minecraftLibraryPreferenceKey,
   minecraftModColumns,
@@ -23,22 +26,25 @@ import {
   selectInstances,
   selectMinecraftMods,
   summariseSourceIdentification,
-  type ExternalMinecraftInstallation,
   type MinecraftInstance,
   type MinecraftMod,
   type MinecraftWorkspaceSnapshot,
+  type Workspace,
 } from "../src/minecraft.ts";
 import type { GameId } from "../src/transport.ts";
 import { createFakeTransport } from "./fake-transport.ts";
 
 const pack = (id: string, name: string, extra: Partial<MinecraftInstance> = {}): MinecraftInstance => ({
   gameId: `prism:${id}` as GameId,
+  origin: "prism",
+  capabilities: { canEditMetadata: false, canLaunchDirect: false, canLaunchPrism: true, canAdopt: true },
   instanceId: id,
   name,
   instanceDirectory: `/prism/instances/${id}`,
   gameDirectory: `/prism/instances/${id}/minecraft`,
   minecraftVersion: "26.3",
   loader: "Fabric",
+  loaderId: "fabric",
   loaderVersion: "0.19.5",
   javaOverride: "",
   warnings: [],
@@ -47,7 +53,30 @@ const pack = (id: string, name: string, extra: Partial<MinecraftInstance> = {}):
   ...extra,
 });
 
+const curseforge = (id: string, name: string): MinecraftInstance =>
+  pack(id, name, {
+    gameId: `curseforge:${id}`,
+    origin: "curseforge",
+    capabilities: { canEditMetadata: false, canLaunchDirect: false, canLaunchPrism: false, canAdopt: true },
+  });
+
 // --- Instance library preferences & selection ---
+
+test("instances are labelled and gated by origin", () => {
+  const native = pack("a", "Native", {
+    gameId: "minecraft:a",
+    origin: "native",
+    capabilities: { canEditMetadata: true, canLaunchDirect: true, canLaunchPrism: false, canAdopt: false },
+  });
+  const all = [native, pack("b", "Prism"), curseforge("c", "CurseForge")];
+  assert.deepEqual(all.map(instanceOwner), ["LGMod", "Prism", "CurseForge"]);
+  assert.deepEqual(all.map(instanceState), ["Native", "External", "External"]);
+  assert.deepEqual(["direct", "prism", null].map((launcher) => launcherLabel(launcher as "direct" | "prism" | null)), ["LGMod", "Prism", "Unavailable"]);
+  const launcherReason = "No Minecraft account is signed in to LGMod";
+  assert.equal(launcherSummary({ canLaunch: true, launcher: "prism", launcherReason }), `Starts with Prism: ${launcherReason}`);
+  assert.equal(launcherSummary({ canLaunch: false, launcher: null }), "");
+  assert.equal(launcherSummary(null), "");
+});
 
 test("Prism identities, not display names or bare numeric IDs, scope view state", () => {
   const a = pack("1091500", "Same name");
@@ -108,9 +137,11 @@ test("search, loader, review, pinning, lastPlayed sorting, and external Minecraf
   }
   assert.match(lastPlayedLabel(1792535226), /2026/);
 
-  const { gameId: _unused, ...rest } = pack("existing", "Pack");
-  const external: ExternalMinecraftInstallation = { ...rest, source: "CurseForge" };
+  const external = curseforge("existing", "Pack");
   assert.notEqual(instanceKey(pack("existing", "Pack")), instanceKey(external));
+  // Pins and archive state saved before CurseForge identities still apply.
+  assert.equal(instanceKey(external), '["CurseForge","/prism/instances/existing"]');
+  assert.deepEqual(selectInstances([a, external], prefs, { query: "curseforge" }), [external]);
 
   const migrated = normaliseInstancePreferences({ columns: ["loader"], sort: { column: "name", direction: "desc" } });
   assert.deepEqual(migrated.columns, ["loader", "lastPlayed"]);
@@ -173,7 +204,7 @@ test("one row per file uses primary metadata, preserves ownership, and handles M
     },
     "managed-b": { sha256: "3", sha512: "4", checkedAt: 100, attemptedAt: 100, version: null, error: null },
   };
-  const rows = minecraftModRows(snapshot);
+  const rows = minecraftModRows(snapshot, "Prism");
   assert.equal(rows.length, 3);
   assert.equal(rows[0].source, "Modrinth");
   assert.equal(rows[0].owner, "Prism");
@@ -276,9 +307,19 @@ test("deleteMinecraftInstance requires confirmation and forwards full instance c
         instancesDirectory: "/prism/instances",
         instanceId: "p1",
         instanceDirectory: "/prism/instances/p1",
+        gameId: "prism:p1",
       },
     },
   ]);
+});
+
+test("deleting a native instance does not mention another launcher", async () => {
+  const messages: string[] = [];
+  const { transport } = createFakeTransport({ dialogs: { confirm: async (message) => { messages.push(message); return false; } } });
+  await deleteMinecraftInstance(transport, "/p", pack("p1", "Pack 1"));
+  await deleteMinecraftInstance(transport, "/p", pack("n1", "Mine", { gameId: "minecraft:n1", origin: "native" }));
+  assert.match(messages[0], /disappear from Prism/);
+  assert.doesNotMatch(messages[1], /disappear|launcher/);
 });
 
 test("workspace actions and Modrinth page links route through DesktopTransport", async () => {
@@ -289,8 +330,9 @@ test("workspace actions and Modrinth page links route through DesktopTransport",
     },
   });
 
-  await runMinecraftWorkspaceAction(transport, "prism:p1", "/prism/instances", "enable_all", { enabled: true });
-  await openMinecraftModrinthPage(transport, "prism:p1", "/prism/instances", "managed-b", true);
+  const workspace: Workspace = { gameId: "prism:p1", instancesDirectory: "/prism/instances" };
+  await runMinecraftWorkspaceAction(transport, workspace, "enable_all", { enabled: true });
+  await openMinecraftModrinthPage(transport, workspace, "managed-b", true);
 
   assert.deepEqual(calls, [
     {

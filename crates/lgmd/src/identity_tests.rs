@@ -478,3 +478,44 @@ fn generation_session_and_duplicate_ownership_cannot_cross_games() {
     assert_eq!(prism.id, "prism-copy");
     assert!(prism.enabled);
 }
+
+#[test]
+fn minecraft_workspaces_accept_every_origin_and_keep_existing_prism_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("db.sqlite");
+    drop(Database::open(&path).unwrap());
+    // Recreate the version-19 table, with a record saved by that version.
+    let old = Connection::open(&path).unwrap();
+    crate::identity::register_validator(&old).unwrap();
+    old.execute_batch(&format!(
+        "DROP TABLE minecraft_workspaces; DELETE FROM schema_migrations WHERE version=20; {}
+         INSERT INTO minecraft_workspaces VALUES('prism:pack','/instances/pack','{{\"mods\":[]}}');",
+        include_str!("../migrations/0017_minecraft_workspaces.sql")
+    ))
+    .unwrap();
+    assert!(
+        old.execute(
+            "INSERT INTO minecraft_workspaces VALUES('curseforge:pack','/other','{}')",
+            []
+        )
+        .is_err()
+    );
+    drop(old);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(
+        db.minecraft_workspace("prism:pack").unwrap(),
+        Some(("/instances/pack".into(), "{\"mods\":[]}".into()))
+    );
+    for id in ["minecraft:pack", "curseforge:pack"] {
+        db.save_minecraft_workspace(id, &format!("/{id}"), "{}")
+            .unwrap();
+        assert!(db.minecraft_workspace(id).unwrap().is_some());
+    }
+    for id in ["steam:1091500", "pack", "minecraft:../escape"] {
+        assert!(
+            db.save_minecraft_workspace(id, &format!("/{id}"), "{}")
+                .is_err(),
+            "{id}"
+        );
+    }
+}

@@ -2,21 +2,53 @@ syntax = "proto3";
 
 package lgmod.daemon.v1;
 
+// API 21 adds origin-aware Minecraft instance discovery and lets workspaces
+// belong to native, Prism and CurseForge instances. It also creates and edits
+// native instances and stores runtime settings for instances of every origin.
+// It also adds Java runtimes; operations may now belong to lgmod:<name>, work
+// shared by every instance.
 // API 20 adds validated Minecraft instance deletion to the system Trash.
 // API 19 adds mod versions: importing an archive as a newer version of an
 // installed mod, switching/deleting versions, merging separately imported
 // copies and offline update-target suggestions. API 18 added Nexus update checks.
 // All app_id/game_app_id/game_id ownership fields use canonical
-// steam:<appid> or prism:<instance-folder> values. Bare numeric Steam IDs are
-// not valid request identities. Historical field names retain their wire tags.
+// steam:<appid>, minecraft:<id>, prism:<instance-folder> or
+// curseforge:<instance-folder> values. Bare numeric Steam IDs are not valid request identities. Historical field names retain their wire tags.
 
 service Lgmd {
   rpc Ping(PingRequest) returns (PingReply);
   rpc GetStatus(StatusRequest) returns (StatusReply);
   rpc ListGames(ListGamesRequest) returns (ListGamesReply);
+  // Prism instances only; kept for API 20 callers. Prefer ListMinecraftInstances.
   rpc ListPrismInstances(ListPrismInstancesRequest) returns (ListPrismInstancesReply);
+  rpc ListMinecraftInstances(ListMinecraftInstancesRequest) returns (ListMinecraftInstancesReply);
   rpc DeleteMinecraftInstance(DeleteMinecraftInstanceRequest) returns (DeleteMinecraftInstanceReply);
+  rpc CreateMinecraftInstance(CreateMinecraftInstanceRequest) returns (MinecraftInstance);
+  rpc UpdateMinecraftInstance(UpdateMinecraftInstanceRequest) returns (MinecraftInstance);
+  rpc GetMinecraftRuntimeSettings(GetMinecraftRuntimeSettingsRequest) returns (MinecraftRuntimeSettings);
+  rpc SetMinecraftRuntimeSettings(SetMinecraftRuntimeSettingsRequest) returns (MinecraftRuntimeSettings);
+  rpc ListMinecraftVersions(ListMinecraftVersionsRequest) returns (ListMinecraftVersionsReply);
+  rpc ListMinecraftLoaderVersions(ListMinecraftLoaderVersionsRequest) returns (ListMinecraftLoaderVersionsReply);
   rpc MinecraftWorkspace(MinecraftWorkspaceRequest) returns (MinecraftWorkspaceReply);
+  // Installs what is missing and starts an instance without another launcher.
+  // UNAVAILABLE means the account could not be checked online, and only then may
+  // the user choose offline play.
+  rpc StartMinecraftLaunch(StartMinecraftLaunchRequest) returns (Operation);
+  // Copies or moves another launcher's instance into a native one. The
+  // operation's result_id is the new game_id.
+  rpc StartMinecraftAdoption(StartMinecraftAdoptionRequest) returns (Operation);
+  // Reads a .mrpack or CurseForge .zip without changing anything.
+  rpc PreviewMinecraftModpack(PreviewMinecraftModpackRequest) returns (MinecraftModpack);
+  // Creates a native instance from it; result_id is its game_id.
+  rpc StartMinecraftModpackImport(StartMinecraftModpackImportRequest) returns (Operation);
+  rpc GetCurseForgeKey(GetCurseForgeKeyRequest) returns (CurseForgeKey);
+  rpc SetCurseForgeKey(SetCurseForgeKeyRequest) returns (CurseForgeKey);
+  rpc GetMinecraftLog(GetMinecraftLogRequest) returns (MinecraftLogExcerpt);
+  rpc GetMinecraftCrashReport(GetMinecraftCrashReportRequest) returns (MinecraftCrashReport);
+  rpc ListJavaRuntimes(ListJavaRuntimesRequest) returns (ListJavaRuntimesReply);
+  rpc ResolveJavaRuntime(ResolveJavaRuntimeRequest) returns (ResolveJavaRuntimeReply);
+  // Downloads a managed runtime; the operation's result_id is its folder name.
+  rpc StartJavaDownload(StartJavaDownloadRequest) returns (Operation);
   rpc ListGameSessions(SessionRequest) returns (GameSessionsReply);
   rpc PreviewArchive(PreviewArchiveRequest) returns (ArchivePreviewReply);
   rpc ImportArchive(ImportArchiveRequest) returns (ImportArchiveReply);
@@ -57,11 +89,22 @@ service Lgmd {
   rpc MergeMods(MergeModsRequest) returns (Mod);
   rpc FindModMatches(FindModMatchesRequest) returns (ModMatches);
   rpc FindDuplicateMods(ListModsRequest) returns (DuplicateMods);
+  rpc ListMinecraftAccounts(ListMinecraftAccountsRequest) returns (MinecraftAccounts);
+  rpc SetMinecraftClientId(SetMinecraftClientIdRequest) returns (MinecraftAccounts);
+  rpc StartMinecraftSignIn(StartMinecraftSignInRequest) returns (MinecraftSignIn);
+  rpc GetMinecraftSignIn(MinecraftSignInRequest) returns (MinecraftSignIn);
+  rpc CancelMinecraftSignIn(MinecraftSignInRequest) returns (MinecraftSignIn);
+  rpc SetActiveMinecraftAccount(MinecraftAccountRequest) returns (MinecraftAccounts);
+  rpc RemoveMinecraftAccount(MinecraftAccountRequest) returns (MinecraftAccounts);
+  rpc CheckMinecraftAccount(CheckMinecraftAccountRequest) returns (MinecraftAccountCheck);
 }
 
 // Instance-scoped actions: inspect, import, enable, remove, save_configuration,
 // apply_configuration, delete_configuration, refresh_versions, prepare, launch, recover,
-// identify_sources, refresh_sources (read-only Modrinth metadata; optional mod_id).
+// identify_sources, refresh_sources (read-only Modrinth metadata; optional mod_id),
+// set_launcher (name: direct, prism, or empty for automatic),
+// add_download (path of a file the user downloaded; mod_id assigns it to an entry of
+// manualDownloads, otherwise it is matched by its hash), skip_download (mod_id).
 // Response uses the versioned shared Minecraft DTO serialized as JSON; paths,
 // ownership and all mutations are validated exclusively by the daemon.
 message MinecraftWorkspaceRequest {
@@ -76,6 +119,116 @@ message MinecraftWorkspaceRequest {
   bool override_warnings = 9;
 }
 message MinecraftWorkspaceReply { string workspace_json = 1; }
+// An empty account_id means the active account. The operation's result_id is the
+// session.
+message StartMinecraftLaunchRequest {
+  string game_id = 1;
+  string instances_directory = 2;
+  string account_id = 3;
+  bool offline = 4;
+}
+// instance_directory repeats what the user saw, so a stale choice is refused.
+// The original of a move ends up in the Trash when it had to be copied to
+// another filesystem.
+message StartMinecraftAdoptionRequest {
+  string game_id = 1;
+  string instances_directory = 2;
+  string instance_directory = 3;
+  bool move_files = 4;
+}
+message PreviewMinecraftModpackRequest { string path = 1; }
+message MinecraftModpack {
+  // modrinth or curseforge.
+  string format = 1;
+  string name = 2;
+  string version = 3;
+  string minecraft_version = 4;
+  // vanilla, fabric, quilt, forge or neoforge.
+  string loader = 5;
+  string loader_version = 6;
+  uint32 file_count = 7;
+  // Paths the player may leave out.
+  repeated string optional_files = 8;
+  // What the user should know before importing.
+  repeated string notes = 9;
+}
+// An empty name keeps the modpack's.
+message StartMinecraftModpackImportRequest {
+  string path = 1;
+  string name = 2;
+  // From optional_files.
+  repeated string skip_files = 3;
+}
+message GetCurseForgeKeyRequest {}
+// The key itself is never returned. storage is keyring, file, environment, or
+// empty when there is no key.
+message CurseForgeKey {
+  string storage = 1;
+  // Nothing was saved: there is no desktop keyring, for the reason in detail.
+  bool storage_confirmation_required = 2;
+  string detail = 3;
+}
+// An empty key removes the saved one. allow_file_storage is the user's
+// confirmation that, without a desktop keyring, the key may be kept in an
+// unencrypted owner-only file.
+message SetCurseForgeKeyRequest { string key = 1; bool allow_file_storage = 2; }
+// Whole lines of a session's game output from a position on. Continue with the
+// reply's end; an unchanged end means there is nothing new. from_end ignores
+// the position and starts near the newest output.
+message GetMinecraftLogRequest {
+  string game_id = 1;
+  string session_id = 2;
+  uint64 position = 3;
+  bool from_end = 4;
+}
+// start is later than requested when older output was dropped.
+message MinecraftLogExcerpt { uint64 start = 1; uint64 end = 2; string text = 3; }
+// name is one of the session's crashReports.
+message GetMinecraftCrashReportRequest { string game_id = 1; string session_id = 2; string name = 3; }
+message MinecraftCrashReport { string text = 1; string path = 2; bool shortened = 3; }
+// Microsoft accounts for Minecraft. No message may carry a token or the
+// device code: clients only ever need the code the user types.
+message ListMinecraftAccountsRequest {}
+message MinecraftAccount {
+  string id = 1;
+  string profile_id = 2;
+  string username = 3;
+  bool active = 4;
+  // Unix seconds; 0 when ownership is not verified, which also blocks offline play.
+  uint64 ownership_verified_at = 5;
+  // keyring or file.
+  string storage = 6;
+}
+message MinecraftAccounts {
+  repeated MinecraftAccount accounts = 1;
+  string client_id = 2;
+  // none, saved or environment. The environment wins over a saved ID.
+  string client_id_source = 3;
+  // Why signing in is impossible with this client ID; empty when it is usable.
+  string client_id_problem = 4;
+}
+// An empty client_id removes the saved one.
+message SetMinecraftClientIdRequest { string client_id = 1; }
+// allow_file_storage is the user's confirmation that, without a desktop
+// keyring, the sign-in may be kept in an unencrypted owner-only file.
+message StartMinecraftSignInRequest { bool allow_file_storage = 1; }
+message MinecraftSignInRequest { string sign_in_id = 1; }
+message MinecraftSignIn {
+  string id = 1;
+  // storage_confirmation_required, waiting, verifying, saving, succeeded, failed or cancelled.
+  string state = 2;
+  string user_code = 3;
+  string verification_uri = 4;
+  uint64 expires_at = 5;
+  // Problem for the user; the reason a confirmation is needed, or the failure.
+  string detail = 6;
+  string account_id = 7;
+}
+message MinecraftAccountRequest { string account_id = 1; }
+// Confirms an account can start Minecraft, renewing its sign-in when needed.
+// An empty account_id means the active account.
+message CheckMinecraftAccountRequest { string account_id = 1; bool offline = 2; }
+message MinecraftAccountCheck { string username = 1; string profile_id = 2; bool offline = 3; }
 message ResetSettingsRequest { string game_app_id = 1; string owner = 2; }
 message SetAllModsEnabledRequest { string game_app_id = 1; bool enabled = 2; }
 message SaveModConfigurationRequest { string game_app_id = 1; string name = 2; }
@@ -137,6 +290,8 @@ message DeleteMinecraftInstanceRequest {
   string instances_directory = 1;
   string instance_id = 2;
   string instance_directory = 3;
+  // Required for native instances, which live outside instances_directory.
+  string game_id = 4;
 }
 message DeleteMinecraftInstanceReply {}
 message ListPrismInstancesReply {
@@ -161,6 +316,143 @@ message PrismInstance {
   uint64 last_played = 13;
 }
 message PrismDiscoveryIssue { string instance_id = 1; string detail = 2; }
+
+// Minecraft instances of every origin. An empty directory selects the default
+// Prism instances folder for external discovery. Native instances are always
+// included.
+message ListMinecraftInstancesRequest { string instances_directory = 1; }
+message ListMinecraftInstancesReply {
+  string instances_directory = 1;
+  repeated MinecraftInstance instances = 2;
+  repeated MinecraftDiscoveryIssue issues = 3;
+}
+message MinecraftInstance {
+  string game_id = 1;
+  // native, prism or curseforge.
+  string origin = 2;
+  MinecraftCapabilities capabilities = 3;
+  string instance_id = 4;
+  string name = 5;
+  string instance_directory = 6;
+  string game_directory = 7;
+  string minecraft_version = 8;
+  string loader = 9;
+  string loader_version = 10;
+  // LGMod's own override when set, otherwise the one recorded by the launcher.
+  string java_override = 11;
+  repeated string warnings = 12;
+  // Whether these actions can run now; capabilities state what the origin supports.
+  bool can_import = 13;
+  bool can_launch = 14;
+  // Unix seconds of the last recorded start; zero is unknown.
+  uint64 last_played = 15;
+  // How a launch would happen now: direct, prism, or empty when it cannot.
+  string launcher = 16;
+  // vanilla, fabric, quilt, neoforge or forge; empty when it is not confirmed.
+  string loader_id = 17;
+}
+message MinecraftCapabilities {
+  bool can_edit_metadata = 1;
+  bool can_launch_direct = 2;
+  bool can_launch_prism = 3;
+  bool can_adopt = 4;
+}
+message MinecraftDiscoveryIssue { string instance_id = 1; string detail = 2; }
+
+// loader is vanilla, fabric, quilt, forge or neoforge; empty means vanilla.
+message CreateMinecraftInstanceRequest {
+  string name = 1;
+  string minecraft_version = 2;
+  string loader = 3;
+  string loader_version = 4;
+}
+// Native instances only. Empty fields keep their current value; "vanilla"
+// removes the loader.
+message UpdateMinecraftInstanceRequest {
+  string game_id = 1;
+  string name = 2;
+  string minecraft_version = 3;
+  string loader = 4;
+  string loader_version = 5;
+}
+// Empty or zero fields are chosen automatically. The window needs both sizes.
+message MinecraftRuntimeSettings {
+  string java_path = 1;
+  uint32 min_memory_mb = 2;
+  uint32 max_memory_mb = 3;
+  // One entry per process argument.
+  repeated string jvm_arguments = 4;
+  uint32 window_width = 5;
+  uint32 window_height = 6;
+}
+message GetMinecraftRuntimeSettingsRequest { string game_id = 1; string instances_directory = 2; }
+// Replaces every setting. External launcher files are never changed.
+message SetMinecraftRuntimeSettingsRequest {
+  string game_id = 1;
+  string instances_directory = 2;
+  MinecraftRuntimeSettings settings = 3;
+}
+// Mojang's version list, cached by the daemon. refresh ignores the cache's age.
+message ListMinecraftVersionsRequest { bool refresh = 1; }
+message ListMinecraftVersionsReply {
+  // Newest first.
+  repeated MinecraftVersion versions = 1;
+  uint64 checked_at = 2;
+  // Why an older cached list is shown, when Mojang could not be reached.
+  string refresh_error = 3;
+}
+message MinecraftVersion {
+  string id = 1;
+  // release, snapshot, old_beta or old_alpha.
+  string kind = 2;
+  string release_time = 3;
+}
+message ListMinecraftLoaderVersionsRequest { string loader = 1; string minecraft_version = 2; }
+message ListMinecraftLoaderVersionsReply {
+  // False when LGMod has no live list for this loader; enter the version by hand.
+  bool available = 1;
+  // Newest first.
+  repeated MinecraftLoaderVersion versions = 2;
+}
+message MinecraftLoaderVersion { string version = 1; bool stable = 2; }
+message JavaRuntime {
+  // managed (downloaded by LGMod) or system.
+  string source = 1;
+  string executable = 2;
+  uint32 major = 3;
+  string version = 4;
+  // Empty when the runtime does not say.
+  string vendor = 5;
+  string architecture = 6;
+  // Lacks the window libraries that Minecraft 1.12.2 and older need.
+  bool headless = 7;
+}
+message ListJavaRuntimesRequest {}
+message ListJavaRuntimesReply {
+  repeated JavaRuntime runtimes = 1;
+  // Downloads that are queued or running.
+  repeated Operation downloads = 2;
+  string architecture = 3;
+}
+// The Java an instance would run on. The override is an argument, so it can be
+// checked before it is saved.
+message ResolveJavaRuntimeRequest {
+  string minecraft_version = 1;
+  // javaVersion.majorVersion from Mojang's metadata; zero when not known, in
+  // which case the usual Java for minecraft_version is used.
+  uint32 declared_major = 2;
+  // Absolute path of a Java home or executable; empty selects automatically.
+  string java_override = 3;
+}
+message ResolveJavaRuntimeReply {
+  uint32 required_major = 1;
+  // override, managed, system, or download when nothing suitable is installed.
+  string selection = 2;
+  // Absent for download.
+  JavaRuntime runtime = 3;
+  repeated string warnings = 4;
+}
+message StartJavaDownloadRequest { uint32 major = 1; }
 
 message Game {
   // Canonical namespaced GameId. The historic field name is retained.

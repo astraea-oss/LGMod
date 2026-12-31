@@ -89,6 +89,20 @@ impl ObservedBaseline {
         })
     }
 
+    /// Stands for a folder that does not exist yet and will be created empty.
+    pub fn absent(root: &Path) -> Result<Self> {
+        Ok(Self {
+            version: VERSION,
+            root: root.to_owned(),
+            root_device: 0,
+            root_inode: 0,
+            root_filesystem: None,
+            entries: vec![],
+            identity_sha256: entries_identity(&[])?,
+            verified_original: false,
+        })
+    }
+
     pub fn read(path: &Path) -> Result<Self> {
         let value: Self = serde_json::from_reader(
             File::open(path).with_context(|| format!("open baseline {}", path.display()))?,

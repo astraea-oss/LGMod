@@ -1,8 +1,13 @@
 //! Read-only native Prism instance discovery. Reads only launcher metadata and
 //! checks game-directory existence; never opens accounts, jars, worlds or Java.
-use crate::game_id::GameId;
+use crate::{
+    game_id::GameId,
+    minecraft_instance::{
+        Discovery, DiscoveryIssue, Loader, MinecraftInstance, ModLoader, unclassified_warning,
+    },
+};
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -14,49 +19,6 @@ use std::{
 const METADATA_LIMIT: u64 = 1024 * 1024;
 const INSTANCE_LIMIT: usize = 4096;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Loader {
-    Fabric,
-    Forge,
-    NeoForge,
-    Quilt,
-}
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ModLoader {
-    pub kind: Loader,
-    pub version: String,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PrismInstance {
-    pub game_id: GameId,
-    /// Folder name used by Prism --launch, never the display name or UUID.
-    pub instance_id: String,
-    pub name: String,
-    pub uuid: Option<String>,
-    pub instance_directory: PathBuf,
-    pub game_directory: Option<PathBuf>,
-    pub minecraft_version: String,
-    pub loader: Option<ModLoader>,
-    /// Only a manual enabled instance override. Prism's automatic Java cache
-    /// also sets OverrideJavaLocation, but remains launcher-owned.
-    pub java_override: Option<PathBuf>,
-    /// Last Minecraft start recorded by Prism, in Unix seconds; zero means unknown.
-    #[serde(default)]
-    pub last_played: u64,
-    pub warnings: Vec<String>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DiscoveryIssue {
-    pub instance_id: String,
-    pub detail: String,
-}
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Discovery {
-    pub instances_directory: PathBuf,
-    pub instances: Vec<PrismInstance>,
-    pub issues: Vec<DiscoveryIssue>,
-}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Pack {
@@ -147,6 +109,19 @@ fn general_settings(text: &str) -> Result<BTreeMap<String, String>> {
     }
     Ok(values)
 }
+/// The settings file as text, for settings that identity does not depend on.
+pub(crate) fn settings_text(directory: &Path) -> Result<String> {
+    metadata(&directory.join("instance.cfg"))
+}
+pub(crate) fn enabled_components(directory: &Path) -> Result<Vec<String>> {
+    let pack: Pack = serde_json::from_str(&metadata(&directory.join("mmc-pack.json"))?)?;
+    Ok(pack
+        .components
+        .into_iter()
+        .filter(|component| !component.disabled)
+        .map(|component| component.uid)
+        .collect())
+}
 fn version(component: &Component, warnings: &mut Vec<String>) -> Result<String> {
     let value = if let Some(version) = &component.version {
         version
@@ -173,7 +148,7 @@ fn actual_directory(path: &Path) -> Result<bool> {
         _ => bail!("Prism instance/game directory is not a plain directory"),
     }
 }
-pub(crate) fn read_instance(directory: &Path, instance_id: &str) -> Result<PrismInstance> {
+pub(crate) fn read_instance(directory: &Path, instance_id: &str) -> Result<MinecraftInstance> {
     let game_id = GameId::prism(instance_id)?;
     if !actual_directory(directory)? {
         bail!("Instance directory is missing");
@@ -231,6 +206,7 @@ pub(crate) fn read_instance(directory: &Path, instance_id: &str) -> Result<Prism
     if loaders.len() > 1 {
         bail!("Multiple active mod loaders require review");
     }
+    let mut unclassified = false;
     for uid in components.keys() {
         if ![
             "net.minecraft",
@@ -246,9 +222,8 @@ pub(crate) fn read_instance(directory: &Path, instance_id: &str) -> Result<Prism
         ]
         .contains(uid)
         {
-            warnings.push(format!(
-                "Unclassified component {uid}; modding support is not established"
-            ));
+            unclassified = true;
+            warnings.push(unclassified_warning(uid));
         }
     }
     let current = directory.join("minecraft");
@@ -267,6 +242,8 @@ pub(crate) fn read_instance(directory: &Path, instance_id: &str) -> Result<Prism
         .map(|value| uuid::Uuid::parse_str(value).map(|id| id.to_string()))
         .transpose()
         .context("Invalid instance UUID")?;
+    // Prism's automatic Java cache also sets OverrideJavaLocation, but remains
+    // launcher-owned.
     let java_override = if settings
         .get("OverrideJavaLocation")
         .is_some_and(|value| value == "true")
@@ -281,7 +258,7 @@ pub(crate) fn read_instance(directory: &Path, instance_id: &str) -> Result<Prism
     } else {
         None
     };
-    Ok(PrismInstance {
+    Ok(MinecraftInstance {
         game_id,
         instance_id: instance_id.into(),
         name: settings
@@ -303,6 +280,7 @@ pub(crate) fn read_instance(directory: &Path, instance_id: &str) -> Result<Prism
             .map(|milliseconds| milliseconds / 1000)
             .filter(|seconds| *seconds <= 253_402_300_799)
             .unwrap_or_default(),
+        unclassified,
         warnings,
     })
 }
@@ -517,7 +495,7 @@ mod tests {
             let mut old = serde_json::to_value(&instance).unwrap();
             old.as_object_mut().unwrap().remove("last_played");
             assert_eq!(
-                serde_json::from_value::<PrismInstance>(old)
+                serde_json::from_value::<MinecraftInstance>(old)
                     .unwrap()
                     .last_played,
                 0

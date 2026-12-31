@@ -12,6 +12,8 @@ use lgm_core::{archive::ExtractedArchive, steam::GameInstallation};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+#[path = "accounts/records.rs"]
+mod accounts;
 #[path = "configurations.rs"]
 mod configurations;
 #[cfg(test)]
@@ -19,6 +21,7 @@ mod configurations;
 mod identity_tests;
 #[path = "versions.rs"]
 mod versions;
+pub use accounts::{AccountRecord, Storage};
 pub use configurations::StoredConfiguration;
 pub use versions::StoredVersion;
 
@@ -53,6 +56,13 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (18, include_str!("../migrations/0018_nexus_updates.sql")),
     (19, include_str!("../migrations/0019_mod_versions.sql")),
+    (20, include_str!("../migrations/0020_minecraft_origins.sql")),
+    (21, include_str!("../migrations/0021_operation_owners.sql")),
+    (
+        23,
+        include_str!("../migrations/0023_minecraft_accounts.sql"),
+    ),
+    (24, include_str!("../migrations/0024_curseforge_key.sql")),
 ];
 
 #[derive(Clone, Debug)]
@@ -212,14 +222,62 @@ impl Database {
             )
             .optional()?)
     }
+    pub fn minecraft_workspace_documents(&self) -> Result<Vec<String>> {
+        Ok(self
+            .lock()?
+            .prepare("SELECT document FROM minecraft_workspaces")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
     pub fn save_minecraft_workspace(
         &self,
         game_id: &str,
         directory: &str,
         document: &str,
     ) -> Result<()> {
-        self.lock()?.execute("INSERT INTO minecraft_workspaces(game_id,instance_directory,document) VALUES(?1,?2,?3) ON CONFLICT(game_id) DO UPDATE SET document=excluded.document WHERE instance_directory=excluded.instance_directory",params![game_id,directory,document])?;
+        let saved = self.lock()?.execute("INSERT INTO minecraft_workspaces(game_id,instance_directory,document) VALUES(?1,?2,?3) ON CONFLICT(game_id) DO UPDATE SET document=excluded.document WHERE instance_directory=excluded.instance_directory",params![game_id,directory,document])?;
+        if saved != 1 {
+            bail!("This instance ID belongs to another folder; its settings were not saved");
+        }
         Ok(())
+    }
+    /// Records an adopted instance, and forgets the one it replaces, in one
+    /// step. Repeating it changes nothing, not even after the user went on.
+    pub fn adopt_minecraft_workspace(
+        &self,
+        game_id: &str,
+        directory: &str,
+        document: &str,
+        replaced: Option<(&str, &str)>,
+    ) -> Result<()> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let added = transaction.execute(
+            "INSERT INTO minecraft_workspaces(game_id, instance_directory, document)
+             VALUES (?1, ?2, ?3) ON CONFLICT(game_id) DO NOTHING",
+            params![game_id, directory, document],
+        )?;
+        if added == 1
+            && let Some((game_id, directory)) = replaced
+        {
+            transaction.execute(
+                "DELETE FROM minecraft_workspaces WHERE game_id = ?1 AND instance_directory = ?2",
+                [game_id, directory],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+    /// Makes every later change to workspaces fail, like a full disk would.
+    #[cfg(test)]
+    pub fn refuse_minecraft_workspaces(&self) {
+        self.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON minecraft_workspaces
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
     }
     pub fn mod_game_id(&self, mod_id: &str) -> Result<lgm_core::game_id::GameId> {
         let value: String = self
@@ -253,6 +311,12 @@ impl Database {
         Ok(statement
             .query_map([game_id], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    #[cfg(test)]
+    pub fn directory(&self) -> Option<std::path::PathBuf> {
+        let connection = self.lock().ok()?;
+        Some(Path::new(connection.path()?).parent()?.to_owned())
     }
 
     pub fn open(path: &Path) -> Result<Self> {
@@ -1107,15 +1171,72 @@ impl Database {
         Ok(Some(stored))
     }
 
-    pub fn create_operation(&self, id: &str, kind: &str, app_id: &str) -> Result<StoredOperation> {
+    /// The owner is a registered game, a Minecraft instance, or `lgmod:<name>`
+    /// for work shared by every instance. One owner runs one operation per kind.
+    pub fn create_operation(&self, id: &str, kind: &str, owner: &str) -> Result<StoredOperation> {
         let now = unix_seconds()?;
+        self.require_operation_owner(owner)?;
         self.lock()?.execute(
             "INSERT INTO operations(id, kind, game_app_id, state, message, created_at, updated_at)
              VALUES (?1, ?2, ?3, 'queued', 'Waiting to start', ?4, ?4)",
-            params![id, kind, app_id, now],
+            params![id, kind, owner, now],
         )?;
         self.get_operation(id)?
             .context("created operation is missing")
+    }
+
+    fn require_operation_owner(&self, owner: &str) -> Result<()> {
+        if let Some(name) = owner.strip_prefix("lgmod:") {
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                bail!("invalid shared operation owner {owner}");
+            }
+            return Ok(());
+        }
+        let id: lgm_core::game_id::GameId = owner.parse()?;
+        if lgm_core::minecraft_instance::Origin::of(&id).is_some() {
+            return Ok(());
+        }
+        let known: bool = self.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM games WHERE app_id = ?1)",
+            [id.as_str()],
+            |row| row.get(0),
+        )?;
+        if !known {
+            bail!("{id} is not a registered game");
+        }
+        Ok(())
+    }
+
+    pub fn active_operations(&self, kind: &str) -> Result<Vec<StoredOperation>> {
+        let ids = self
+            .lock()?
+            .prepare(
+                "SELECT id FROM operations
+                 WHERE kind = ?1 AND state IN ('queued', 'running') ORDER BY rowid",
+            )?
+            .query_map([kind], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ids.iter()
+            .filter_map(|id| self.get_operation(id).transpose())
+            .collect()
+    }
+
+    /// An owner runs at most one operation of a kind.
+    pub fn active_operation_of(&self, kind: &str, owner: &str) -> Result<Option<StoredOperation>> {
+        let id: Option<String> = self
+            .lock()?
+            .query_row(
+                "SELECT id FROM operations
+                 WHERE kind = ?1 AND game_app_id = ?2 AND state IN ('queued', 'running')",
+                [kind, owner],
+                |row| row.get(0),
+            )
+            .optional()?;
+        id.map_or(Ok(None), |id| self.get_operation(&id))
     }
 
     pub fn update_operation_progress(
@@ -1145,6 +1266,21 @@ impl Database {
              WHERE id = ?1",
             params![id, result_id, unix_seconds()?],
         )?;
+        Ok(())
+    }
+
+    /// Records a result that is already published. A cancellation that arrived
+    /// after publication does not turn it into a failure.
+    pub fn complete_operation(&self, id: &str, result_id: &str, message: &str) -> Result<()> {
+        let changed = self.lock()?.execute(
+            "UPDATE operations SET state = 'succeeded', completed_units = total_units,
+                message = ?3, result_id = ?2, updated_at = ?4
+             WHERE id = ?1 AND state IN ('queued', 'running')",
+            params![id, result_id, message, unix_seconds()?],
+        )?;
+        if changed != 1 {
+            bail!("operation is no longer active");
+        }
         Ok(())
     }
 
@@ -1827,7 +1963,7 @@ mod tests {
             }
         }
         // Existing version-12 installations have no explicit override column.
-        db.lock().unwrap().execute_batch("DELETE FROM import_sources WHERE version_id IN ('v-legacy','v-late'); DROP TRIGGER mod_versions_first_active; DROP INDEX mod_versions_mod_idx; ALTER TABLE mods DROP COLUMN active_version_id; ALTER TABLE mods DROP COLUMN display_name_override; DROP TABLE mod_configurations; DROP TABLE minecraft_workspaces; DROP TABLE nexus_updates; DELETE FROM schema_migrations WHERE version>=13;").unwrap();
+        db.lock().unwrap().execute_batch("DELETE FROM import_sources WHERE version_id IN ('v-legacy','v-late'); DROP TRIGGER mod_versions_first_active; DROP INDEX mod_versions_mod_idx; ALTER TABLE mods DROP COLUMN active_version_id; ALTER TABLE mods DROP COLUMN display_name_override; DROP TABLE mod_configurations; DROP TABLE minecraft_workspaces; DROP TABLE nexus_updates; DROP TABLE minecraft_accounts; DROP TABLE minecraft_auth_settings; DROP TABLE curseforge_settings; DELETE FROM schema_migrations WHERE version>=13;").unwrap();
         drop(db);
         let db = Database::open(&path).unwrap();
         let names: Vec<_> = db
@@ -2398,6 +2534,88 @@ mod tests {
         );
         assert!(reopened.settings_resets("another-game").unwrap().is_empty());
         assert_eq!(std::fs::read(retained).unwrap(), b"retained settings");
+    }
+
+    #[test]
+    fn operations_belong_to_a_known_game_a_minecraft_instance_or_shared_work() {
+        let temp = TempDir::new().unwrap();
+        let database = Database::open(&temp.path().join("lgmd.db")).unwrap();
+        // Neither has a row in the game library, and neither gains one.
+        database
+            .create_operation("instance", "download_game", "minecraft:pack")
+            .unwrap();
+        database
+            .create_operation("java", "java_runtime", "lgmod:java-21")
+            .unwrap();
+        assert!(
+            database
+                .create_operation("java-again", "java_runtime", "lgmod:java-21")
+                .is_err()
+        );
+        database
+            .create_operation("other-java", "java_runtime", "lgmod:java-8")
+            .unwrap();
+        assert!(database.list_games().unwrap().is_empty());
+
+        for owner in [
+            "steam:1091500",
+            "lgmod:",
+            "lgmod:Java 21",
+            "java-21",
+            "epic:game",
+        ] {
+            assert!(
+                database.create_operation("bad", "import", owner).is_err(),
+                "{owner}"
+            );
+        }
+
+        let active = database.active_operations("java_runtime").unwrap();
+        assert_eq!(
+            active.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            ["java", "other-java"]
+        );
+        // A published result is reported even when cancellation came too late.
+        database.request_operation_cancel("java").unwrap();
+        database
+            .complete_operation("java", "21-21.0.13", "Java 21 installed")
+            .unwrap();
+        let done = database.get_operation("java").unwrap().unwrap();
+        assert_eq!(done.state, "succeeded");
+        assert_eq!(done.result_id.as_deref(), Some("21-21.0.13"));
+        assert_eq!(done.message, "Java 21 installed");
+        assert!(database.complete_operation("java", "x", "again").is_err());
+    }
+
+    #[test]
+    fn migration_21_keeps_recorded_operations() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("lgmd.db");
+        let database = Database::open(&path).unwrap();
+        // Put the version-6 table back with one finished record.
+        database
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "DROP TABLE operations; {}
+                 INSERT INTO games VALUES('steam:1091500','Cyberpunk','steam','/g','1',NULL,'found',1,1);
+                 INSERT INTO operations VALUES('old','import','steam:1091500','succeeded',3,3,'Import complete',NULL,'mod',0,10,11);
+                 DELETE FROM schema_migrations WHERE version=21;",
+                include_str!("../migrations/0006_operations.sql")
+            ))
+            .unwrap();
+        drop(database);
+        let database = Database::open(&path).unwrap();
+        let old = database.get_operation("old").unwrap().unwrap();
+        assert_eq!(old.message, "Import complete");
+        assert_eq!(old.result_id.as_deref(), Some("mod"));
+        assert_eq!(
+            database.operation_game_id("old").unwrap().as_str(),
+            "steam:1091500"
+        );
+        database
+            .create_operation("java", "java_runtime", "lgmod:java-21")
+            .unwrap();
     }
 
     #[test]

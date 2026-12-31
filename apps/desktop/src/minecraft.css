@@ -59,3 +59,41 @@
 .mc-table-menu-popup .danger-text { color: var(--red); border-top: 1px solid var(--line); margin-top: 4px; }
 .mc-table-menu-popup button:disabled { opacity: .5; cursor: default; }
 .mc-deletion-notice { margin: 10px 20px; color: var(--green); font-size: 12.5px; }
+
+/* Who owns an instance; the wording carries the meaning, colour only helps. */
+.mc-origin{flex:none;padding:2px 6px;border:1px solid var(--line-strong);border-radius:5px;font-size:10px;color:var(--muted)}
+.mc-instance .mc-origin{margin-left:auto}
+.mc-origin.native{color:var(--green);border-color:rgba(124,242,154,.3);background:var(--green-soft)}
+.mc-origin.curseforge{color:var(--amber);border-color:rgba(240,198,97,.25)}
+.dialog.mc-new-instance{width:min(460px,calc(100vw - 32px))}
+.mc-new-instance p,.mc-settings p{margin:0;font-size:12px;overflow-wrap:anywhere}
+.mc-new-instance .field select,.mc-settings-form .field select,.mc-settings-form .field textarea{width:100%;min-height:32px;padding:0 10px;border:1px solid var(--line-strong);border-radius:8px;background:#070a08;color:var(--text);font:inherit;font-size:13px}
+.mc-settings-form .field textarea{padding:8px 10px;resize:vertical;font-family:monospace}
+.mc-settings-form .field-row select{flex:1;min-width:0}.mc-settings-form .field-row .button{flex:none}.mc-settings-form .field p{margin-top:8px}
+.mc-form-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.mc-check{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}.mc-check input{accent-color:var(--green)}
+.mc-settings{display:flex;flex-direction:column;gap:30px;max-width:640px}
+.mc-settings-form{display:flex;flex-direction:column;gap:14px}.mc-settings-form h2{margin:0;font-size:15px}
+.mc-settings-form .row{display:flex;gap:8px}
+.mc-memory{display:grid;grid-template-columns:minmax(0,1fr) 90px;align-items:end;gap:4px 14px}.mc-memory .mc-check{grid-column:1/-1;order:3}.mc-memory output{font-size:12px;padding-bottom:9px}
+.mc-memory .field input[type="range"]{padding:0;border:0;background:none;accent-color:var(--green)}
+
+.mc-accounts{width:min(560px,calc(100vw - 48px));outline:none}
+.mc-accounts p{margin:0;overflow-wrap:anywhere}
+.mc-account-list{margin:0;padding:0;list-style:none}
+.mc-account-list li{display:flex;align-items:center;gap:8px;padding:10px 0;border-bottom:1px solid var(--line)}
+.mc-account-list li>span:first-child{flex:1;min-width:0}
+.mc-account-list strong,.mc-account-list small{display:block;overflow-wrap:anywhere}
+.mc-code{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.mc-code code{padding:8px 14px;border:1px solid var(--line-strong);border-radius:8px;font-size:22px;letter-spacing:.12em;user-select:all}
+.mc-client-id summary,.mc-help summary{cursor:pointer;color:var(--muted)}
+.mc-help{font-size:12px}.mc-help p{margin:6px 0 0}
+.mc-client-id form{display:flex;align-items:flex-end;gap:10px;padding-top:10px}
+.mc-client-id .field{flex:1}
+.mc-crash{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:14px 0 0}
+.mc-log{margin-top:14px;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--panel)}
+.mc-log header{display:flex;align-items:center;gap:10px;padding:9px 12px;border-bottom:1px solid var(--line);font-size:12px}.mc-log header code{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:11px}
+.mc-log pre{height:min(52vh,560px);margin:0;padding:12px;overflow:auto;font-size:11px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}.mc-log>small{display:block;padding:8px 12px}
+.mc-choice{display:flex;flex-direction:column;gap:9px;max-height:220px;overflow:auto;margin:0;padding:0;border:0}.mc-choice legend{padding:0 0 8px;font-size:12px;color:var(--muted)}.mc-choice label{display:flex;align-items:flex-start;gap:9px;font-size:13px;overflow-wrap:anywhere}.mc-choice input{margin-top:2px;accent-color:var(--green)}.mc-choice strong,.mc-choice small{display:block}.mc-choice small{margin-top:2px;font-size:12px;color:var(--muted)}
+.mc-downloads{margin:0 26px 18px;padding:14px 16px;border:1px solid rgba(240,198,97,.25);border-radius:8px;font-size:12px}.mc-downloads header{display:flex;align-items:center;justify-content:space-between;gap:12px}.mc-downloads ul{max-height:300px;overflow:auto;margin:10px 0 0;padding:0;list-style:none}.mc-downloads li{display:flex;align-items:center;gap:8px;padding:8px 0;border-top:1px solid var(--line)}.mc-downloads li>span{flex:1;min-width:0;overflow-wrap:anywhere}.mc-downloads li small{display:block;margin-top:2px;color:var(--muted)}.mc-downloads li .button{flex:none}
+.mc-notes{margin-top:20px;font-size:12px;color:var(--muted)}.mc-notes strong{color:var(--text)}

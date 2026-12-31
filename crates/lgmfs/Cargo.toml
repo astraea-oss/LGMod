@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+flate2 = "1.1"
 clap = { version = "4.5", features = ["derive"] }
 fuser = { version = "0.16", default-features = false }
 lgm-core = { version = "0.1.0", path = "../lgm-core" }
