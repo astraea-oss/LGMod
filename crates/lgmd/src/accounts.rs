@@ -281,6 +281,13 @@ impl Accounts {
         let id = previous
             .as_ref()
             .map_or_else(|| Uuid::new_v4().to_string(), |account| account.id.clone());
+        // Only the old token fits the old record, should that one stay.
+        let replaced = match &previous {
+            Some(account) if account.storage == storage => {
+                self.tokens.load(storage, &id).await.ok().flatten()
+            }
+            _ => None,
+        };
         self.tokens.store(storage, &id, &refresh).await?;
         let saved = self.database.save_minecraft_account(&AccountRecord {
             id: id.clone(),
@@ -292,8 +299,12 @@ impl Accounts {
             ownership_verified_at: Some(now()),
         });
         if let Err(error) = saved {
-            if previous.is_none() {
-                let _ = self.tokens.delete(storage, &id).await;
+            let undone = match replaced {
+                Some(token) => self.tokens.store(storage, &id, &token).await,
+                None => self.tokens.delete(storage, &id).await,
+            };
+            if let Err(error) = undone {
+                tracing::warn!(%error, "an unused Minecraft sign-in could not be removed");
             }
             return Err(error.into());
         }

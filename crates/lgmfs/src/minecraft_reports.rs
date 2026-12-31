@@ -1,12 +1,18 @@
 //! Crash reports and logs the game wrote itself, which can hold the account's
 //! token: finding them, and having it removed.
 use crate::log_redaction::redact_file;
-use lgm_core::{credentials::Redactor, minecraft_session::Plan};
+use lgm_core::{
+    credentials::Redactor,
+    minecraft_session::{Plan, is_java, recorded},
+};
 use std::{
     collections::HashSet,
     ffi::OsStr,
-    fs,
-    os::unix::fs::MetadataExt,
+    fs::{self, File, OpenOptions},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -28,17 +34,27 @@ fn is_log(name: &str) -> bool {
 
 /// Crash reports of the game and of Java itself, relative to the game folder.
 pub fn crash_reports(game: &Path, since: SystemTime) -> Vec<String> {
-    let mut found = written_since(&game.join("crash-reports"), since, is_crash_report).files;
-    found.extend(written_since(game, since, is_java_report).files);
-    found
+    PLACES[..2]
         .iter()
-        .filter_map(|path| Some(path.strip_prefix(game).ok()?.to_str()?.to_owned()))
+        .flat_map(|(folder, wanted)| written_since(game, folder, since, *wanted).files)
+        .filter_map(|path| Some(path.to_str()?.to_owned()))
         .take(MAX_CRASH_REPORTS)
         .collect()
 }
 
+type Wanted = fn(&str) -> bool;
+/// Folders in the game folder, and what in them can hold a token.
+const PLACES: [(&str, Wanted); 3] = [
+    ("crash-reports", is_crash_report),
+    (".", is_java_report),
+    ("logs", is_log),
+];
+
+/// Paths are relative to the game folder.
 #[derive(Default)]
 struct Written {
+    /// Kept open: a folder that is swapped for a link changes nothing.
+    folder: Option<File>,
     files: Vec<PathBuf>,
     /// Links are never followed: they can lead anywhere.
     links: Vec<PathBuf>,
@@ -47,62 +63,76 @@ struct Written {
 }
 impl Written {
     /// What does not exist, or not any more, is not missed.
-    fn fail(&mut self, path: &Path, error: &std::io::Error) {
+    fn fail(&mut self, path: PathBuf, error: &std::io::Error) {
         if error.kind() != std::io::ErrorKind::NotFound {
-            self.failed.push((path.to_owned(), error.to_string()));
+            self.failed.push((path, error.to_string()));
         }
     }
 }
-/// Files written directly in a plain folder.
-fn written_since(directory: &Path, since: SystemTime, wanted: fn(&str) -> bool) -> Written {
+fn open_folder(path: &Path, flags: i32) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | flags)
+        .open(path)
+}
+/// The open folder itself, wherever its path leads by now.
+fn through(folder: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()))
+}
+/// Files written directly in one plain folder of the game.
+fn written_since(game: &Path, folder: &str, since: SystemTime, wanted: Wanted) -> Written {
     // File times come from a coarser clock than the start time.
     let since = since - Duration::from_secs(1);
     let mut found = Written::default();
-    match directory.symlink_metadata() {
-        Ok(metadata) if metadata.is_dir() => {}
+    let label = |name: &OsStr| match folder {
+        "." => PathBuf::from(name),
+        folder => Path::new(folder).join(name),
+    };
+    let path = game.join(folder);
+    match path.symlink_metadata() {
         Ok(metadata) if metadata.is_symlink() => {
-            found.links.push(directory.to_owned());
+            found.links.push(folder.into());
             return found;
         }
-        Ok(_) => return found,
-        Err(error) => {
-            found.fail(directory, &error);
-            return found;
-        }
+        Ok(metadata) if !metadata.is_dir() => return found,
+        _ => {}
     }
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
+    let opened = open_folder(&path, libc::O_NOFOLLOW)
+        .and_then(|open| Ok((fs::read_dir(through(&open))?, open)));
+    let (entries, open) = match opened {
+        Ok(opened) => opened,
         Err(error) => {
-            found.fail(directory, &error);
+            found.fail(folder.into(), &error);
             return found;
         }
     };
+    found.folder = Some(open);
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                found.fail(directory, &error);
+                found.fail(folder.into(), &error);
                 continue;
             }
         };
-        if !wanted(&entry.file_name().to_string_lossy()) {
+        let name = entry.file_name();
+        if !wanted(&name.to_string_lossy()) {
             continue;
         }
-        let path = entry.path();
         // Of what a link leads to, if it is one.
-        match fs::metadata(&path).and_then(|metadata| metadata.modified()) {
+        match fs::metadata(entry.path()).and_then(|metadata| metadata.modified()) {
             Ok(time) if time >= since => {}
             Ok(_) => continue,
             Err(error) => {
-                found.fail(&path, &error);
+                found.fail(label(&name), &error);
                 continue;
             }
         }
         match entry.file_type() {
-            Ok(kind) if kind.is_file() => found.files.push(path),
-            Ok(kind) if kind.is_symlink() => found.links.push(path),
+            Ok(kind) if kind.is_file() => found.files.push(label(&name)),
+            Ok(kind) if kind.is_symlink() => found.links.push(label(&name)),
             Ok(_) => {}
-            Err(error) => found.fail(&path, &error),
+            Err(error) => found.fail(label(&name), &error),
         }
     }
     found.files.sort();
@@ -142,69 +172,95 @@ impl Unchecked {
 
 /// Removes tokens from everything the game wrote since then. Failing to must
 /// not turn a finished game into a broken session, so it is only reported.
-pub fn redact(game: &Path, since: SystemTime, redactor: &Redactor) -> Unchecked {
+///
+/// `folder` is the game folder this session began with. Another one at the same
+/// path is not the session's to change.
+pub fn redact(
+    game: &Path,
+    folder: Option<(u64, u64)>,
+    since: SystemTime,
+    redactor: &Redactor,
+) -> Unchecked {
     let mut unchecked = Unchecked::default();
-    let mut missed = |path: &Path, reason: String| {
-        let name = path.strip_prefix(game).unwrap_or(path);
-        unchecked.files.push((name.display().to_string(), reason));
+    let mut missed =
+        |path: &Path, reason: String| unchecked.files.push((path.display().to_string(), reason));
+    let whole = Path::new("the game folder");
+    let game = match open_folder(game, 0).and_then(|open| Ok((open.metadata()?, open))) {
+        Ok((metadata, open)) if folder == Some((metadata.dev(), metadata.ino())) => open,
+        Ok(_) => {
+            missed(whole, "it is not the one this session began with".into());
+            return unchecked;
+        }
+        Err(error) => {
+            missed(whole, format!("it cannot be read: {error}"));
+            return unchecked;
+        }
     };
     let mut files = Vec::new();
-    for (directory, wanted) in [
-        (game.join("crash-reports"), is_crash_report as fn(&str) -> _),
-        (game.to_owned(), is_java_report),
-        (game.join("logs"), is_log),
-    ] {
-        let found = written_since(&directory, since, wanted);
-        files.extend(found.files);
+    let mut folders = Vec::new();
+    for (folder, wanted) in PLACES {
+        let found = written_since(&through(&game), folder, since, wanted);
         for link in found.links {
             missed(&link, "it is a link to another place".into());
         }
         for (path, reason) in found.failed {
             missed(&path, format!("it cannot be read: {reason}"));
         }
+        if let Some(open) = found.folder {
+            files.extend(found.files.into_iter().map(|label| {
+                let path = through(&open).join(label.file_name().unwrap_or_default());
+                (label, path)
+            }));
+            folders.push(open);
+        }
     }
     let open = if files.is_empty() {
-        HashSet::new()
+        Some(HashSet::new())
     } else {
         open_files()
     };
     let mut in_use = false;
-    for path in files {
+    for (label, path) in files {
         // Its writer would go on writing into the replaced file.
-        if path
-            .symlink_metadata()
-            .is_ok_and(|metadata| open.contains(&(metadata.dev(), metadata.ino())))
-        {
+        let used = path.symlink_metadata().is_ok_and(|metadata| {
+            open.as_ref()
+                .is_none_or(|open| open.contains(&(metadata.dev(), metadata.ino())))
+        });
+        if used {
             in_use = true;
-            missed(&path, "a program still has it open".into());
+            missed(&label, "a program may still have it open".into());
         } else if let Err(error) = redact_file(&path, redactor) {
-            missed(&path, format!("{error:#}"));
+            missed(&label, format!("{error:#}"));
         }
     }
     unchecked.in_use = in_use;
     unchecked
 }
 
-/// Device and inode of every file the user's Java processes have open.
-fn open_files() -> HashSet<(u64, u64)> {
-    fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .map(|process| process.path())
-        .filter(|process| {
-            fs::read_link(process.join("exe"))
-                .ok()
-                .as_deref()
-                .and_then(Path::file_name)
-                .is_some_and(|name| name == OsStr::new("java") || name == OsStr::new("javaw"))
-        })
-        .filter_map(|process| fs::read_dir(process.join("fd")).ok())
-        .flatten()
-        .filter_map(|descriptor| fs::metadata(descriptor.ok()?.path()).ok())
-        .filter(|metadata| metadata.is_file())
-        .map(|metadata| (metadata.dev(), metadata.ino()))
-        .collect()
+/// Device and inode of every file the user's Java processes have open. `None`
+/// when one of them cannot be looked into.
+fn open_files() -> Option<HashSet<(u64, u64)>> {
+    let mut open = HashSet::new();
+    for process in fs::read_dir("/proc").ok()?.filter_map(Result::ok) {
+        let own = process
+            .metadata()
+            .is_ok_and(|metadata| metadata.uid() == unsafe { libc::geteuid() });
+        if !own || !is_java(&process.path()) {
+            continue;
+        }
+        let descriptors = match fs::read_dir(process.path().join("fd")) {
+            Ok(descriptors) => descriptors,
+            Err(_) if !process.path().exists() => continue,
+            Err(_) => return None,
+        };
+        open.extend(
+            descriptors
+                .filter_map(|descriptor| fs::metadata(descriptor.ok()?.path()).ok())
+                .filter(|metadata| metadata.is_file())
+                .map(|metadata| (metadata.dev(), metadata.ino())),
+        );
+    }
+    Some(open)
 }
 
 /// Without the worker's `redactor`, credentials are recognised by where they
@@ -217,18 +273,16 @@ pub fn redact_session(plan: &Plan, redactor: &Redactor) -> Unchecked {
     let since = fs::metadata(plan.session_dir.join("minecraft-plan.json"))
         .and_then(|metadata| metadata.modified())
         .unwrap_or(SystemTime::UNIX_EPOCH + Duration::from_secs(1));
-    redact(game, since, redactor)
+    let folder = recorded(plan).and_then(|session| session.game_folder);
+    redact(game, folder, since, redactor)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use flate2::{Compression, read::GzDecoder, write::GzEncoder};
-    use lgm_core::credentials::Secret;
-    use std::{
-        fs::File,
-        io::{BufWriter, Read, Write},
-    };
+    use lgm_core::{credentials::Secret, minecraft_session::folder_identity};
+    use std::io::{BufWriter, Read, Write};
 
     const TOKEN: &str = "fixture-token-without-any-known-form";
 
@@ -247,6 +301,7 @@ mod tests {
             redactor.register(&Secret::new(TOKEN));
             redact(
                 self.0.path(),
+                folder_identity(self.0.path()).ok(),
                 SystemTime::now() - Duration::from_secs(60),
                 &redactor,
             )
@@ -364,5 +419,41 @@ mod tests {
             assert!(unchecked.warning().contains("cannot be read"));
         }
         assert_eq!(game.redact(), Unchecked::default());
+    }
+
+    #[test]
+    fn nothing_is_changed_in_another_folder_at_the_same_path() {
+        let other = Game::new();
+        let log = other.path("logs/latest.log");
+        fs::write(&log, TOKEN).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let folder = folder_identity(&game).ok();
+        fs::remove_dir(&game).unwrap();
+        std::os::unix::fs::symlink(other.0.path(), &game).unwrap();
+        let redactor = Redactor::default();
+        redactor.register(&Secret::new(TOKEN));
+        let since = SystemTime::now() - Duration::from_secs(60);
+        for expected in [folder, None] {
+            let unchecked = redact(&game, expected, since, &redactor);
+            assert!(unchecked.warning().contains("the game folder"));
+            assert_eq!(fs::read_to_string(&log).unwrap(), TOKEN);
+        }
+        // A link that was there from the beginning is how some keep instances.
+        let unchecked = redact(&game, folder_identity(&game).ok(), since, &redactor);
+        assert_eq!(unchecked, Unchecked::default());
+        assert_eq!(fs::read_to_string(&log).unwrap(), "[redacted]");
+    }
+
+    #[test]
+    fn a_file_with_the_name_of_a_temporary_one_is_left_alone() {
+        let game = Game::new();
+        fs::write(game.path("logs/latest.log"), TOKEN).unwrap();
+        let theirs = game.path("logs/.latest.log.lgmod");
+        fs::write(&theirs, "theirs").unwrap();
+        assert_eq!(game.redact(), Unchecked::default());
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "theirs");
+        assert_eq!(fs::read_dir(game.path("logs")).unwrap().count(), 2);
     }
 }

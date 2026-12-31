@@ -637,7 +637,7 @@ fn enforce_limits(entries: &[RawEntry], archive_size: u64) -> Result<()> {
     ensure_ratio(total, compressed_total.max(archive_size))
 }
 pub(crate) fn ensure_ratio(unpacked: u64, compressed: u64) -> Result<()> {
-    if unpacked / compressed.max(1) > MAX_COMPRESSION_RATIO {
+    if unpacked > compressed.max(1).saturating_mul(MAX_COMPRESSION_RATIO) {
         bail!("archive compression ratio exceeds the safety limit");
     }
     Ok(())

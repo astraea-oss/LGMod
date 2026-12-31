@@ -50,11 +50,13 @@ pub(crate) fn add_missed(plan: &Plan, unchecked: &mut Unchecked) {
     ) else {
         return;
     };
-    unchecked.files.extend(
-        missed
-            .into_iter()
-            .filter(|(name, _)| game.join(name).symlink_metadata().is_err()),
-    );
+    for (name, reason) in missed {
+        if !unchecked.files.iter().any(|(known, _)| *known == name)
+            && game.join(&name).symlink_metadata().is_err()
+        {
+            unchecked.files.push((name, reason));
+        }
+    }
 }
 
 /// The session, if its worker is gone and its files were not checked yet.

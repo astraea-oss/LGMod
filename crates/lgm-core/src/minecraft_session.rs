@@ -84,6 +84,10 @@ pub struct Session {
     /// launcher did.
     #[serde(default)]
     pub direct: bool,
+    /// Device and inode of the game's folder when the session began. Later,
+    /// something else can be at its path.
+    #[serde(default)]
+    pub game_folder: Option<(u64, u64)>,
 }
 pub fn now() -> u64 {
     std::time::SystemTime::now()
@@ -121,6 +125,17 @@ pub fn alive(expected: &Process) -> bool {
             .unwrap_or(true)
     })
 }
+/// Whether `process`, a folder in /proc, runs Java. Its program can have any
+/// name, but always has the virtual machine's library loaded.
+pub fn is_java(process: &Path) -> bool {
+    named_java(process)
+        || fs::read_to_string(process.join("maps")).is_ok_and(|maps| maps.contains("/libjvm.so"))
+}
+fn named_java(process: &Path) -> bool {
+    fs::read_link(process.join("exe"))
+        .is_ok_and(|exe| exe.file_name().is_some_and(|n| n == "java" || n == "javaw"))
+}
+/// Every Java process of this user that plays in this folder.
 pub fn java_processes(game_directory: &Path) -> Result<Vec<Process>> {
     let target = game_directory.canonicalize()?;
     let mut result = Vec::new();
@@ -134,15 +149,16 @@ pub fn java_processes(game_directory: &Path) -> Result<Vec<Process>> {
         if meta.uid() != unsafe { libc::geteuid() } {
             continue;
         }
-        let exe = match fs::read_link(entry.path().join("exe")) {
-            Ok(p) => p,
-            Err(_) => continue,
+        let path = entry.path();
+        let named = named_java(&path);
+        let command = match fs::read(path.join("cmdline")) {
+            Ok(command) => command,
+            Err(_) if !named => continue,
+            Err(error) => {
+                return Err(error)
+                    .context("Cannot inspect a Java process; close it before continuing");
+            }
         };
-        if !exe.file_name().is_some_and(|n| n == "java" || n == "javaw") {
-            continue;
-        }
-        let command = fs::read(entry.path().join("cmdline"))
-            .context("Cannot inspect a Java process; close it before continuing")?;
         let args = command
             .split(|b| *b == 0)
             .map(|s| String::from_utf8_lossy(s).into_owned())
@@ -151,9 +167,13 @@ pub fn java_processes(game_directory: &Path) -> Result<Vec<Process>> {
             .windows(2)
             .find_map(|p| (p[0] == "--gameDir").then_some(p[1].as_str()))
             .or_else(|| args.iter().find_map(|s| s.strip_prefix("--gameDir=")));
-        let directory = argument
-            .map(PathBuf::from)
-            .or_else(|| fs::read_link(entry.path().join("cwd")).ok());
+        let working = fs::read_link(path.join("cwd")).ok();
+        // Before any other program's folder is looked at, which may be on a
+        // server that does not answer.
+        if !named && (argument.is_none() && working.as_ref() != Some(&target) || !is_java(&path)) {
+            continue;
+        }
+        let directory = argument.map(PathBuf::from).or(working);
         if directory.and_then(|p| p.canonicalize().ok()).as_ref() == Some(&target) {
             let p = process(pid)?;
             if alive(&p) {
@@ -163,14 +183,20 @@ pub fn java_processes(game_directory: &Path) -> Result<Vec<Process>> {
     }
     Ok(result)
 }
+/// What the session's worker last recorded.
+pub fn recorded(plan: &Plan) -> Option<Session> {
+    let state = plan.session_dir.join("minecraft-state.json");
+    serde_json::from_reader(crate::minecraft::plain_file(&state, 1024 * 1024).ok()?).ok()
+}
+/// Device and inode of the game's folder, whatever leads to it.
+pub fn folder_identity(directory: &Path) -> Result<(u64, u64)> {
+    let metadata = directory.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
 /// Whether this session's game may still run: the process its worker recorded,
 /// whatever its program is called, or any Java that uses the instance.
 pub fn game_running(plan: &Plan) -> Result<bool> {
-    let state = plan.session_dir.join("minecraft-state.json");
-    let recorded = crate::minecraft::plain_file(&state, 1024 * 1024)
-        .ok()
-        .and_then(|file| serde_json::from_reader::<_, Session>(file).ok())
-        .and_then(|session| session.game);
+    let recorded = recorded(plan).and_then(|session| session.game);
     if recorded.as_ref().is_some_and(alive) {
         return Ok(true);
     }
@@ -478,5 +504,42 @@ mod tests {
         )
         .unwrap();
         assert_ne!(metadata_hash(&instance).unwrap(), hash);
+    }
+
+    #[test]
+    fn a_game_is_found_whatever_its_program_is_called() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().canonicalize().unwrap();
+        let library = game.join("libjvm.so");
+        let source = game.join("empty.c");
+        fs::write(&source, "").unwrap();
+        let built = std::process::Command::new("cc")
+            .args(["-shared", "-o"])
+            .args([&library, &source])
+            .status();
+        assert!(built.unwrap().success());
+        let program = game.join("my-runtime");
+        fs::copy("/bin/sleep", &program).unwrap();
+        let found = |java: bool, inside: bool| {
+            let mut command = std::process::Command::new(&program);
+            command.arg("60");
+            if java {
+                command.env("LD_PRELOAD", &library);
+            }
+            command.current_dir(if inside {
+                game.as_path()
+            } else {
+                Path::new("/")
+            });
+            let mut child = command.spawn().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let found = java_processes(&game);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            found.unwrap().iter().any(|p| p.pid == child.id())
+        };
+        assert!(found(true, true));
+        assert!(!found(true, false), "another folder");
+        assert!(!found(false, true), "a shell or file manager");
     }
 }

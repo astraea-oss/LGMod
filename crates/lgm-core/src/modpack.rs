@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::Read,
+    io::{self, Read},
     path::{Component, Path, PathBuf},
 };
 use zip::ZipArchive;
@@ -73,6 +73,23 @@ pub struct Modpack {
     pub recommended_memory_mb: Option<u32>,
     /// Archive folders with files to unpack. Later ones win.
     overrides: Vec<PathBuf>,
+}
+
+/// An entry that must not hold more than the archive says, because the limits
+/// and the free space were checked with that.
+struct Declared<R> {
+    entry: R,
+    left: u64,
+}
+impl<R: Read> Read for Declared<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.entry.read(buffer)?;
+        self.left = self
+            .left
+            .checked_sub(count as u64)
+            .ok_or_else(|| io::Error::other("it is larger than the archive says"))?;
+        Ok(count)
+    }
 }
 
 pub struct Archive {
@@ -238,8 +255,12 @@ impl Archive {
         for (path, file) in self.contents()? {
             match file {
                 Some(index) => {
-                    let mut entry = self.zip.by_index(index)?;
-                    tree.file(&path, false, &mut entry, check)?;
+                    let entry = self.zip.by_index(index)?;
+                    let mut declared = Declared {
+                        left: entry.size(),
+                        entry,
+                    };
+                    tree.file(&path, false, &mut declared, check)?;
                 }
                 None => tree.directory(&path)?,
             }

@@ -2008,6 +2008,8 @@ pub(crate) mod tests {
             id: id.clone(),
             state: "running".into(),
             worker: Some(process),
+            game_folder: runtime::folder_identity(plan.instance.game_directory.as_ref().unwrap())
+                .ok(),
             plan_sha256: hash_file(&path).unwrap(),
             updated_at: runtime::now(),
             ..Default::default()

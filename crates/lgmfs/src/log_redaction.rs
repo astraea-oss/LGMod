@@ -20,17 +20,14 @@ pub fn redact_file(path: &Path, redactor: &Redactor) -> Result<()> {
     if !clean(path, redactor, &mut io::sink())? {
         return Ok(());
     }
-    let name = path.file_name().context("Invalid log name")?;
-    let temporary = path.with_file_name(format!(".{}.lgmod", name.to_string_lossy()));
-    // Left behind by an interrupted attempt.
-    let _ = fs::remove_file(&temporary);
+    let temporary = path.with_file_name(format!(".lgmod-{}.tmp", uuid::Uuid::new_v4()));
     let metadata = path.symlink_metadata()?;
+    let output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
     let result = (|| -> Result<()> {
-        let output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
         let mut output = BufWriter::new(output);
         if packed(path) {
             let mut encoder = GzEncoder::new(&mut output, Compression::default());

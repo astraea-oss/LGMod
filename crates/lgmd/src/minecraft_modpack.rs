@@ -79,9 +79,10 @@ impl Sources {
     }
 }
 
-fn open(path: &str) -> Result<Archive> {
+/// The modpack, and how much it unpacks to.
+fn open(path: &str) -> Result<(Archive, u64)> {
     let mut archive = Archive::open(Path::new(path))?;
-    archive.unpacked_size(LIMITS)?;
+    let unpacked = archive.unpacked_size(LIMITS)?;
     let pack = &archive.pack;
     if let Some(loader) = &pack.loader {
         ensure!(
@@ -91,7 +92,7 @@ fn open(path: &str) -> Result<Archive> {
             pack.minecraft_version
         );
     }
-    Ok(archive)
+    Ok((archive, unpacked))
 }
 
 /// Left free, so that an import never fills the disk completely.
@@ -135,8 +136,8 @@ pub(crate) async fn preview(
     keys: &curseforge::Keys,
     request: proto::PreviewMinecraftModpackRequest,
 ) -> Result<proto::MinecraftModpack> {
-    let pack =
-        tokio::task::spawn_blocking(move || open(&request.path).map(|open| open.pack)).await??;
+    let pack = tokio::task::spawn_blocking(move || open(&request.path).map(|(open, _)| open.pack))
+        .await??;
     check_addresses(&pack, &Client::new(&MODPACK_HOSTS)?)?;
     let mut notes = Vec::new();
     if pack.format == Format::CurseForge && !pack.references.is_empty() {
@@ -276,12 +277,7 @@ impl Import {
     async fn run(mut self, request: proto::StartMinecraftModpackImportRequest) -> Result<Finished> {
         self.handle.report(0, 0, "Reading the modpack")?;
         let path = request.path.clone();
-        let (archive, unpacked) = tokio::task::spawn_blocking(move || {
-            let mut archive = open(&path)?;
-            let unpacked = archive.unpacked_size(LIMITS)?;
-            anyhow::Ok((archive, unpacked))
-        })
-        .await??;
+        let (archive, unpacked) = tokio::task::spawn_blocking(move || open(&path)).await??;
         ensure_fits(disk_space::free(&self.paths.data_dir)?, unpacked, &[])?;
         let mut pack = archive.pack.clone();
         for skipped in &request.skip_files {

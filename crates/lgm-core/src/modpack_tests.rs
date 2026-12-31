@@ -371,3 +371,13 @@ fn a_pack_that_unpacks_to_too_much_is_refused_by_what_it_declares() {
         .unwrap_err();
     assert!(error.to_string().contains("ratio"), "{error}");
 }
+
+#[test]
+fn an_entry_cannot_hold_more_than_the_archive_says() {
+    let read = |left| {
+        let entry = &b"twelve bytes"[..];
+        io::read_to_string(Declared { entry, left })
+    };
+    assert_eq!(read(12).unwrap(), "twelve bytes");
+    assert!(read(11).unwrap_err().to_string().contains("larger"));
+}

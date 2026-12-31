@@ -387,7 +387,7 @@ impl Build<'_> {
         };
         let log = beside(&self.jar.target, ".log");
         let saved = match fs::write(&log, &ended.output) {
-            Ok(()) => format!("\nFull output: {}", log.display()),
+            Ok(()) => format!("\nMore of its output: {}", log.display()),
             Err(_) => String::new(),
         };
         bail!("{}: {problem}{}{saved}", failed(), excerpt(&ended.output));

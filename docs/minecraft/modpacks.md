@@ -17,8 +17,8 @@ are normal files of the instance, and win over listed ones with the same path.
 A modpack is untrusted. Absolute paths, `..`, links, names that differ only in case,
 and archives that say they unpack to more than 8 GiB, or to over 1000 times their
 size, are refused before anything is downloaded. So is a modpack that does not fit
-on the disk. The size limits apply again to the real contents while they are
-unpacked.
+on the disk; its own files are checked first, and the downloads once their sizes
+are known. While unpacking, no file may be larger than the modpack said.
 
 ## Modrinth
 

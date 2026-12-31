@@ -974,3 +974,31 @@ async fn no_token_reaches_logs_replies_or_stored_state() {
     // The search does find what is there.
     assert!(!files_containing(fixture.temp.path(), "Steve").is_empty());
 }
+
+#[tokio::test]
+async fn signing_in_again_changes_no_saved_token_when_the_account_cannot_be_saved() {
+    for file_storage in [false, true] {
+        let fixture = Fixture::new();
+        let account = fixture.signed_in(STEVE, "Steve").await;
+        rusqlite::Connection::open(&fixture.paths.database)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON minecraft_accounts
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+        fixture.keyring.missing(file_storage);
+        let mut responses = vec![device_code(900), microsoft_tokens("refresh-second")];
+        responses.extend(owned(STEVE, "Steve", 86_400));
+        let (daemon, requests) = fixture.daemon(responses);
+        let started = start(&daemon, file_storage).await.unwrap();
+        assert_eq!(finished(&daemon, &started.id).await.state, "failed");
+        requests.join().unwrap();
+        assert_eq!(
+            fixture.stored_token(&account),
+            Some(token("refresh-first")),
+            "file storage: {file_storage}"
+        );
+        assert!(!fixture.token_file(&account).exists());
+    }
+}

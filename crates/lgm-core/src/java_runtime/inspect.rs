@@ -48,10 +48,8 @@ pub(super) fn executable_runtime(path: &Path, source: Source) -> Result<JavaRunt
         Ok(details) => details,
         Err(_) => {
             // Only run what no other user could have replaced.
-            let metadata = executable.metadata()?;
             ensure!(
-                (metadata.uid() == 0 || metadata.uid() == unsafe { libc::geteuid() })
-                    && metadata.mode() & 0o022 == 0,
+                private_to_user(&executable),
                 "Java executable can be changed by other users"
             );
             probe(&executable)?
@@ -65,6 +63,23 @@ pub(super) fn executable_runtime(path: &Path, source: Source) -> Result<JavaRunt
         architecture,
         headless: !has_window_libraries(home),
         executable,
+    })
+}
+
+/// Whether only this user and the administrator can change what is at this real
+/// path: the file, and every folder on the way to it.
+pub(super) fn private_to_user(path: &Path) -> bool {
+    let user = unsafe { libc::geteuid() };
+    path.ancestors().all(|part| {
+        part.symlink_metadata().is_ok_and(|metadata| {
+            let mode = metadata.mode();
+            // Many systems give each user a group of the same number, and let
+            // that group write by default.
+            let others = if metadata.gid() == user { 0o002 } else { 0o022 };
+            // In a sticky folder such as /tmp, others can only add.
+            let sticky = metadata.is_dir() && mode & 0o1000 != 0;
+            [0, user].contains(&metadata.uid()) && (sticky || mode & others == 0)
+        })
     })
 }
 

@@ -38,9 +38,12 @@ may lack what your shell sets.
 
 It reads the `release` file next to a runtime and does not run anything. When
 that file is missing, it runs `java -version` for at most five seconds, without
-inherited Java options, and only if the executable is a Linux program that no
-other user could have changed. Scripts are never run, unless you chose one as an
-override.
+inherited Java options, and only if the executable is a Linux program. Scripts are
+never run, unless you chose one as an override.
+
+A runtime that other users could change is not used by itself: the executable and
+every folder above it must belong to you or the administrator, and others must not
+be able to write there. You can still choose it as an override.
 
 ## Managed runtimes
 

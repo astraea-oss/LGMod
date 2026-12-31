@@ -94,6 +94,9 @@ the token. LGMod limits that in two ways:
    what got past the filter is on disk. A file that a Java process still has open
    is never rewritten.
 
+Java is recognised by its name or by the virtual machine it has loaded. LGMod only
+changes files in the folder that the session began with, and follows no links.
+
 What could not be checked is named in the session's result: files behind a link,
 damaged or unreadable ones, those over 4 GB of text, and those Java still has open.
 Recovering an interrupted session also names those that are gone by then. Core

@@ -90,6 +90,8 @@ pub(super) fn system(locations: &ScanLocations) -> Vec<JavaRuntime> {
         .filter_map(|path| path.canonicalize().ok())
         .collect::<BTreeSet<_>>()
         .iter()
+        // Nobody chose these, and a game started with one gets the account.
+        .filter(|path| inspect::private_to_user(path))
         .filter_map(|path| inspect::executable_runtime(path, Source::System).ok())
         .collect()
 }

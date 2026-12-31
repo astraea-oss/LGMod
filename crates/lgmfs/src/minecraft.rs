@@ -345,6 +345,11 @@ pub fn run(path: &Path, expected_hash: &str) -> Result<()> {
         worker: Some(runtime::process(std::process::id())?),
         plan_sha256: expected_hash.into(),
         direct: plan.launch_mode == LaunchMode::MinecraftDirect,
+        game_folder: plan
+            .instance
+            .game_directory
+            .as_deref()
+            .and_then(|game| runtime::folder_identity(game).ok()),
         ..Default::default()
     };
     publish(&plan, &mut state)?;

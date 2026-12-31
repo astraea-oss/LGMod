@@ -43,7 +43,7 @@ The steps are programs by Forge, NeoForge and others. They run as the player,
 like the mods themselves, not in a sandbox. LGMod gives them an empty folder to
 work in, stops them when the launch is cancelled or after 15 minutes each, and
 needs 512 MB of free space before it starts them. When one fails, the message has
-its last lines, and the rest is beside the installer in
+its last lines, and up to 256 KB of the end of its output are beside the installer in
 `minecraft/libraries/` as `<installer>.jar.log`.
 
 Some steps save Mojang's names for the game's code. LGMod downloads that file

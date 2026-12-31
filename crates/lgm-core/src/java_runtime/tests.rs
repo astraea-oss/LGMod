@@ -238,6 +238,32 @@ fn java_without_a_release_file_is_asked_unless_others_could_have_changed_it() {
 }
 
 #[test]
+fn java_that_others_could_change_is_used_only_when_chosen() {
+    let fixture = Fixture::new();
+    let home = fixture.path("jvm/shared");
+    fixture.java(&home, "JAVA_VERSION=\"21.0.4\"\nOS_ARCH=\"x86_64\"\n");
+    let mode = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let listed = || fixture.runtimes.list().unwrap().len();
+    assert_eq!(listed(), 1);
+    for part in ["bin/java", "bin", ""] {
+        let part = home.join(part);
+        mode(&part, 0o777);
+        assert_eq!(listed(), 0, "{}", part.display());
+        let need = Requirement::declared(Some(21));
+        let chosen = fixture.runtimes.resolve(need, Some(&home)).unwrap();
+        assert!(matches!(chosen, Resolution::Override { .. }));
+        assert!(matches!(
+            fixture.runtimes.resolve(need, None).unwrap(),
+            Resolution::Download { .. }
+        ));
+        mode(&part, 0o755);
+    }
+    assert_eq!(listed(), 1);
+}
+
+#[test]
 fn java_that_never_answers_does_not_stop_the_scan() {
     let fixture = Fixture::new();
     answering_java(&fixture.path("jvm/stuck/bin/java"), "hang");
